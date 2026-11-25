@@ -14,6 +14,8 @@ pub const PromptContext = struct {
     last_blocker_summary: ?[]const u8 = null,
     last_verifier_feedback: ?[]const u8 = null,
     worker_completion_summary: ?[]const u8 = null,
+    /// Literal project etiquette block appended after the rendered prompt.
+    etiquette: ?[]const u8 = null,
 };
 
 pub const PromptKind = enum { initial, continuation, verifier, objective_updated, budget_limit };
@@ -127,6 +129,13 @@ pub fn renderPrompt(allocator: std.mem.Allocator, kind: PromptKind, context: Pro
     var segment_count: usize = 0;
     var output_len: usize = 0;
     try collectTemplateSegments(template, active_replacements, &segments, &segment_count, &output_len);
+    if (context.etiquette) |etiquette_text| {
+        if (etiquette_text.len > 0) {
+            // Appended as literal text after the single-pass template render.
+            try appendSegment(&segments, &segment_count, &output_len, "\n");
+            try appendSegment(&segments, &segment_count, &output_len, etiquette_text);
+        }
+    }
     const output = try allocator.alloc(u8, output_len);
     errdefer allocator.free(output);
     var output_index: usize = 0;
@@ -259,6 +268,26 @@ test "objective replacement is single pass and verifier findings are exact" {
     const continuation = try renderContinuationPrompt(allocator, context);
     defer allocator.free(continuation);
     try std.testing.expect(std.mem.indexOf(u8, continuation, "<verifier_rejection>\nmissing edge test\nexpected {{ token_budget }} to remain literal\n</verifier_rejection>") != null);
+}
+
+test "etiquette text is appended literally after the rendered prompt" {
+    const allocator = std.testing.allocator;
+    var context = testContext("keep {{objective}} and {{etiquette}} verbatim");
+    const plain = try renderInitialPrompt(allocator, context);
+    defer allocator.free(plain);
+
+    const etiquette_text = "Follow all project etiquette below throughout this session.\n\n## 10-build.md\n\nRules with {{ objective }} stay literal.\n";
+    context.etiquette = etiquette_text;
+    const appended = try renderInitialPrompt(allocator, context);
+    defer allocator.free(appended);
+    try std.testing.expect(std.mem.startsWith(u8, appended, plain));
+    try std.testing.expectEqualStrings(etiquette_text, appended[plain.len + 1 ..]);
+    try std.testing.expect(std.mem.indexOf(u8, appended, "keep {{objective}} and {{etiquette}} verbatim") != null);
+
+    context.etiquette = "";
+    const empty_appended = try renderInitialPrompt(allocator, context);
+    defer allocator.free(empty_appended);
+    try std.testing.expectEqualStrings(plain, empty_appended);
 }
 
 test "renderer rejects unknown and unterminated placeholders" {

@@ -1,5 +1,6 @@
 const std = @import("std");
 const backend = @import("loop_backend.zig");
+const etiquette = @import("etiquette.zig");
 const loop_config = @import("loop_config.zig");
 const options = @import("loop_options.zig");
 const loop_log = @import("loop_log.zig");
@@ -641,7 +642,12 @@ fn runExistingBody(services: Services, run_options: options.RunOptions, id: []co
             .initial
         else
             .continuation;
-        const prompt = try prompts.renderPrompt(allocator, prompt_kind, promptContext(services, current, turn_number));
+        const etiquette_block: ?[]u8 = if (role == .worker and prompt_kind == .initial)
+            try etiquette.loadBlock(allocator, services.io, current.cwd, services.stderr)
+        else
+            null;
+        defer if (etiquette_block) |block| allocator.free(block);
+        const prompt = try prompts.renderPrompt(allocator, prompt_kind, promptContext(services, current, turn_number, etiquette_block));
         defer allocator.free(prompt);
 
         // A verifier rejection is injected once into the next worker continuation.
@@ -947,7 +953,7 @@ fn reachedBudget(services: Services, state: store_mod.LoopState) ?BudgetReason {
     return null;
 }
 
-fn promptContext(services: Services, state: store_mod.LoopState, turn_number: u32) prompts.PromptContext {
+fn promptContext(services: Services, state: store_mod.LoopState, turn_number: u32, etiquette_text: ?[]const u8) prompts.PromptContext {
     const current_ms = nowMilliseconds(services);
     return .{
         .objective = state.objective,
@@ -962,6 +968,7 @@ fn promptContext(services: Services, state: store_mod.LoopState, turn_number: u3
         .last_blocker_summary = state.last_blocker_summary,
         .last_verifier_feedback = state.last_verifier_feedback,
         .worker_completion_summary = state.completion_summary,
+        .etiquette = etiquette_text,
     };
 }
 
@@ -2239,5 +2246,70 @@ test "legacy native policy passthrough survives ordinary resume but explicit sel
             defer a.free(durable);
             try std.testing.expectEqualStrings(original.?, durable);
         }
+    }
+}
+
+test "first worker turn carries project etiquette for every backend" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer allocator.free(root);
+    try tmp.dir.createDirPath(io, etiquette.directory_name);
+    const build_rule = "Build using {{objective}} and keep  double spaces.\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "etiquette/20-style.md", .data = "Style applies after build.\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "etiquette/10-build.md", .data = build_rule });
+
+    const expected_block = (try etiquette.loadBlock(allocator, io, root, null)).?;
+    defer allocator.free(expected_block);
+    try std.testing.expect(std.mem.indexOf(u8, expected_block, "10-build.md").? < std.mem.indexOf(u8, expected_block, "20-style.md").?);
+
+    const kinds = [_]backend.BackendKind{ .codex, .agy, .droid };
+    for (kinds, 0..) |kind, index| {
+        const store_dir = try std.fmt.allocPrint(allocator, "{s}/loops-{d}", .{ root, index });
+        defer allocator.free(store_dir);
+        var store = try store_mod.Store.init(allocator, io, store_dir);
+        defer store.deinit();
+        const id = try std.fmt.allocPrint(allocator, "etiquette-{s}", .{@tagName(kind)});
+        defer allocator.free(id);
+        try store.createLoop(.{
+            .id = id,
+            .status = .paused,
+            .backend = kind,
+            .verify_enabled = false,
+            .cwd = root,
+            .objective = "Ship {{objective}} verbatim.",
+            .started_at_ms = 1,
+            .updated_at_ms = 1,
+        });
+        var environment = std.process.Environ.Map.init(allocator);
+        defer environment.deinit();
+        try environment.put("PATH", "/bin:/usr/bin");
+        var output = std.Io.Writer.Allocating.init(allocator);
+        defer output.deinit();
+        var diagnostics = std.Io.Writer.Allocating.init(allocator);
+        defer diagnostics.deinit();
+        var fake = FakeRunner{ .store = &store, .script = &.{.worker_complete} };
+        defer fake.deinit(allocator);
+        const result = try resumeLoopWithOptions(.{
+            .allocator = allocator,
+            .io = io,
+            .store = &store,
+            .parent_environment = &environment,
+            .runner = fake.runner(),
+            .stdout = &output.writer,
+            .stderr = &diagnostics.writer,
+        }, id, .{});
+        try std.testing.expectEqual(ExitCode.ok, result);
+        try std.testing.expectEqual(@as(usize, 1), fake.calls.items.len);
+        const call = &fake.calls.items[0];
+        try std.testing.expectEqual(kind, call.backend);
+        try std.testing.expect(!call.is_verifier);
+        try std.testing.expect(std.mem.indexOf(u8, call.prompt, "Ship {{objective}} verbatim.") != null);
+        try std.testing.expect(std.mem.indexOf(u8, call.prompt, build_rule) != null);
+        try std.testing.expect(std.mem.indexOf(u8, call.prompt, "Style applies after build.") != null);
+        try std.testing.expect(std.mem.endsWith(u8, call.prompt, expected_block));
+        try std.testing.expect(std.mem.indexOf(u8, diagnostics.written(), "Project etiquette") == null);
     }
 }
