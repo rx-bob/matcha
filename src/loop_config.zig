@@ -454,7 +454,7 @@ fn loadAtPath(allocator: std.mem.Allocator, io: std.Io, config_path: []const u8)
     return loadAtPathWithDiagnostic(allocator, io, config_path, &diagnostic.writer);
 }
 
-fn loadAtPathWithDiagnostic(allocator: std.mem.Allocator, io: std.Io, config_path: []const u8, diagnostic: *std.Io.Writer) !std.json.Parsed(Config) {
+pub fn loadAtPathWithDiagnostic(allocator: std.mem.Allocator, io: std.Io, config_path: []const u8, diagnostic: *std.Io.Writer) !std.json.Parsed(Config) {
     const bytes = std.Io.Dir.cwd().readFileAlloc(io, config_path, allocator, .limited(64 * 1024)) catch |err| {
         if (err != error.FileNotFound) try diagnostic.print("Cannot read config {s}: {s}\n", .{ config_path, @errorName(err) });
         return err;
@@ -476,7 +476,7 @@ pub fn save(allocator: std.mem.Allocator, io: std.Io, config: Config) ![]const u
     return saveAtPath(allocator, io, config_path, config);
 }
 
-fn saveAtPath(allocator: std.mem.Allocator, io: std.Io, config_path: []const u8, config: Config) ![]const u8 {
+pub fn saveAtPath(allocator: std.mem.Allocator, io: std.Io, config_path: []const u8, config: Config) ![]const u8 {
     errdefer allocator.free(config_path);
     const parent = path.parentDirectory(config_path) orelse return error.InvalidConfigPath;
     try std.Io.Dir.cwd().createDirPath(io, parent);

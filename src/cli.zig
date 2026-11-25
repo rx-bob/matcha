@@ -522,9 +522,65 @@ pub fn runLoopCommandWithInputs(
     }
 }
 
+const ConfigSelector = struct {
+    context: *anyopaque,
+    selectFn: *const fn (
+        context: *anyopaque,
+        stdout: *std.Io.Writer,
+        title: []const u8,
+        choices: []const []const u8,
+        initial: usize,
+    ) anyerror!usize,
+
+    fn select(
+        self: ConfigSelector,
+        stdout: *std.Io.Writer,
+        title: []const u8,
+        choices: []const []const u8,
+        initial: usize,
+    ) !usize {
+        return self.selectFn(self.context, stdout, title, choices, initial);
+    }
+};
+
+const RealConfigSelector = struct {
+    fn selectFn(
+        _: *anyopaque,
+        stdout: *std.Io.Writer,
+        title: []const u8,
+        choices: []const []const u8,
+        initial: usize,
+    ) anyerror!usize {
+        return selectConfigOption(stdout, title, choices, initial);
+    }
+};
+
+fn realConfigSelector() ConfigSelector {
+    return .{ .context = undefined, .selectFn = RealConfigSelector.selectFn };
+}
+
 fn runLoopConfig(io: std.Io, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !ExitCode {
+    var input = stdinDirectoryAcquirer(io);
+    return runLoopConfigWith(io, stdout, stderr, input.acquirer(), realConfigSelector(), null);
+}
+
+fn runLoopConfigWith(
+    io: std.Io,
+    stdout: *std.Io.Writer,
+    stderr: *std.Io.Writer,
+    acquirer: DirectoryAcquirer,
+    selector: ConfigSelector,
+    config_path: ?[]const u8,
+) !ExitCode {
+    const allocator = std.heap.page_allocator;
+    const effective_path = if (config_path) |p|
+        try allocator.dupe(u8, p)
+    else
+        try loop_config.configPathAlloc(allocator);
+    defer allocator.free(effective_path);
+
     var config: loop_config.Config = .{};
-    var parsed: ?std.json.Parsed(loop_config.Config) = loop_config.loadWithDiagnostic(std.heap.page_allocator, io, stderr) catch |err| blk: {
+    var parsed: ?std.json.Parsed(loop_config.Config) = loop_config.loadAtPathWithDiagnostic(allocator, io, effective_path, stderr) catch |err| blk: {
         if (err != error.FileNotFound) return .failure;
         break :blk null;
     };
@@ -535,13 +591,11 @@ fn runLoopConfig(io: std.Io, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !Ex
             // Clear the borrowed JSON slice before transferring ownership so
             // an allocation failure cannot make the outer cleanup free it.
             config.model = null;
-            config.model = try std.heap.page_allocator.dupe(u8, model);
+            config.model = try allocator.dupe(u8, model);
         }
     }
-    defer if (config.model) |model| std.heap.page_allocator.free(model);
+    defer if (config.model) |model| allocator.free(model);
 
-    var input = stdinDirectoryAcquirer(io);
-    const acquirer = input.acquirer();
     if (!acquirer.isInteractive()) {
         try stderr.writeAll("matcha loop config requires an interactive terminal.\n");
         return .usage;
@@ -554,41 +608,39 @@ fn runLoopConfig(io: std.Io, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !Ex
         .agy => 2,
     };
     const previous_backend = config.backend;
-    config.backend = switch (try selectConfigOption(stdout, "Default harness", &backend_choices, backend_index)) {
+    config.backend = switch (try selector.select(stdout, "Default harness", &backend_choices, backend_index)) {
         0 => .codex,
         1 => .droid,
         2 => .agy,
         else => unreachable,
     };
     if (config.backend != previous_backend) {
-        if (config.model) |old_model| std.heap.page_allocator.free(old_model);
+        if (config.model) |old_model| allocator.free(old_model);
         config.model = null;
     }
 
     var discovery_binary: ?[]const u8 = null;
-    defer if (discovery_binary) |v| std.heap.page_allocator.free(v);
+    defer if (discovery_binary) |v| allocator.free(v);
     if (config.backend == previous_backend) {
         if (config.backend_bin) |v| {
-            const source = try loop_config.configPathAlloc(std.heap.page_allocator);
-            defer std.heap.page_allocator.free(source);
-            discovery_binary = try loop_config.resolveExecutablePath(std.heap.page_allocator, io, std.fs.path.dirname(source) orelse ".", v);
+            discovery_binary = try loop_config.resolveExecutablePath(allocator, io, std.fs.path.dirname(effective_path) orelse ".", v);
         }
     }
-    var catalog = try loop_models.load(std.heap.page_allocator, io, config.backend, discovery_binary);
+    var catalog = try loop_models.load(allocator, io, config.backend, discovery_binary);
     defer catalog.deinit();
     var model_choices: std.ArrayList(ConfigModelChoice) = .empty;
     defer {
-        for (model_choices.items) |choice| if (choice.owns_label) std.heap.page_allocator.free(choice.label);
-        model_choices.deinit(std.heap.page_allocator);
+        for (model_choices.items) |choice| if (choice.owns_label) allocator.free(choice.label);
+        model_choices.deinit(allocator);
     }
-    try model_choices.append(std.heap.page_allocator, .{ .id = null, .label = "Harness default (no model override)" });
+    try model_choices.append(allocator, .{ .id = null, .label = "Harness default (no model override)" });
     var selected_model: usize = 0;
     var has_saved_model = false;
     for (catalog.items.items) |model| {
-        const label = try std.fmt.allocPrint(std.heap.page_allocator, "{s} [{s}]", .{ model.name, model.id });
-        errdefer std.heap.page_allocator.free(label);
+        const label = try std.fmt.allocPrint(allocator, "{s} [{s}]", .{ model.name, model.id });
+        errdefer allocator.free(label);
         const index = model_choices.items.len;
-        try model_choices.append(std.heap.page_allocator, .{ .id = model.id, .label = label, .owns_label = true });
+        try model_choices.append(allocator, .{ .id = model.id, .label = label, .owns_label = true });
         if (config.model) |saved| if (std.mem.eql(u8, saved, model.id)) {
             selected_model = index;
             has_saved_model = true;
@@ -596,49 +648,49 @@ fn runLoopConfig(io: std.Io, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !Ex
     }
     if (config.model) |saved| {
         if (!has_saved_model) {
-            const label = try std.fmt.allocPrint(std.heap.page_allocator, "Saved model [{s}]", .{saved});
-            errdefer std.heap.page_allocator.free(label);
+            const label = try std.fmt.allocPrint(allocator, "Saved model [{s}]", .{saved});
+            errdefer allocator.free(label);
             selected_model = model_choices.items.len;
-            try model_choices.append(std.heap.page_allocator, .{ .id = saved, .label = label, .owns_label = true });
+            try model_choices.append(allocator, .{ .id = saved, .label = label, .owns_label = true });
         }
     }
     const custom_model_choice = model_choices.items.len;
-    try model_choices.append(std.heap.page_allocator, .{ .id = null, .label = "Enter a custom model ID", .custom = true });
-    const model_labels = try std.heap.page_allocator.alloc([]const u8, model_choices.items.len);
-    defer std.heap.page_allocator.free(model_labels);
+    try model_choices.append(allocator, .{ .id = null, .label = "Enter a custom model ID", .custom = true });
+    const model_labels = try allocator.alloc([]const u8, model_choices.items.len);
+    defer allocator.free(model_labels);
     for (model_choices.items, 0..) |choice, index| model_labels[index] = choice.label;
-    const selected_choice = try selectConfigOption(stdout, "Default model", model_labels, selected_model);
+    const selected_choice = try selector.select(stdout, "Default model", model_labels, selected_model);
     if (selected_choice == custom_model_choice) {
         try stdout.writeAll("Model ID: ");
         try stdout.flush();
         const model_line = try readConfigLine(acquirer, stderr);
-        defer std.heap.page_allocator.free(model_line);
+        defer allocator.free(model_line);
         const model_value = std.mem.trim(u8, model_line, " \t\r\n");
         if (model_value.len == 0) {
             try stderr.writeAll("Model ID cannot be empty.\n");
             return .usage;
         }
-        const owned_model = try std.heap.page_allocator.dupe(u8, model_value);
-        if (config.model) |old_model| std.heap.page_allocator.free(old_model);
+        const owned_model = try allocator.dupe(u8, model_value);
+        if (config.model) |old_model| allocator.free(old_model);
         config.model = owned_model;
     } else if (model_choices.items[selected_choice].id) |selected_id| {
-        const owned_model = try std.heap.page_allocator.dupe(u8, selected_id);
-        if (config.model) |old_model| std.heap.page_allocator.free(old_model);
+        const owned_model = try allocator.dupe(u8, selected_id);
+        if (config.model) |old_model| allocator.free(old_model);
         config.model = owned_model;
     } else {
-        if (config.model) |old_model| std.heap.page_allocator.free(old_model);
+        if (config.model) |old_model| allocator.free(old_model);
         config.model = null;
     }
 
     const turn_choices = [_][]const u8{ "unlimited", "set a maximum" };
-    const turn_selection = try selectConfigOption(stdout, "Turn limit", &turn_choices, if (config.max_turns == null) 0 else 1);
+    const turn_selection = try selector.select(stdout, "Turn limit", &turn_choices, if (config.max_turns == null) 0 else 1);
     if (turn_selection == 0) {
         config.max_turns = null;
     } else {
         try stdout.print("Maximum turns (current: {d}): ", .{config.max_turns orelse 10});
         try stdout.flush();
         const turns_line = try readConfigLine(acquirer, stderr);
-        defer std.heap.page_allocator.free(turns_line);
+        defer allocator.free(turns_line);
         const turns_value = std.mem.trim(u8, turns_line, " \t\r\n");
         config.max_turns = std.fmt.parseInt(u32, turns_value, 10) catch {
             try stderr.writeAll("Maximum turns must be a positive integer.\n");
@@ -653,7 +705,7 @@ fn runLoopConfig(io: std.Io, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !Ex
     try stdout.print("Etiquette reminder interval (every N worker submissions, current: {d}): ", .{config.etiquette_reminder_every});
     try stdout.flush();
     const etiquette_line = try readConfigLine(acquirer, stderr);
-    defer std.heap.page_allocator.free(etiquette_line);
+    defer allocator.free(etiquette_line);
     const etiquette_value = std.mem.trim(u8, etiquette_line, " \t\r\n");
     config.etiquette_reminder_every = std.fmt.parseInt(u32, etiquette_value, 10) catch {
         try stderr.writeAll("Etiquette reminder interval must be a positive integer.\n");
@@ -664,11 +716,11 @@ fn runLoopConfig(io: std.Io, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !Ex
         return .usage;
     }
 
-    const saved_path = loop_config.save(std.heap.page_allocator, io, config) catch |err| {
+    const saved_path = loop_config.saveAtPath(allocator, io, try allocator.dupe(u8, effective_path), config) catch |err| {
         try stderr.print("Cannot save matcha loop config: {s}\n", .{@errorName(err)});
         return .failure;
     };
-    defer std.heap.page_allocator.free(saved_path);
+    defer allocator.free(saved_path);
     try stdout.print("Saved matcha loop defaults to {s}\n", .{saved_path});
     return .ok;
 }
@@ -1271,6 +1323,36 @@ pub fn acquireServeDirectory(
     };
 }
 
+/// Read one interactive line and consume its delimiter.
+///
+/// `takeDelimiterExclusive` leaves the newline in the reader, so a following
+/// prompt observes an empty line instead of the typed value. Interactive
+/// configuration asks for several values in a row, so each read must consume
+/// the terminator.
+fn takeInputLine(allocator: std.mem.Allocator, reader: *std.Io.Reader) DirectoryAcquireResult {
+    const maybe_line = reader.takeDelimiter('\n') catch return .{ .err = .{ .path_error = "" } };
+    const line = maybe_line orelse return .{ .err = .{ .missing_value = "directory" } };
+    return .{ .ok = allocator.dupe(u8, std.mem.trimEnd(u8, line, "\r\n")) catch return .{ .err = .{ .path_error = "" } } };
+}
+
+test "interactive line reads consume the delimiter between prompts" {
+    const a = std.testing.allocator;
+    var reader = std.Io.Reader.fixed("7\r\n2\n\nlast");
+
+    const readings = [_][]const u8{ "7", "2", "", "last" };
+    for (readings) |expected| {
+        const result = takeInputLine(a, &reader);
+        switch (result) {
+            .ok => |line| {
+                defer a.free(line);
+                try std.testing.expectEqualStrings(expected, line);
+            },
+            .err => return error.TestUnexpectedResult,
+        }
+    }
+    try std.testing.expectEqual(std.meta.Tag(DirectoryAcquireResult).err, std.meta.activeTag(takeInputLine(a, &reader)));
+}
+
 const StdinDirectoryAcquirer = struct {
     io: std.Io,
     reader: *std.Io.File.Reader,
@@ -1282,11 +1364,7 @@ const StdinDirectoryAcquirer = struct {
 
     fn readLineImpl(context: *anyopaque, allocator: std.mem.Allocator) DirectoryAcquireResult {
         const self: *StdinDirectoryAcquirer = @ptrCast(@alignCast(context));
-        const line = self.reader.interface.takeDelimiterExclusive('\n') catch |err| switch (err) {
-            error.EndOfStream => return .{ .err = .{ .missing_value = "directory" } },
-            else => return .{ .err = .{ .path_error = "" } },
-        };
-        return .{ .ok = allocator.dupe(u8, line) catch return .{ .err = .{ .path_error = "" } } };
+        return takeInputLine(allocator, &self.reader.interface);
     }
 
     fn acquirer(self: *StdinDirectoryAcquirer) DirectoryAcquirer {
@@ -3542,7 +3620,6 @@ test "etiquette droid hook reminds on direct submits and preserves resume" {
         .sub_path = "loop.json",
         .data = "{\"etiquette\":{\"reminder_every\":2}}",
     });
-
     var env = std.process.Environ.Map.init(a);
     defer env.deinit();
     try env.put("PATH", "/bin:/usr/bin");
@@ -3730,7 +3807,6 @@ test "etiquette agy hook delivers startup and user-turn reminders" {
     });
     try tmp.dir.createDirPath(io, "empty project");
     try tmp.dir.createDirPath(io, "transcripts");
-
     const repo = try std.process.currentPathAlloc(io, a);
     defer a.free(repo[0 .. repo.len + 1]);
     const relative_root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
@@ -3749,7 +3825,6 @@ test "etiquette agy hook delivers startup and user-turn reminders" {
         .sub_path = "loop.json",
         .data = "{\"etiquette\":{\"reminder_every\":2}}",
     });
-
     var env = std.process.Environ.Map.init(a);
     defer env.deinit();
     try env.put("PATH", "/bin:/usr/bin");
@@ -3978,7 +4053,7 @@ test "etiquette agy hook stays neutral for a managed child" {
     try std.testing.expect(std.mem.indexOf(u8, malformed.stderr.written(), "invalid hook event JSON") != null);
 }
 
-test "etiquette install writes agy named groups alongside codex" {
+test "etiquette install writes codex droid and agy hooks once" {
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -3998,8 +4073,12 @@ test "etiquette install writes agy named groups alongside codex" {
     defer a.free(codex);
     const gemini = try std.fs.path.join(a, &.{ home, ".gemini", "config" });
     defer a.free(gemini);
+    const factory = try std.fs.path.join(a, &.{ home, ".factory" });
+    defer a.free(factory);
     const codex_hooks = try std.fs.path.join(a, &.{ codex, "hooks.json" });
     defer a.free(codex_hooks);
+    const droid_hooks = try std.fs.path.join(a, &.{ factory, "hooks.json" });
+    defer a.free(droid_hooks);
     const agy_hooks = try std.fs.path.join(a, &.{ gemini, "hooks.json" });
     defer a.free(agy_hooks);
     const ignore_path = try std.fs.path.join(a, &.{ xdg, "git", "ignore" });
@@ -4008,6 +4087,8 @@ test "etiquette install writes agy named groups alongside codex" {
     defer a.free(matcha_exe);
     const expected_codex_command = try etiquette_install.hookCommandAlloc(a, matcha_exe, .codex);
     defer a.free(expected_codex_command);
+    const expected_droid_command = try etiquette_install.hookCommandAlloc(a, matcha_exe, .droid);
+    defer a.free(expected_droid_command);
     const expected_session_start = try etiquette_install.agyHookCommandAlloc(
         a,
         matcha_exe,
@@ -4023,11 +4104,18 @@ test "etiquette install writes agy named groups alongside codex" {
 
     try std.Io.Dir.cwd().createDirPath(io, codex);
     try std.Io.Dir.cwd().createDirPath(io, gemini);
+    try std.Io.Dir.cwd().createDirPath(io, factory);
     try std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(ignore_path).?);
     try std.Io.Dir.cwd().writeFile(io, .{
         .sub_path = codex_hooks,
         .data =
         \\{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"echo codex-user"}]}]}}
+        ,
+    });
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = droid_hooks,
+        .data =
+        \\{"Stop":[{"hooks":[{"type":"command","command":"echo droid-user"}]}]}
         ,
     });
     try std.Io.Dir.cwd().writeFile(io, .{
@@ -4045,12 +4133,13 @@ test "etiquette install writes agy named groups alongside codex" {
     try env.put("CODEX_HOME", codex);
     try env.put("PATH", "/usr/bin:/bin:/opt/homebrew/bin");
 
-    var first = try runInstallArgs(io, &env, root, matcha_exe, &.{ "codex", "agy" });
+    var first = try runInstallArgs(io, &env, root, matcha_exe, &.{ "codex", "droid", "agy" });
     defer first.deinit();
     try std.testing.expectEqual(ExitCode.ok, first.code);
     try std.testing.expectEqual(@as(usize, 0), first.stderr.written().len);
     try std.testing.expect(std.mem.indexOf(u8, first.stdout.written(), agy_hooks) != null);
     try std.testing.expect(std.mem.indexOf(u8, first.stdout.written(), "Review the active hooks with /hooks in agy.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, first.stdout.written(), droid_hooks) != null);
 
     const ignore_bytes = try std.Io.Dir.cwd().readFileAlloc(io, ignore_path, a, .limited(64 * 1024));
     defer a.free(ignore_bytes);
@@ -4064,6 +4153,15 @@ test "etiquette install writes agy named groups alongside codex" {
     try std.testing.expectEqual(@as(usize, 1), countCommandHandlers(codex_hook_object.get("SessionStart").?, expected_codex_command));
     try std.testing.expectEqual(@as(usize, 1), countCommandHandlers(codex_hook_object.get("UserPromptSubmit").?, expected_codex_command));
     try std.testing.expect(std.mem.indexOf(u8, codex_bytes, "echo codex-user") != null);
+
+    const droid_bytes = try std.Io.Dir.cwd().readFileAlloc(io, droid_hooks, a, .limited(64 * 1024));
+    defer a.free(droid_bytes);
+    var droid_document = try std.json.parseFromSlice(std.json.Value, a, droid_bytes, .{});
+    defer droid_document.deinit();
+    const droid_hook_object = droid_document.value.object;
+    try std.testing.expectEqual(@as(usize, 1), countCommandHandlers(droid_hook_object.get("SessionStart").?, expected_droid_command));
+    try std.testing.expectEqual(@as(usize, 1), countCommandHandlers(droid_hook_object.get("UserPromptSubmit").?, expected_droid_command));
+    try std.testing.expect(std.mem.indexOf(u8, droid_bytes, "echo droid-user") != null);
 
     const agy_bytes = try std.Io.Dir.cwd().readFileAlloc(io, agy_hooks, a, .limited(64 * 1024));
     defer a.free(agy_bytes);
@@ -4087,17 +4185,30 @@ test "etiquette install writes agy named groups alongside codex" {
         try std.testing.expect(handlers[0].object.get("matcher") == null);
     }
 
-    var second = try runInstallArgs(io, &env, root, matcha_exe, &.{ "codex", "agy" });
+    var second = try runInstallArgs(io, &env, root, matcha_exe, &.{ "codex", "droid", "agy" });
     defer second.deinit();
     try std.testing.expectEqual(ExitCode.ok, second.code);
-    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, second.stdout.written(), "Unchanged "));
+    try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, second.stdout.written(), "Unchanged "));
     try std.testing.expectEqual(@as(usize, 0), second.stderr.written().len);
+    const droid_second = try std.Io.Dir.cwd().readFileAlloc(io, droid_hooks, a, .limited(64 * 1024));
+    defer a.free(droid_second);
+    try std.testing.expectEqualStrings(droid_bytes, droid_second);
     const agy_second = try std.Io.Dir.cwd().readFileAlloc(io, agy_hooks, a, .limited(64 * 1024));
     defer a.free(agy_second);
     try std.testing.expectEqualStrings(agy_bytes, agy_second);
     const ignore_second = try std.Io.Dir.cwd().readFileAlloc(io, ignore_path, a, .limited(64 * 1024));
     defer a.free(ignore_second);
     try std.testing.expectEqualStrings("# keep\netiquette/\n", ignore_second);
+
+    // Selecting no harness installs every detected target.
+    var detected = try runInstallCommand(io, &env, root, matcha_exe, "");
+    defer detected.deinit();
+    try std.testing.expectEqual(ExitCode.ok, detected.code);
+    try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, detected.stdout.written(), "Unchanged "));
+    try std.testing.expectEqual(@as(usize, 0), detected.stderr.written().len);
+    const detected_agy = try std.Io.Dir.cwd().readFileAlloc(io, agy_hooks, a, .limited(64 * 1024));
+    defer a.free(detected_agy);
+    try std.testing.expectEqualStrings(agy_bytes, detected_agy);
 
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = agy_hooks, .data = "{broken" });
     var malformed = try runInstallArgs(io, &env, root, matcha_exe, &.{"agy"});
@@ -4945,4 +5056,308 @@ test "CLI rejects unsupported enabled verifier policy before worker but permits 
             try std.testing.expect(std.mem.indexOf(u8, diagnostic.written(), "agy") != null);
         }
     }
+}
+
+const ConfigScriptInput = struct {
+    reader: std.Io.Reader,
+    interactive: bool = true,
+
+    fn isInteractiveImpl(context: *anyopaque) bool {
+        const self: *ConfigScriptInput = @ptrCast(@alignCast(context));
+        return self.interactive;
+    }
+
+    fn readLineImpl(context: *anyopaque, allocator: std.mem.Allocator) DirectoryAcquireResult {
+        const self: *ConfigScriptInput = @ptrCast(@alignCast(context));
+        return takeInputLine(allocator, &self.reader);
+    }
+
+    fn acquirer(self: *ConfigScriptInput) DirectoryAcquirer {
+        return .{
+            .context = @ptrCast(self),
+            .isInteractiveFn = ConfigScriptInput.isInteractiveImpl,
+            .readLineFn = ConfigScriptInput.readLineImpl,
+        };
+    }
+};
+
+const InitialConfigSelector = struct {
+    calls: usize = 0,
+
+    fn selectFn(
+        context: *anyopaque,
+        stdout: *std.Io.Writer,
+        title: []const u8,
+        choices: []const []const u8,
+        initial: usize,
+    ) anyerror!usize {
+        _ = stdout;
+        _ = title;
+        _ = choices;
+        const self: *InitialConfigSelector = @ptrCast(@alignCast(context));
+        self.calls += 1;
+        return initial;
+    }
+
+    fn selector(self: *InitialConfigSelector) ConfigSelector {
+        return .{ .context = @ptrCast(self), .selectFn = InitialConfigSelector.selectFn };
+    }
+};
+
+test "interactive loop config saves backend model turns and interval" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "loop.json",
+        .data =
+        \\{"backend":"codex","model":"keep-model","max_turns":5,"verifier":"droid","token_budget":500,"etiquette":{"reminder_every":4}}
+        ,
+    });
+    const config_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/loop.json", .{tmp.sub_path});
+    defer a.free(config_path);
+
+    var input: ConfigScriptInput = .{ .reader = .fixed("7\n2\n") };
+    var selector: InitialConfigSelector = .{};
+    var stdout_buffer: [4096]u8 = undefined;
+    var stdout: std.Io.Writer = .fixed(&stdout_buffer);
+    var stderr_buffer: [4096]u8 = undefined;
+    var stderr: std.Io.Writer = .fixed(&stderr_buffer);
+
+    const code = try runLoopConfigWith(io, &stdout, &stderr, input.acquirer(), selector.selector(), config_path);
+    try std.testing.expectEqual(ExitCode.ok, code);
+    try std.testing.expectEqual(@as(usize, 3), selector.calls);
+    try std.testing.expect(std.mem.indexOf(u8, stdout_buffer[0..stdout.end], "Saved matcha loop defaults to ") != null);
+
+    const bytes = try tmp.dir.readFileAlloc(io, "loop.json", a, .limited(64 * 1024));
+    defer a.free(bytes);
+    var document = try std.json.parseFromSlice(std.json.Value, a, bytes, .{});
+    defer document.deinit();
+    const object = document.value.object;
+    try std.testing.expectEqualStrings("codex", object.get("backend").?.string);
+    try std.testing.expectEqualStrings("keep-model", object.get("model").?.string);
+    try std.testing.expectEqual(@as(i64, 7), object.get("max_turns").?.integer);
+    try std.testing.expectEqualStrings("droid", object.get("verifier").?.string);
+    try std.testing.expectEqual(@as(i64, 500), object.get("token_budget").?.integer);
+    try std.testing.expectEqual(@as(i64, 2), object.get("etiquette").?.object.get("reminder_every").?.integer);
+}
+
+test "etiquette agy CLI replays the 1.5.17 observation fixture" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "transcripts");
+    try tmp.dir.createDirPath(io, "project/etiquette");
+    try tmp.dir.createDirPath(io, "other/etiquette");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "project/etiquette/10-rules.md",
+        .data = "Follow project rules.\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "other/etiquette/10-rules.md",
+        .data = "Follow other rules.\n",
+    });
+
+    const repo = try std.process.currentPathAlloc(io, a);
+    defer a.free(repo[0 .. repo.len + 1]);
+    const relative_root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer a.free(relative_root);
+    const transcripts = try std.fs.path.join(a, &.{ repo, relative_root, "transcripts" });
+    defer a.free(transcripts);
+    const state_root = try std.fs.path.join(a, &.{ repo, relative_root, "state" });
+    defer a.free(state_root);
+    const project = try std.fs.path.join(a, &.{ repo, relative_root, "project" });
+    defer a.free(project);
+    const other_project = try std.fs.path.join(a, &.{ repo, relative_root, "other" });
+    defer a.free(other_project);
+    const config_path = try std.fs.path.join(a, &.{ repo, relative_root, "loop.json" });
+    defer a.free(config_path);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "loop.json",
+        .data = "{\"etiquette\":{\"reminder_every\":2}}",
+    });
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("PATH", "/bin:/usr/bin");
+
+    const fixture = try std.Io.Dir.cwd().readFileAlloc(
+        io,
+        "tests/fixtures/etiquette/agy.jsonl",
+        a,
+        .limited(2 * 1024 * 1024),
+    );
+    defer a.free(fixture);
+
+    const Expect = struct {
+        newSubmissions: ?u32 = null,
+        totalSubmissions: ?u32 = null,
+    };
+    const Step = struct {
+        type: []const u8,
+        case: ?[]const u8 = null,
+        hook: ?[]const u8 = null,
+        append: ?[]const u8 = null,
+        deleteTranscript: bool = false,
+        expect: ?Expect = null,
+    };
+    const CaseContent = struct {
+        name: []u8,
+        path: []u8,
+        bytes: std.ArrayList(u8) = .empty,
+    };
+
+    var cases = std.StringHashMap(CaseContent).init(a);
+    defer {
+        var key_iterator = cases.keyIterator();
+        while (key_iterator.next()) |key| a.free(key.*);
+        var iterator = cases.valueIterator();
+        while (iterator.next()) |case| {
+            a.free(case.name);
+            a.free(case.path);
+            case.bytes.deinit(a);
+        }
+        cases.deinit();
+    }
+    var started = std.StringHashMap(void).init(a);
+    defer {
+        var key_iterator = started.keyIterator();
+        while (key_iterator.next()) |key| a.free(key.*);
+        started.deinit();
+    }
+
+    const hooks = @import("etiquette_hooks.zig");
+    var saw_meta = false;
+    var processed_steps: usize = 0;
+
+    var line_iterator = std.mem.splitScalar(u8, fixture, '\n');
+    while (line_iterator.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \t\r");
+        if (line.len == 0) continue;
+        var step_arena = std.heap.ArenaAllocator.init(a);
+        defer step_arena.deinit();
+        const step_allocator = step_arena.allocator();
+        var parsed = std.json.parseFromSlice(Step, step_allocator, line, .{
+            .ignore_unknown_fields = true,
+        }) catch |err| {
+            std.debug.panic("invalid agy fixture line ({s}): {s}", .{ @errorName(err), line });
+        };
+        defer parsed.deinit();
+        const step = parsed.value;
+        if (std.mem.eql(u8, step.type, "meta")) {
+            var meta = try std.json.parseFromSlice(std.json.Value, step_allocator, line, .{});
+            defer meta.deinit();
+            const object = meta.value.object;
+            try std.testing.expectEqualStrings("agy-hooks", object.get("fixture").?.string);
+            try std.testing.expectEqualStrings("1.5.17", object.get("cliVersion").?.string);
+            saw_meta = true;
+            continue;
+        }
+        try std.testing.expectEqualStrings("step", step.type);
+        const case_name = step.case.?;
+
+        if (!cases.contains(case_name)) {
+            const name = try std.fmt.allocPrint(a, "{s}.jsonl", .{case_name});
+            errdefer a.free(name);
+            const transcript_path = try std.fs.path.join(a, &.{ transcripts, name });
+            errdefer a.free(transcript_path);
+            try cases.put(try a.dupe(u8, case_name), .{ .name = name, .path = transcript_path });
+        }
+        const case = cases.getPtr(case_name).?;
+        if (step.append) |append| {
+            try case.bytes.appendSlice(a, append);
+            const relative = try std.fmt.allocPrint(a, "transcripts/{s}", .{case.name});
+            defer a.free(relative);
+            try tmp.dir.writeFile(io, .{ .sub_path = relative, .data = case.bytes.items });
+        }
+        if (step.deleteTranscript) {
+            const relative = try std.fmt.allocPrint(a, "transcripts/{s}", .{case.name});
+            defer a.free(relative);
+            tmp.dir.deleteFile(io, relative) catch {};
+        }
+
+        var event = try std.json.parseFromSlice(std.json.Value, step_allocator, step.hook.?, .{});
+        defer event.deinit();
+        const event_object = event.value.object;
+        const event_name = event_object.get("hookEventName").?.string;
+        const conversation = event_object.get("conversationId").?.string;
+        const workspaces = event_object.get("workspacePaths").?.array.items;
+        const kind: ?[]const u8 = if (std.mem.eql(u8, event_name, "SessionStart"))
+            "session-start"
+        else if (std.mem.eql(u8, event_name, "PreInvocation"))
+            "pre-invocation"
+        else
+            null;
+        // Resumed and never-started conversations have no SessionStart in the
+        // fixture; the CLI stays neutral until a session is activated.
+        if (kind == null) continue;
+
+        const with_transcript = try std.mem.replaceOwned(u8, step_allocator, step.hook.?, "{{TRANSCRIPT}}", case.path);
+        const with_project = try std.mem.replaceOwned(u8, step_allocator, with_transcript, "/work/project", project);
+        const payload = try std.mem.replaceOwned(u8, step_allocator, with_project, "/work/other", other_project);
+        var hook_run = try runAgyHook(io, &env, state_root, config_path, kind.?, payload);
+        defer hook_run.deinit();
+        try std.testing.expectEqual(ExitCode.ok, hook_run.code);
+        if (std.mem.eql(u8, kind.?, "session-start") and workspaces.len != 1) {
+            try std.testing.expect(std.mem.indexOf(u8, hook_run.stderr.written(), "cannot verify a single workspace") != null);
+        } else {
+            try std.testing.expectEqual(@as(usize, 0), hook_run.stderr.written().len);
+        }
+        processed_steps += 1;
+
+        const activated = std.mem.eql(u8, kind.?, "session-start") and workspaces.len == 1;
+        if (activated) {
+            try started.put(try a.dupe(u8, case_name), {});
+        }
+        const expected = step.expect orelse Expect{};
+        const expected_inject: usize = if (std.mem.eql(u8, kind.?, "session-start"))
+            (if (activated) 1 else 0)
+        else blk: {
+            const new = expected.newSubmissions orelse 0;
+            const total = expected.totalSubmissions orelse 0;
+            const has_state = started.contains(case_name);
+            break :blk if (has_state and new > 0 and total >= 3 and total % 2 == 1) 1 else 0;
+        };
+
+        var output = try std.json.parseFromSlice(std.json.Value, a, hook_run.stdout.written(), .{});
+        defer output.deinit();
+        if (expected_inject == 0) {
+            try std.testing.expectEqualStrings("{}\n", hook_run.stdout.written());
+        } else {
+            const steps_value = output.value.object.get("injectSteps") orelse {
+                std.debug.panic("expected inject for case {s} kind {s} new={?} total={?}, got {s}", .{
+                    case_name,
+                    kind.?,
+                    expected.newSubmissions,
+                    expected.totalSubmissions,
+                    hook_run.stdout.written(),
+                });
+            };
+            const steps = steps_value.array.items;
+            try std.testing.expectEqual(@as(usize, 1), steps.len);
+            const message = steps[0].object.get("systemMessage").?.object.get("systemMessage").?.string;
+            if (std.mem.eql(u8, kind.?, "session-start")) {
+                try std.testing.expect(std.mem.indexOf(u8, message, "Follow all project etiquette below") != null);
+            } else {
+                try std.testing.expectEqualStrings(etiquette.reminder_sentence, message);
+            }
+        }
+
+        if (started.contains(case_name)) {
+            const state_path = try hooks.statePathAlloc(a, state_root, hooks.harness_agy, conversation);
+            defer a.free(state_path);
+            const bytes = try std.Io.Dir.cwd().readFileAlloc(io, state_path, a, .limited(16 * 1024));
+            defer a.free(bytes);
+            var state = try std.json.parseFromSlice(hooks.SessionState, a, bytes, .{ .allocate = .alloc_always });
+            defer state.deinit();
+            if (std.mem.eql(u8, kind.?, "pre-invocation")) {
+                try std.testing.expectEqual(expected.totalSubmissions orelse 0, state.value.submissions);
+            }
+        }
+    }
+
+    try std.testing.expect(saw_meta);
+    try std.testing.expect(processed_steps >= 8);
 }

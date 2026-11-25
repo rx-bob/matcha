@@ -2326,12 +2326,7 @@ test "worker continuations receive reminders at default and configured intervals
     try tmp.dir.createDirPath(io, etiquette.directory_name);
     try tmp.dir.writeFile(io, .{ .sub_path = "etiquette/10-build.md", .data = "Build cleanly.\n" });
 
-    const Case = struct {
-        interval: u32,
-        calls: usize,
-        reminders: []const usize,
-    };
-    const cases = [_]Case{
+    const cases = [_]ReminderCase{
         .{ .interval = 5, .calls = 11, .reminders = &.{ 5, 10 } },
         .{ .interval = 2, .calls = 5, .reminders = &.{ 2, 4 } },
         .{ .interval = 1, .calls = 3, .reminders = &.{ 1, 2 } },
@@ -2339,70 +2334,91 @@ test "worker continuations receive reminders at default and configured intervals
     };
 
     for (cases, 0..) |case, case_index| {
-        const store_dir = try std.fmt.allocPrint(allocator, "{s}/loops-{d}", .{ root, case_index });
-        defer allocator.free(store_dir);
-        var store = try store_mod.Store.init(allocator, io, store_dir);
-        defer store.deinit();
-        const id = try std.fmt.allocPrint(allocator, "reminders-{d}", .{case_index});
-        defer allocator.free(id);
-        try store.createLoop(.{
-            .id = id,
-            .status = .paused,
-            .backend = .codex,
-            .verify_enabled = false,
-            .cwd = root,
-            .objective = "Keep working.",
-            .etiquette_interval = case.interval,
-            .started_at_ms = 1,
-            .updated_at_ms = 1,
-        });
-
-        const script = try allocator.alloc(FakeStep, case.calls);
-        defer allocator.free(script);
-        @memset(script, .worker_progress);
-        script[case.calls - 1] = .worker_complete;
-
-        var environment = std.process.Environ.Map.init(allocator);
-        defer environment.deinit();
-        try environment.put("PATH", "/bin:/usr/bin");
-        var output = std.Io.Writer.Allocating.init(allocator);
-        defer output.deinit();
-        var diagnostics = std.Io.Writer.Allocating.init(allocator);
-        defer diagnostics.deinit();
-        var fake = FakeRunner{ .store = &store, .script = script };
-        defer fake.deinit(allocator);
-        const result = try resumeLoopWithOptions(.{
-            .allocator = allocator,
-            .io = io,
-            .store = &store,
-            .parent_environment = &environment,
-            .runner = fake.runner(),
-            .stdout = &output.writer,
-            .stderr = &diagnostics.writer,
-        }, id, .{});
-        try std.testing.expectEqual(ExitCode.ok, result);
-        try std.testing.expectEqual(case.calls, fake.calls.items.len);
-
-        for (fake.calls.items, 0..) |call, index| {
-            try std.testing.expect(!call.is_verifier);
-            try std.testing.expect(std.mem.indexOf(u8, call.prompt, "Keep working.") != null);
-            const has_startup = std.mem.indexOf(u8, call.prompt, "Follow all project etiquette below") != null;
-            const has_reminder = std.mem.indexOf(u8, call.prompt, etiquette.reminder_sentence) != null;
-            try std.testing.expectEqual(index == 0, has_startup);
-            var expected_reminder = false;
-            for (case.reminders) |boundary| {
-                if (boundary == index) expected_reminder = true;
-            }
-            try std.testing.expectEqual(expected_reminder, has_reminder);
+        for ([_]backend.BackendKind{ .codex, .droid, .agy }, 0..) |kind, backend_index| {
+            try runReminderCase(allocator, io, root, case, kind, case_index, backend_index);
         }
-
-        var final_state = try store.loadState(id);
-        defer final_state.deinit();
-        try std.testing.expect(final_state.value.etiquette_active);
-        try std.testing.expect(final_state.value.etiquette_initialized);
-        try std.testing.expectEqual(case.interval, final_state.value.etiquette_interval);
-        try std.testing.expectEqual(@as(u32, @intCast(case.calls)), final_state.value.etiquette_submissions);
     }
+}
+
+const ReminderCase = struct {
+    interval: u32,
+    calls: usize,
+    reminders: []const usize,
+};
+
+fn runReminderCase(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    root: []const u8,
+    case: ReminderCase,
+    kind: backend.BackendKind,
+    case_index: usize,
+    backend_index: usize,
+) !void {
+    const store_dir = try std.fmt.allocPrint(allocator, "{s}/loops-{d}-{d}", .{ root, case_index, backend_index });
+    defer allocator.free(store_dir);
+    var store = try store_mod.Store.init(allocator, io, store_dir);
+    defer store.deinit();
+    const id = try std.fmt.allocPrint(allocator, "reminders-{d}-{s}", .{ case_index, @tagName(kind) });
+    defer allocator.free(id);
+    try store.createLoop(.{
+        .id = id,
+        .status = .paused,
+        .backend = kind,
+        .verify_enabled = false,
+        .cwd = root,
+        .objective = "Keep working.",
+        .etiquette_interval = case.interval,
+        .started_at_ms = 1,
+        .updated_at_ms = 1,
+    });
+
+    const script = try allocator.alloc(FakeStep, case.calls);
+    defer allocator.free(script);
+    @memset(script, .worker_progress);
+    script[case.calls - 1] = .worker_complete;
+
+    var environment = std.process.Environ.Map.init(allocator);
+    defer environment.deinit();
+    try environment.put("PATH", "/bin:/usr/bin");
+    var output = std.Io.Writer.Allocating.init(allocator);
+    defer output.deinit();
+    var diagnostics = std.Io.Writer.Allocating.init(allocator);
+    defer diagnostics.deinit();
+    var fake = FakeRunner{ .store = &store, .script = script };
+    defer fake.deinit(allocator);
+    const result = try resumeLoopWithOptions(.{
+        .allocator = allocator,
+        .io = io,
+        .store = &store,
+        .parent_environment = &environment,
+        .runner = fake.runner(),
+        .stdout = &output.writer,
+        .stderr = &diagnostics.writer,
+    }, id, .{});
+    try std.testing.expectEqual(ExitCode.ok, result);
+    try std.testing.expectEqual(case.calls, fake.calls.items.len);
+
+    for (fake.calls.items, 0..) |call, index| {
+        try std.testing.expectEqual(kind, call.backend);
+        try std.testing.expect(!call.is_verifier);
+        try std.testing.expect(std.mem.indexOf(u8, call.prompt, "Keep working.") != null);
+        const has_startup = std.mem.indexOf(u8, call.prompt, "Follow all project etiquette below") != null;
+        const has_reminder = std.mem.indexOf(u8, call.prompt, etiquette.reminder_sentence) != null;
+        try std.testing.expectEqual(index == 0, has_startup);
+        var expected_reminder = false;
+        for (case.reminders) |boundary| {
+            if (boundary == index) expected_reminder = true;
+        }
+        try std.testing.expectEqual(expected_reminder, has_reminder);
+    }
+
+    var final_state = try store.loadState(id);
+    defer final_state.deinit();
+    try std.testing.expect(final_state.value.etiquette_active);
+    try std.testing.expect(final_state.value.etiquette_initialized);
+    try std.testing.expectEqual(case.interval, final_state.value.etiquette_interval);
+    try std.testing.expectEqual(@as(u32, @intCast(case.calls)), final_state.value.etiquette_submissions);
 }
 
 test "first worker turn carries project etiquette for every backend" {

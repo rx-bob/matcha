@@ -169,7 +169,7 @@ fn writeStartupReport(
     );
 }
 
-fn handleConnection(io: std.Io, stream: net.Stream, scanner: *serve_catalog.Scanner) !void {
+pub fn handleConnection(io: std.Io, stream: net.Stream, scanner: *serve_catalog.Scanner) !void {
     var read_buffer: [4096]u8 = undefined;
     var write_buffer: [8192]u8 = undefined;
     var stream_reader = stream.reader(io, &read_buffer);
@@ -177,15 +177,14 @@ fn handleConnection(io: std.Io, stream: net.Stream, scanner: *serve_catalog.Scan
     const reader: *std.Io.Reader = &stream_reader.interface;
     const writer: *std.Io.Writer = &stream_writer.interface;
 
-    const request_line = reader.takeDelimiterExclusive('\n') catch |err| switch (err) {
-        error.EndOfStream => return,
+    const request_line = reader.takeDelimiter('\n') catch |err| switch (err) {
         error.StreamTooLong => {
             try writeStatus(writer, .bad_request, "text/plain; charset=utf-8", "request line too long");
             try writer.flush();
             return;
         },
         else => return err,
-    };
+    } orelse return;
 
     const trimmed = std.mem.trim(u8, request_line, " \t\r");
     const method_end = std.mem.indexOfScalar(u8, trimmed, ' ') orelse {
@@ -201,15 +200,14 @@ fn handleConnection(io: std.Io, stream: net.Stream, scanner: *serve_catalog.Scan
 
     // Drain remaining headers (bounded by buffer capacity).
     while (true) {
-        const header = reader.takeDelimiterExclusive('\n') catch |err| switch (err) {
-            error.EndOfStream => break,
+        const header = reader.takeDelimiter('\n') catch |err| switch (err) {
             error.StreamTooLong => {
                 try writeStatus(writer, .bad_request, "text/plain; charset=utf-8", "headers too large");
                 try writer.flush();
                 return;
             },
             else => return err,
-        };
+        } orelse break;
         const header_trimmed = std.mem.trim(u8, header, " \t\r");
         if (header_trimmed.len == 0) break;
     }

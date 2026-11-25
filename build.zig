@@ -90,15 +90,33 @@ pub fn build(b: *std.Build) void {
             "etiquette droid hook preserves lifecycle identity",
             "etiquette droid hook reminds on direct submits and preserves resume",
             "etiquette agy hook delivers startup and user-turn reminders",
+            "etiquette agy CLI replays the 1.5.17 observation fixture",
             "etiquette agy hook stays neutral for a managed child",
+            "interactive line reads consume the delimiter between prompts",
+            "interactive loop config saves backend model turns and interval",
             "etiquette install writes codex hooks and git exclusion once",
             "etiquette install writes droid hooks and preserves effective handlers",
-            "etiquette install writes agy named groups alongside codex",
+            "etiquette install writes codex droid and agy hooks once",
             "etiquette install rejects malformed hooks and unknown harness before writes",
             "etiquette install rejects malformed droid hooks before writes",
         },
     });
     const run_cli_loop_tests = b.addRunArtifact(cli_loop_tests);
+
+    const serve_http_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/serve_http_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{.{ .name = "matcha", .module = matcha_module }},
+        }),
+        .filters = &.{
+            "handleConnection answers a normal request with headers",
+            "handleConnection drains request headers",
+        },
+    });
+    const run_serve_http_tests = b.addRunArtifact(serve_http_tests);
 
     const exe_tests = b.addTest(.{
         .root_module = exe.root_module,
@@ -143,6 +161,7 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&run_module_tests.step);
     test_step.dependOn(&run_cli_loop_tests.step);
+    test_step.dependOn(&run_serve_http_tests.step);
     test_step.dependOn(&run_exe_tests.step);
     test_step.dependOn(&run_ownership_tests.step);
     test_step.dependOn(&run_toon_tests.step);
