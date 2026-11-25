@@ -90,8 +90,79 @@ pub fn handle(
 
     switch (parsed.value.kind()) {
         .session_start => try handleSessionStart(allocator, io, environment, options, parsed.value, stdout, stderr),
-        .user_prompt_submit, .stop, .unknown => {},
+        .user_prompt_submit => try handleUserPromptSubmit(allocator, io, options, parsed.value, stdout, stderr),
+        .stop, .unknown => {},
     }
+}
+
+fn handleUserPromptSubmit(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    options: HandleOptions,
+    event: Event,
+    stdout: *std.Io.Writer,
+    stderr: *std.Io.Writer,
+) !void {
+    const session_id = event.session_id orelse {
+        try stderr.writeAll("Droid UserPromptSubmit hook: missing session_id.\n");
+        return;
+    };
+    if (!etiquette_hooks.validSessionId(session_id)) {
+        try stderr.writeAll("Droid UserPromptSubmit hook: session_id is empty or too long.\n");
+        return;
+    }
+
+    const turn_id = (try turnIdAlloc(allocator, io, event, stderr)) orelse return;
+    defer allocator.free(turn_id);
+
+    var store = etiquette_hooks.StateStore.init(allocator, io, options.state_root) catch |err| {
+        try stderr.print("Droid UserPromptSubmit hook: cannot resolve state directory: {s}\n", .{@errorName(err)});
+        return;
+    };
+    defer store.deinit();
+
+    const result = store.submit(etiquette_hooks.harness_droid, session_id, turn_id) catch |err| switch (err) {
+        error.InvalidTurnId => {
+            try stderr.writeAll("Droid UserPromptSubmit hook: message_id is empty or too long.\n");
+            return;
+        },
+        else => {
+            try stderr.print("Droid UserPromptSubmit hook: cannot record submission: {s}\n", .{@errorName(err)});
+            return;
+        },
+    };
+    if (result != .reminder) return;
+
+    const encoded = try etiquette_hooks.contextAllocFor(allocator, "UserPromptSubmit", etiquette.reminder_sentence);
+    defer allocator.free(encoded);
+    try stdout.writeAll(encoded);
+    try stdout.writeByte('\n');
+}
+
+fn turnIdAlloc(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    event: Event,
+    stderr: *std.Io.Writer,
+) !?[]u8 {
+    if (event.message_id) |message_id| {
+        if (!etiquette_hooks.validTurnId(message_id)) {
+            try stderr.writeAll("Droid UserPromptSubmit hook: message_id is empty or too long.\n");
+            return null;
+        }
+        return try allocator.dupe(u8, message_id);
+    }
+
+    // Droid may omit message_id. Every submit callback is then a distinct
+    // turn, including consecutive callbacks with identical prompt text.
+    var random_bytes: [8]u8 = undefined;
+    io.random(&random_bytes);
+    const random_value = std.mem.readInt(u64, &random_bytes, .big);
+    const timestamp = std.Io.Clock.real.now(io).toMilliseconds();
+    return try std.fmt.allocPrint(allocator, "noid-{x}-{x:0>16}", .{
+        @as(u64, @intCast(@max(0, timestamp))),
+        random_value,
+    });
 }
 
 fn handleSessionStart(
@@ -376,6 +447,32 @@ fn sessionEvent(
     }, .{});
 }
 
+const PromptFixture = struct {
+    session_id: []const u8,
+    transcript_path: []const u8 = "/tmp/droid-session.jsonl",
+    cwd: []const u8,
+    permission_mode: []const u8 = "auto-low",
+    hook_event_name: []const u8 = "UserPromptSubmit",
+    message_id: ?[]const u8 = null,
+    prompt: []const u8,
+    has_images: bool = false,
+};
+
+fn promptEvent(
+    allocator: std.mem.Allocator,
+    session_id: []const u8,
+    cwd: []const u8,
+    message_id: ?[]const u8,
+    prompt: []const u8,
+) ![]u8 {
+    return std.json.Stringify.valueAlloc(allocator, PromptFixture{
+        .session_id = session_id,
+        .cwd = cwd,
+        .message_id = message_id,
+        .prompt = prompt,
+    }, .{});
+}
+
 fn readState(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -520,6 +617,180 @@ test "Droid replacement and child identities keep independent counters" {
     const parent_after_child = try readStateBytes(a, io, paths.state_root, "session-parent");
     defer a.free(parent_after_child);
     try std.testing.expectEqualStrings(parent_before, parent_after_child);
+}
+
+test "parses versioned Droid UserPromptSubmit fixtures with and without message_id" {
+    const a = std.testing.allocator;
+
+    var with_id = try parseEvent(a, @embedFile("../tests/fixtures/etiquette/droid_user_prompt_submit_v1.json"));
+    defer with_id.deinit();
+    try std.testing.expectEqual(EventKind.user_prompt_submit, with_id.value.kind());
+    try std.testing.expectEqualStrings("message-6", with_id.value.message_id.?);
+    try std.testing.expectEqualStrings("repeat this prompt", with_id.value.prompt.?);
+
+    var without_id = try parseEvent(a, @embedFile("../tests/fixtures/etiquette/droid_user_prompt_submit_no_id_v1.json"));
+    defer without_id.deinit();
+    try std.testing.expectEqual(EventKind.user_prompt_submit, without_id.value.kind());
+    try std.testing.expect(without_id.value.message_id == null);
+    try std.testing.expectEqualStrings("same text every time", without_id.value.prompt.?);
+}
+
+test "Droid direct submits count callbacks and emit reminders" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths = try Paths.init(a, io, &tmp);
+    defer paths.deinit(a);
+
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("PATH", "/bin:/usr/bin");
+
+    var store = try etiquette_hooks.StateStore.init(a, io, paths.state_root);
+    defer store.deinit();
+    try std.testing.expect(try store.activate(etiquette_hooks.harness_droid, "session-submit", paths.project, 2));
+
+    const events = struct {
+        fn prompt(allocator: std.mem.Allocator, cwd: []const u8, message_id: ?[]const u8) ![]u8 {
+            return promptEvent(allocator, "session-submit", cwd, message_id, "same text every time");
+        }
+
+        fn tool(allocator: std.mem.Allocator, cwd: []const u8, name: []const u8) ![]u8 {
+            const Fixture = struct {
+                session_id: []const u8 = "session-submit",
+                transcript_path: []const u8 = "/tmp/droid-session.jsonl",
+                cwd: []const u8,
+                permission_mode: []const u8 = "auto-low",
+                hook_event_name: []const u8,
+                tool_execution_count: u32 = 2,
+                stop_hook_active: bool = false,
+                task_name: []const u8 = "task",
+            };
+            return std.json.Stringify.valueAlloc(allocator, Fixture{
+                .cwd = cwd,
+                .hook_event_name = name,
+            }, .{});
+        }
+    };
+
+    const first = try events.prompt(a, paths.project, "message-1");
+    defer a.free(first);
+    var first_run = try runHook(a, io, &env, paths.state_root, first);
+    defer first_run.deinit();
+    try std.testing.expectEqual(@as(usize, 0), first_run.stdout.written().len);
+
+    const second = try events.prompt(a, paths.project, "message-2");
+    defer a.free(second);
+    var second_run = try runHook(a, io, &env, paths.state_root, second);
+    defer second_run.deinit();
+    try std.testing.expectEqual(@as(usize, 0), second_run.stdout.written().len);
+
+    const third = try events.prompt(a, paths.project, "message-3");
+    defer a.free(third);
+    var third_run = try runHook(a, io, &env, paths.state_root, third);
+    defer third_run.deinit();
+    try expectPromptReminder(a, &third_run);
+
+    const replay = try events.prompt(a, paths.project, "message-3");
+    defer a.free(replay);
+    var replay_run = try runHook(a, io, &env, paths.state_root, replay);
+    defer replay_run.deinit();
+    try std.testing.expectEqual(@as(usize, 0), replay_run.stdout.written().len);
+    try std.testing.expectEqual(@as(usize, 0), replay_run.stderr.written().len);
+
+    const fourth = try events.prompt(a, paths.project, null);
+    defer a.free(fourth);
+    var fourth_run = try runHook(a, io, &env, paths.state_root, fourth);
+    defer fourth_run.deinit();
+    try std.testing.expectEqual(@as(usize, 0), fourth_run.stdout.written().len);
+
+    const fifth = try events.prompt(a, paths.project, null);
+    defer a.free(fifth);
+    var fifth_run = try runHook(a, io, &env, paths.state_root, fifth);
+    defer fifth_run.deinit();
+    try expectPromptReminder(a, &fifth_run);
+
+    const before_tool = try readStateBytes(a, io, paths.state_root, "session-submit");
+    defer a.free(before_tool);
+    for ([_][]const u8{ "Stop", "PreToolUse", "SubagentStop" }) |name| {
+        const tool_event = try events.tool(a, paths.project, name);
+        defer a.free(tool_event);
+        var tool_run = try runHook(a, io, &env, paths.state_root, tool_event);
+        defer tool_run.deinit();
+        try std.testing.expectEqual(@as(usize, 0), tool_run.stdout.written().len);
+        try std.testing.expectEqual(@as(usize, 0), tool_run.stderr.written().len);
+    }
+    const after_tool = try readStateBytes(a, io, paths.state_root, "session-submit");
+    defer a.free(after_tool);
+    try std.testing.expectEqualStrings(before_tool, after_tool);
+
+    const resume_event = try sessionEvent(a, "session-submit", paths.project, "resume", null, null);
+    defer a.free(resume_event);
+    var resumed = try runHook(a, io, &env, paths.state_root, resume_event);
+    defer resumed.deinit();
+    try std.testing.expectEqual(@as(usize, 0), resumed.stdout.written().len);
+    const after_resume = try readStateBytes(a, io, paths.state_root, "session-submit");
+    defer a.free(after_resume);
+    try std.testing.expectEqualStrings(before_tool, after_resume);
+
+    const sixth = try events.prompt(a, paths.project, null);
+    defer a.free(sixth);
+    var sixth_run = try runHook(a, io, &env, paths.state_root, sixth);
+    defer sixth_run.deinit();
+    try std.testing.expectEqual(@as(usize, 0), sixth_run.stdout.written().len);
+
+    const seventh = try events.prompt(a, paths.project, null);
+    defer a.free(seventh);
+    var seventh_run = try runHook(a, io, &env, paths.state_root, seventh);
+    defer seventh_run.deinit();
+    try expectPromptReminder(a, &seventh_run);
+
+    const after_seventh = try readStateBytes(a, io, paths.state_root, "session-submit");
+    defer a.free(after_seventh);
+
+    var state = try readState(a, io, paths.state_root, "session-submit");
+    defer state.deinit();
+    try std.testing.expectEqual(@as(u32, 7), state.value.submissions);
+    try std.testing.expectEqual(@as(u32, 2), state.value.interval);
+
+    const invalid_id = try events.prompt(a, paths.project, "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx");
+    defer a.free(invalid_id);
+    var invalid = try runHook(a, io, &env, paths.state_root, invalid_id);
+    defer invalid.deinit();
+    try std.testing.expectEqual(@as(usize, 0), invalid.stdout.written().len);
+    try std.testing.expect(std.mem.indexOf(u8, invalid.stderr.written(), "message_id") != null);
+
+    const unknown = try promptEvent(a, "session-unknown", paths.project, null, "same text every time");
+    defer a.free(unknown);
+    var unknown_run = try runHook(a, io, &env, paths.state_root, unknown);
+    defer unknown_run.deinit();
+    try std.testing.expectEqual(@as(usize, 0), unknown_run.stdout.written().len);
+    const unknown_path = try etiquette_hooks.statePathAlloc(a, paths.state_root, etiquette_hooks.harness_droid, "session-unknown");
+    defer a.free(unknown_path);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, unknown_path, .{}));
+
+    var managed_env = std.process.Environ.Map.init(a);
+    defer managed_env.deinit();
+    try managed_env.put("PATH", "/bin:/usr/bin");
+    try managed_env.put("MATCHA_LOOP_ID", "loop-managed");
+    const managed = try promptEvent(a, "session-submit", paths.project, null, "same text every time");
+    defer a.free(managed);
+    var managed_run = try runHook(a, io, &managed_env, paths.state_root, managed);
+    defer managed_run.deinit();
+    try std.testing.expectEqual(@as(usize, 0), managed_run.stdout.written().len);
+    const final_state = try readStateBytes(a, io, paths.state_root, "session-submit");
+    defer a.free(final_state);
+    try std.testing.expectEqualStrings(after_seventh, final_state);
+}
+
+fn expectPromptReminder(allocator: std.mem.Allocator, run: *TestRun) !void {
+    try std.testing.expect(run.stdout.written().len > 0);
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, run.stdout.written(), .{});
+    defer parsed.deinit();
+    const output = parsed.value.object.get("hookSpecificOutput").?.object;
+    try std.testing.expectEqualStrings("UserPromptSubmit", output.get("hookEventName").?.string);
+    try std.testing.expectEqualStrings(etiquette.reminder_sentence, output.get("additionalContext").?.string);
 }
 
 test "Droid managed unrelated and ignored events stay neutral" {

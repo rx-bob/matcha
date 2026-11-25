@@ -12,6 +12,7 @@ pub const codex_user_prompt_submit = "UserPromptSubmit";
 
 pub const Target = enum {
     codex,
+    droid,
 
     pub fn name(self: Target) []const u8 {
         return @tagName(self);
@@ -20,6 +21,7 @@ pub const Target = enum {
 
 pub fn targetFromName(name: []const u8) ?Target {
     if (std.mem.eql(u8, name, Target.codex.name())) return .codex;
+    if (std.mem.eql(u8, name, Target.droid.name())) return .droid;
     return null;
 }
 
@@ -46,6 +48,12 @@ const PreparedFile = struct {
 };
 
 const PreparedCodex = struct {
+    path: []const u8,
+    existing: []const u8,
+    desired: []const u8,
+};
+
+const PreparedDroid = struct {
     path: []const u8,
     existing: []const u8,
     desired: []const u8,
@@ -85,6 +93,12 @@ pub fn install(
         allocator.free(prepared.existing);
         allocator.free(prepared.desired);
     };
+    var droid_prepared: ?PreparedDroid = null;
+    defer if (droid_prepared) |prepared| {
+        allocator.free(prepared.path);
+        allocator.free(prepared.existing);
+        allocator.free(prepared.desired);
+    };
 
     for (targets) |target| {
         switch (target) {
@@ -104,6 +118,45 @@ pub fn install(
                 errdefer allocator.free(hooks_existing);
                 const hooks_desired = try mergeCodexHooksAlloc(allocator, hooks_existing, hook_command, hooks_path, stderr);
                 codex_prepared = .{
+                    .path = hooks_path,
+                    .existing = hooks_existing,
+                    .desired = hooks_desired,
+                };
+            },
+            .droid => {
+                if (droid_prepared != null) continue;
+                const hook_command = try hookCommandAlloc(allocator, matcha_exe, target);
+                defer allocator.free(hook_command);
+                const hooks_path = droidHooksPathAlloc(allocator, io, inputs.environment, cwd) catch |err| {
+                    try stderr.print("Cannot resolve Droid hooks path: {s}\n", .{@errorName(err)});
+                    return err;
+                };
+                errdefer allocator.free(hooks_path);
+                const settings_path = droidSettingsPathAlloc(allocator, inputs.environment, cwd) catch |err| {
+                    try stderr.print("Cannot resolve Droid settings path: {s}\n", .{@errorName(err)});
+                    return err;
+                };
+                defer allocator.free(settings_path);
+                const hooks_existing = readOptionalFileAlloc(allocator, io, hooks_path, stderr) catch |err| switch (err) {
+                    error.FileNotFound => try allocator.dupe(u8, "{}"),
+                    else => return err,
+                };
+                errdefer allocator.free(hooks_existing);
+                const settings_existing: ?[]u8 = readOptionalFileAlloc(allocator, io, settings_path, stderr) catch |err| switch (err) {
+                    error.FileNotFound => null,
+                    else => return err,
+                };
+                defer if (settings_existing) |bytes| allocator.free(bytes);
+                const hooks_desired = try mergeDroidHooksAlloc(
+                    allocator,
+                    hooks_existing,
+                    settings_existing,
+                    hook_command,
+                    hooks_path,
+                    settings_path,
+                    stderr,
+                );
+                droid_prepared = .{
                     .path = hooks_path,
                     .existing = hooks_existing,
                     .desired = hooks_desired,
@@ -154,6 +207,25 @@ pub fn install(
             );
         }
     }
+
+    if (droid_prepared) |prepared| {
+        const hooks_state = try writePreparedFile(
+            allocator,
+            io,
+            .{
+                .path = prepared.path,
+                .existing = prepared.existing,
+                .desired = prepared.desired,
+            },
+            stderr,
+        );
+        try stdout.print("{s} {s}\n", .{ stateLabel(hooks_state), prepared.path });
+        if (hooks_state == .written) {
+            try stdout.writeAll("Droid reloads user hooks when the file changes. Review the active hooks in /hooks.\n");
+        } else {
+            try stdout.writeAll("Droid hook registration was already present. Review the active hooks in /hooks.\n");
+        }
+    }
 }
 
 fn stateLabel(state: FileState) []const u8 {
@@ -165,6 +237,7 @@ fn stateLabel(state: FileState) []const u8 {
 
 /// Resolve installed, supported harnesses. Codex is considered installed when
 /// CODEX_HOME is explicit, ~/.codex exists, or a codex executable is on PATH.
+/// Droid is considered installed when ~/.factory exists or droid is on PATH.
 pub fn installedTargetsAlloc(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -174,6 +247,9 @@ pub fn installedTargetsAlloc(
     errdefer targets.deinit(allocator);
     if (try codexInstalled(allocator, io, environment)) {
         try targets.append(allocator, .codex);
+    }
+    if (try droidInstalled(allocator, io, environment)) {
+        try targets.append(allocator, .droid);
     }
     return targets.toOwnedSlice(allocator);
 }
@@ -198,11 +274,41 @@ fn codexInstalled(
         }
     }
 
+    return executableOnPath(allocator, io, environment, "codex");
+}
+
+fn droidInstalled(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    environment: *const std.process.Environ.Map,
+) !bool {
+    if (try homeFromEnvironment(allocator, environment)) |home| {
+        defer allocator.free(home);
+        const factory_home = try std.fs.path.join(allocator, &.{ home, ".factory" });
+        defer allocator.free(factory_home);
+        const stat = std.Io.Dir.cwd().statFile(io, factory_home, .{}) catch |err| switch (err) {
+            error.FileNotFound => null,
+            else => return err,
+        };
+        if (stat) |value| {
+            if (value.kind == .file or value.kind == .directory) return true;
+        }
+    }
+
+    return executableOnPath(allocator, io, environment, "droid");
+}
+
+fn executableOnPath(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    environment: *const std.process.Environ.Map,
+    name: []const u8,
+) !bool {
     const search_path = environment.get("PATH") orelse return false;
     var dirs = std.mem.splitScalar(u8, search_path, std.fs.path.delimiter);
     while (dirs.next()) |dir| {
         if (dir.len == 0) continue;
-        const candidate = try std.fs.path.join(allocator, &.{ dir, "codex" });
+        const candidate = try std.fs.path.join(allocator, &.{ dir, name });
         defer allocator.free(candidate);
         const stat = std.Io.Dir.cwd().statFile(io, candidate, .{}) catch |err| switch (err) {
             error.FileNotFound, error.NotDir => continue,
@@ -269,6 +375,52 @@ fn newlineStyle(existing: []const u8) []const u8 {
     return if (std.mem.indexOf(u8, existing, "\r\n") != null) "\r\n" else "\n";
 }
 
+pub fn mergeDroidHooksAlloc(
+    allocator: std.mem.Allocator,
+    existing: []const u8,
+    settings_existing: ?[]const u8,
+    hook_command: []const u8,
+    hooks_path: []const u8,
+    settings_path: []const u8,
+    stderr: *std.Io.Writer,
+) ![]u8 {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var document = try parseHookObject(a, existing, "Droid hooks file", hooks_path, stderr);
+    defer document.deinit();
+    const hooks = &document.value.object;
+
+    var settings_document: ?std.json.Parsed(std.json.Value) = null;
+    defer if (settings_document) |*settings| settings.deinit();
+
+    if (settings_existing) |settings_bytes| {
+        settings_document = try parseHookObject(a, settings_bytes, "Droid settings file", settings_path, stderr);
+        const settings = if (settings_document) |*doc| doc else unreachable;
+        if (settings.value.object.getPtr("hooks")) |settings_hooks| {
+            if (settings_hooks.* != .object) {
+                try stderr.print("Invalid Droid settings file {s}: hooks must be an object\n", .{settings_path});
+                return error.InvalidHooksShape;
+            }
+            for ([_][]const u8{ codex_session_start, codex_user_prompt_submit }) |event_name| {
+                if (hooks.getPtr(event_name) != null) continue;
+                const settings_event = settings_hooks.object.getPtr(event_name) orelse continue;
+                if (settings_event.* != .array) {
+                    try stderr.print("Invalid Droid settings file {s}: hooks.{s} must be an array\n", .{ settings_path, event_name });
+                    return error.InvalidHooksShape;
+                }
+                try hooks.put(a, event_name, .{ .array = settings_event.array });
+            }
+        }
+    }
+
+    try mergeCommandEvent(a, hooks, codex_session_start, hook_command, .droid, hooks_path, codex_session_start, stderr);
+    try mergeCommandEvent(a, hooks, codex_user_prompt_submit, hook_command, .droid, hooks_path, codex_user_prompt_submit, stderr);
+
+    return std.json.Stringify.valueAlloc(allocator, document.value, .{});
+}
+
 pub fn mergeCodexHooksAlloc(
     allocator: std.mem.Allocator,
     existing: []const u8,
@@ -276,17 +428,8 @@ pub fn mergeCodexHooksAlloc(
     hooks_path: []const u8,
     stderr: *std.Io.Writer,
 ) ![]u8 {
-    var document = std.json.parseFromSlice(std.json.Value, allocator, existing, .{
-        .allocate = .alloc_always,
-    }) catch |err| {
-        try stderr.print("Invalid Codex hooks file {s}: {s}\n", .{ hooks_path, @errorName(err) });
-        return error.InvalidHooksJson;
-    };
+    var document = try parseHookObject(allocator, existing, "Codex hooks file", hooks_path, stderr);
     defer document.deinit();
-    if (document.value != .object) {
-        try stderr.print("Invalid Codex hooks file {s}: root must be an object\n", .{hooks_path});
-        return error.InvalidHooksShape;
-    }
 
     const arena = document.arena.allocator();
     var hooks: std.json.ObjectMap = .empty;
@@ -298,19 +441,42 @@ pub fn mergeCodexHooksAlloc(
         hooks = existing_hooks.object;
     }
 
-    try mergeCodexEvent(arena, &hooks, codex_session_start, hook_command, hooks_path, stderr);
-    try mergeCodexEvent(arena, &hooks, codex_user_prompt_submit, hook_command, hooks_path, stderr);
+    try mergeCommandEvent(arena, &hooks, codex_session_start, hook_command, .codex, hooks_path, "hooks.SessionStart", stderr);
+    try mergeCommandEvent(arena, &hooks, codex_user_prompt_submit, hook_command, .codex, hooks_path, "hooks.UserPromptSubmit", stderr);
     try document.value.object.put(arena, "hooks", .{ .object = hooks });
 
     return std.json.Stringify.valueAlloc(allocator, document.value, .{});
 }
 
-fn mergeCodexEvent(
+fn parseHookObject(
+    allocator: std.mem.Allocator,
+    bytes: []const u8,
+    label: []const u8,
+    file_path: []const u8,
+    stderr: *std.Io.Writer,
+) !std.json.Parsed(std.json.Value) {
+    var document = std.json.parseFromSlice(std.json.Value, allocator, bytes, .{
+        .allocate = .alloc_always,
+    }) catch |err| {
+        try stderr.print("Invalid {s} {s}: {s}\n", .{ label, file_path, @errorName(err) });
+        return error.InvalidHooksJson;
+    };
+    errdefer document.deinit();
+    if (document.value != .object) {
+        try stderr.print("Invalid {s} {s}: root must be an object\n", .{ label, file_path });
+        return error.InvalidHooksShape;
+    }
+    return document;
+}
+
+fn mergeCommandEvent(
     allocator: std.mem.Allocator,
     hooks: *std.json.ObjectMap,
     event_name: []const u8,
     hook_command: []const u8,
+    target: Target,
     hooks_path: []const u8,
+    event_path: []const u8,
     stderr: *std.Io.Writer,
 ) !void {
     if (hooks.getPtr(event_name) == null) {
@@ -318,7 +484,7 @@ fn mergeCodexEvent(
     }
     const event = hooks.getPtr(event_name).?;
     if (event.* != .array) {
-        try stderr.print("Invalid Codex hooks file {s}: hooks.{s} must be an array\n", .{ hooks_path, event_name });
+        try stderr.print("Invalid {s} hooks file {s}: {s} must be an array\n", .{ targetLabel(target), hooks_path, event_path });
         return error.InvalidHooksShape;
     }
 
@@ -327,7 +493,7 @@ fn mergeCodexEvent(
     while (group_index < event.array.items.len) : (group_index += 1) {
         var group = &event.array.items[group_index];
         if (group.* != .object) {
-            try stderr.print("Invalid Codex hooks file {s}: hooks.{s} entries must be objects\n", .{ hooks_path, event_name });
+            try stderr.print("Invalid {s} hooks file {s}: {s} entries must be objects\n", .{ targetLabel(target), hooks_path, event_path });
             return error.InvalidHooksShape;
         }
         if (group.object.getPtr("hooks") == null) {
@@ -335,14 +501,14 @@ fn mergeCodexEvent(
         }
         const handlers = group.object.getPtr("hooks").?;
         if (handlers.* != .array) {
-            try stderr.print("Invalid Codex hooks file {s}: hooks.{s}[].hooks must be an array\n", .{ hooks_path, event_name });
+            try stderr.print("Invalid {s} hooks file {s}: {s}[].hooks must be an array\n", .{ targetLabel(target), hooks_path, event_path });
             return error.InvalidHooksShape;
         }
 
         var handler_index: usize = 0;
         while (handler_index < handlers.array.items.len) {
             const handler = &handlers.array.items[handler_index];
-            if (handler.* == .object and isMatchaHook(handler.object.get("command"))) {
+            if (handler.* == .object and isMatchaHook(handler.object.get("command"), target)) {
                 if (first_matcha == null) {
                     first_matcha = handler_index;
                     try handler.object.put(allocator, "type", .{ .string = "command" });
@@ -368,12 +534,23 @@ fn mergeCodexEvent(
     }
 }
 
-fn isMatchaHook(command: ?std.json.Value) bool {
+fn targetLabel(target: Target) []const u8 {
+    return switch (target) {
+        .codex => "Codex",
+        .droid => "Droid",
+    };
+}
+
+fn isMatchaHook(command: ?std.json.Value, target: Target) bool {
     const value = command orelse return false;
     if (value != .string) return false;
     const trimmed = std.mem.trim(u8, value.string, " \t\r\n");
-    if (std.mem.endsWith(u8, trimmed, "etiquette hook codex")) {
-        return trimmed.len > "etiquette hook codex".len;
+    const suffix = switch (target) {
+        .codex => "etiquette hook codex",
+        .droid => "etiquette hook droid",
+    };
+    if (std.mem.endsWith(u8, trimmed, suffix)) {
+        return trimmed.len > suffix.len;
     }
     return false;
 }
@@ -583,6 +760,50 @@ fn homeFromEnvironment(
     return null;
 }
 
+fn droidHooksPathAlloc(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    environment: *const std.process.Environ.Map,
+    cwd: []const u8,
+) ![]u8 {
+    const home = try homeFromEnvironment(allocator, environment) orelse return error.MissingHome;
+    defer allocator.free(home);
+    const absolute_home = try makeAbsoluteAlloc(allocator, cwd, home);
+    defer allocator.free(absolute_home);
+    const factory_home = try std.fs.path.join(allocator, &.{ absolute_home, ".factory" });
+    defer allocator.free(factory_home);
+
+    const hooks_path = try std.fs.path.join(allocator, &.{ factory_home, "hooks.json" });
+    if (try fileExists(io, hooks_path)) return hooks_path;
+    allocator.free(hooks_path);
+
+    const legacy_path = try std.fs.path.join(allocator, &.{ factory_home, "hooks", "hooks.json" });
+    if (try fileExists(io, legacy_path)) return legacy_path;
+    allocator.free(legacy_path);
+
+    return std.fs.path.join(allocator, &.{ factory_home, "hooks.json" });
+}
+
+fn droidSettingsPathAlloc(
+    allocator: std.mem.Allocator,
+    environment: *const std.process.Environ.Map,
+    cwd: []const u8,
+) ![]u8 {
+    const home = try homeFromEnvironment(allocator, environment) orelse return error.MissingHome;
+    defer allocator.free(home);
+    const absolute_home = try makeAbsoluteAlloc(allocator, cwd, home);
+    defer allocator.free(absolute_home);
+    return std.fs.path.join(allocator, &.{ absolute_home, ".factory", "settings.json" });
+}
+
+fn fileExists(io: std.Io, file_path: []const u8) !bool {
+    _ = std.Io.Dir.cwd().statFile(io, file_path, .{}) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => return false,
+        else => return err,
+    };
+    return true;
+}
+
 fn codexHooksPathAlloc(
     allocator: std.mem.Allocator,
     environment: *const std.process.Environ.Map,
@@ -659,6 +880,168 @@ test "codex hooks merge preserves unrelated entries and converges" {
     const second = try mergeCodexHooksAlloc(a, first, command, "/tmp/hooks.json", &stderr.writer);
     defer a.free(second);
     try std.testing.expectEqualStrings(first, second);
+}
+
+test "droid hooks merge retains shadowed settings handlers and converges" {
+    const a = std.testing.allocator;
+    const existing =
+        \\{
+        \\  "SessionStart": [
+        \\    {"matcher": "startup", "hooks": [{"type": "command", "command": "echo hooks-session"}]}
+        \\  ],
+        \\  "Stop": [{"hooks": [{"type": "command", "command": "echo stop"}]}]
+        \\}
+    ;
+    const settings =
+        \\{
+        \\  "theme": "keep",
+        \\  "hooks": {
+        \\    "SessionStart": [
+        \\      {"hooks": [{"type": "command", "command": "echo shadowed-session"}]}
+        \\    ],
+        \\    "UserPromptSubmit": [
+        \\      {"matcher": "ignored", "hooks": [{"type": "command", "command": "echo settings-prompt", "timeout": 30}]}
+        \\    ]
+        \\  }
+        \\}
+    ;
+    const command = "'/tmp/matcha bin' etiquette hook droid";
+    var stderr: std.Io.Writer.Allocating = .init(a);
+    defer stderr.deinit();
+
+    const first = try mergeDroidHooksAlloc(
+        a,
+        existing,
+        settings,
+        command,
+        "/tmp/factory/hooks.json",
+        "/tmp/factory/settings.json",
+        &stderr.writer,
+    );
+    defer a.free(first);
+    try std.testing.expect(std.mem.indexOf(u8, first, "echo hooks-session") != null);
+    try std.testing.expect(std.mem.indexOf(u8, first, "echo shadowed-session") == null);
+    try std.testing.expect(std.mem.indexOf(u8, first, "echo settings-prompt") != null);
+    try std.testing.expect(std.mem.indexOf(u8, first, "\"timeout\":30") != null);
+    try std.testing.expect(std.mem.indexOf(u8, first, "echo stop") != null);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, first, command));
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, first, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(usize, 2), parsed.value.object.get("SessionStart").?.array.items.len);
+    try std.testing.expectEqual(@as(usize, 2), parsed.value.object.get("UserPromptSubmit").?.array.items.len);
+
+    const second = try mergeDroidHooksAlloc(
+        a,
+        first,
+        settings,
+        command,
+        "/tmp/factory/hooks.json",
+        "/tmp/factory/settings.json",
+        &stderr.writer,
+    );
+    defer a.free(second);
+    try std.testing.expectEqualStrings(first, second);
+}
+
+test "droid hooks path uses hooks.json else legacy and rejects malformed settings" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const repo = try std.process.currentPathAlloc(io, a);
+    defer a.free(repo[0 .. repo.len + 1]);
+    const relative_root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer a.free(relative_root);
+    const home = try std.fs.path.join(a, &.{ repo, relative_root, "home" });
+    defer a.free(home);
+    const factory = try std.fs.path.join(a, &.{ home, ".factory" });
+    defer a.free(factory);
+    const hooks_path = try std.fs.path.join(a, &.{ factory, "hooks.json" });
+    defer a.free(hooks_path);
+    const legacy_path = try std.fs.path.join(a, &.{ factory, "hooks", "hooks.json" });
+    defer a.free(legacy_path);
+    const settings_path = try std.fs.path.join(a, &.{ factory, "settings.json" });
+    defer a.free(settings_path);
+
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("HOME", home);
+
+    const first_path = try droidHooksPathAlloc(a, io, &env, repo);
+    defer a.free(first_path);
+    try std.testing.expectEqualStrings(hooks_path, first_path);
+
+    try std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(legacy_path).?);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = legacy_path, .data = "{}" });
+    const legacy_selected = try droidHooksPathAlloc(a, io, &env, repo);
+    defer a.free(legacy_selected);
+    try std.testing.expectEqualStrings(legacy_path, legacy_selected);
+
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = hooks_path, .data = "{}" });
+    const current_selected = try droidHooksPathAlloc(a, io, &env, repo);
+    defer a.free(current_selected);
+    try std.testing.expectEqualStrings(hooks_path, current_selected);
+
+    var stderr: std.Io.Writer.Allocating = .init(a);
+    defer stderr.deinit();
+    try std.testing.expectError(
+        error.InvalidHooksJson,
+        mergeDroidHooksAlloc(
+            a,
+            "{}",
+            "{\"hooks\":",
+            "'/tmp/matcha' etiquette hook droid",
+            hooks_path,
+            settings_path,
+            &stderr.writer,
+        ),
+    );
+    try std.testing.expect(std.mem.indexOf(u8, stderr.written(), settings_path) != null);
+    try std.testing.expect(std.mem.indexOf(u8, stderr.written(), "Invalid Droid settings file") != null);
+
+    try std.testing.expectError(
+        error.InvalidHooksJson,
+        mergeDroidHooksAlloc(
+            a,
+            "{\"SessionStart\":[],\"UserPromptSubmit\":[]}",
+            "{\"hooks\":",
+            "'/tmp/matcha' etiquette hook droid",
+            hooks_path,
+            settings_path,
+            &stderr.writer,
+        ),
+    );
+}
+
+test "installed targets include a droid home" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const repo = try std.process.currentPathAlloc(io, a);
+    defer a.free(repo[0 .. repo.len + 1]);
+    const relative_root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer a.free(relative_root);
+    const home = try std.fs.path.join(a, &.{ repo, relative_root, "home" });
+    defer a.free(home);
+    const factory = try std.fs.path.join(a, &.{ home, ".factory" });
+    defer a.free(factory);
+    const empty_bin = try std.fs.path.join(a, &.{ repo, relative_root, "bin" });
+    defer a.free(empty_bin);
+    try std.Io.Dir.cwd().createDirPath(io, factory);
+    try std.Io.Dir.cwd().createDirPath(io, empty_bin);
+
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("HOME", home);
+    try env.put("PATH", empty_bin);
+
+    const targets = try installedTargetsAlloc(a, io, &env);
+    defer a.free(targets);
+    try std.testing.expectEqual(@as(usize, 1), targets.len);
+    try std.testing.expectEqual(Target.droid, targets[0]);
 }
 
 test "codex hooks merge replaces a stale matcha command and rejects malformed JSON" {

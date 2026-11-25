@@ -88,8 +88,11 @@ pub fn build(b: *std.Build) void {
             "etiquette codex hook delivers startup once per direct session",
             "etiquette codex hook reminds on sixth prompt and dedupes turn IDs",
             "etiquette droid hook preserves lifecycle identity",
+            "etiquette droid hook reminds on direct submits and preserves resume",
             "etiquette install writes codex hooks and git exclusion once",
+            "etiquette install writes droid hooks and preserves effective handlers",
             "etiquette install rejects malformed hooks and unknown harness before writes",
+            "etiquette install rejects malformed droid hooks before writes",
         },
     });
     const run_cli_loop_tests = b.addRunArtifact(cli_loop_tests);
