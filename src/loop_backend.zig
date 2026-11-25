@@ -635,7 +635,9 @@ fn buildDroid(builder: *ArgvBuilder, config: BackendOptions, session_id: ?[]cons
 
 fn buildAgy(builder: *ArgvBuilder, config: BackendOptions, loop_dir: []const u8, session_id: ?[]const u8) !void {
     try builder.add(config.backend_bin orelse "agy");
-    try builder.add("-p");
+    // The prompt arrives on stdin, which selects print mode. Passing `-p`
+    // without an attached value makes 1.5.17 consume the next flag as its
+    // prompt, so the loop relies on piped stdin instead.
     if (config.yolo) {
         try builder.add("--dangerously-skip-permissions");
     } else if (config.sandbox == null) {
@@ -818,15 +820,15 @@ test "Droid and Agy argv cover initial, resumed, and yolo modes" {
 
     var agy = try buildArgv(allocator, .{ .backend = .agy, .model = "gemini", .extra_args = &extra }, "/loops/id", "sid", "prompt.md");
     defer agy.deinit();
-    try expectArgv(&agy, &.{ "agy", "-p", "--mode", "auto", "--add-dir", "/loops/id", "--conversation", "sid", "--model", "gemini", "--extra", "--output-format", "stream-json" });
+    try expectArgv(&agy, &.{ "agy", "--mode", "auto", "--add-dir", "/loops/id", "--conversation", "sid", "--model", "gemini", "--extra", "--output-format", "stream-json" });
 
     var agy_fresh = try buildArgv(allocator, .{ .backend = .agy }, "/loops/id", null, "prompt.md");
     defer agy_fresh.deinit();
-    try expectArgv(&agy_fresh, &.{ "agy", "-p", "--mode", "auto", "--add-dir", "/loops/id", "--output-format", "stream-json" });
+    try expectArgv(&agy_fresh, &.{ "agy", "--mode", "auto", "--add-dir", "/loops/id", "--output-format", "stream-json" });
 
     var agy_yolo = try buildArgv(allocator, .{ .backend = .agy, .yolo = true }, "/loops/id", null, "prompt.md");
     defer agy_yolo.deinit();
-    try expectArgv(&agy_yolo, &.{ "agy", "-p", "--dangerously-skip-permissions", "--add-dir", "/loops/id", "--output-format", "stream-json" });
+    try expectArgv(&agy_yolo, &.{ "agy", "--dangerously-skip-permissions", "--add-dir", "/loops/id", "--output-format", "stream-json" });
 }
 
 test "environment builder clones parent and prepends binary directory" {

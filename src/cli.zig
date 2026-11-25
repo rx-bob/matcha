@@ -17,6 +17,7 @@ const loop_store = @import("loop_store.zig");
 const loop_runtime = @import("loop.zig");
 const loop_backend = @import("loop_backend.zig");
 const etiquette = @import("etiquette.zig");
+const etiquette_agy = @import("etiquette_agy.zig");
 const etiquette_codex = @import("etiquette_codex.zig");
 const etiquette_droid = @import("etiquette_droid.zig");
 const etiquette_hooks = @import("etiquette_hooks.zig");
@@ -176,10 +177,15 @@ fn runEtiquetteCommand(
     if (std.mem.eql(u8, args[0], "hook")) {
         if (args.len == 2) {
             if (std.mem.eql(u8, args[1], "codex")) {
-                return runEtiquetteHookAdapter(.codex, io, stdout, stderr, parent_environment, runtime_inputs);
+                return runEtiquetteHookAdapter(.codex, null, io, stdout, stderr, parent_environment, runtime_inputs);
             }
             if (std.mem.eql(u8, args[1], "droid")) {
-                return runEtiquetteHookAdapter(.droid, io, stdout, stderr, parent_environment, runtime_inputs);
+                return runEtiquetteHookAdapter(.droid, null, io, stdout, stderr, parent_environment, runtime_inputs);
+            }
+        }
+        if (args.len == 3 and std.mem.eql(u8, args[1], "agy")) {
+            if (etiquette_agy.kindFromCommandName(args[2])) |kind| {
+                return runEtiquetteHookAdapter(.agy, kind, io, stdout, stderr, parent_environment, runtime_inputs);
             }
         }
         try stderr.writeAll("Unknown etiquette hook adapter.\n");
@@ -262,10 +268,11 @@ fn runEtiquetteInstallCommand(
     return .ok;
 }
 
-const EtiquetteHookAdapter = enum { codex, droid };
+const EtiquetteHookAdapter = enum { codex, droid, agy };
 
 fn runEtiquetteHookAdapter(
     adapter: EtiquetteHookAdapter,
+    kind: ?etiquette_agy.EventKind,
     io: std.Io,
     stdout: *std.Io.Writer,
     stderr: *std.Io.Writer,
@@ -297,6 +304,7 @@ fn runEtiquetteHookAdapter(
     switch (adapter) {
         .codex => try etiquette_codex.handle(allocator, io, parent_environment, options, input, stdout, stderr),
         .droid => try etiquette_droid.handle(allocator, io, parent_environment, options, input, stdout, stderr),
+        .agy => try etiquette_agy.handle(allocator, io, parent_environment, options, kind orelse .unknown, input, stdout, stderr),
     }
     return .ok;
 }
@@ -337,14 +345,17 @@ fn readHookInput(io: std.Io, allocator: std.mem.Allocator, stderr: *std.Io.Write
 
 fn writeEtiquetteUsage(writer: *std.Io.Writer) !void {
     try writer.writeAll(
-        \\Usage: matcha etiquette install [codex|droid]
+        \\Usage: matcha etiquette install [codex|droid|agy]
         \\       matcha etiquette hook codex
         \\       matcha etiquette hook droid
+        \\       matcha etiquette hook agy session-start
+        \\       matcha etiquette hook agy pre-invocation
         \\
         \\Installs user-level hooks and adds etiquette/ to Git's user-level ignore file.
         \\Without a harness name, install selects supported harnesses already present.
         \\Codex hooks require native trust activation through /hooks after registration.
         \\Droid hooks reload when their user settings change; review them in /hooks.
+        \\agy reads named hook groups from ~/.gemini/config/hooks.json; review them in /hooks.
         \\
         \\Reads one native hook event from stdin and emits its JSON response.
         \\
@@ -3707,6 +3718,402 @@ test "etiquette droid hook reminds on direct submits and preserves resume" {
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, unknown_path, .{}));
 }
 
+test "etiquette agy hook delivers startup and user-turn reminders" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "project/etiquette");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "project/etiquette/10-rules.md",
+        .data = "Follow project rules.\n",
+    });
+    try tmp.dir.createDirPath(io, "empty project");
+    try tmp.dir.createDirPath(io, "transcripts");
+
+    const repo = try std.process.currentPathAlloc(io, a);
+    defer a.free(repo[0 .. repo.len + 1]);
+    const relative_root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer a.free(relative_root);
+    const project = try std.fs.path.join(a, &.{ repo, relative_root, "project" });
+    defer a.free(project);
+    const empty_project = try std.fs.path.join(a, &.{ repo, relative_root, "empty project" });
+    defer a.free(empty_project);
+    const transcripts = try std.fs.path.join(a, &.{ repo, relative_root, "transcripts" });
+    defer a.free(transcripts);
+    const state_root = try std.fs.path.join(a, &.{ repo, relative_root, "state" });
+    defer a.free(state_root);
+    const config_path = try std.fs.path.join(a, &.{ repo, relative_root, "loop.json" });
+    defer a.free(config_path);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "loop.json",
+        .data = "{\"etiquette\":{\"reminder_every\":2}}",
+    });
+
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("PATH", "/bin:/usr/bin");
+
+    const fixture = try std.Io.Dir.cwd().readFileAlloc(
+        io,
+        "tests/fixtures/etiquette/agy_delivery.jsonl",
+        a,
+        .limited(2 * 1024 * 1024),
+    );
+    defer a.free(fixture);
+
+    const Expect = struct {
+        injectSteps: u32,
+        contains: ?[]const u8 = null,
+        stateSubmissions: ?u32 = null,
+        lastTurnId: ?[]const u8 = null,
+    };
+    const Step = struct {
+        type: []const u8,
+        case: ?[]const u8 = null,
+        kind: ?[]const u8 = null,
+        append: ?[]const u8 = null,
+        hook: ?[]const u8 = null,
+        expect: ?Expect = null,
+    };
+    const Case = struct {
+        name: []u8,
+        transcript: []u8,
+        content: std.ArrayList(u8) = .empty,
+    };
+
+    var cases = std.StringHashMap(Case).init(a);
+    defer {
+        var key_iterator = cases.keyIterator();
+        while (key_iterator.next()) |key| a.free(key.*);
+        var iterator = cases.valueIterator();
+        while (iterator.next()) |case| {
+            a.free(case.name);
+            a.free(case.transcript);
+            case.content.deinit(a);
+        }
+        cases.deinit();
+    }
+
+    const hooks = @import("etiquette_hooks.zig");
+    var saw_meta = false;
+    var steps_seen: usize = 0;
+
+    var line_iterator = std.mem.splitScalar(u8, fixture, '\n');
+    while (line_iterator.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \t\r");
+        if (line.len == 0) continue;
+        var step_arena = std.heap.ArenaAllocator.init(a);
+        defer step_arena.deinit();
+        const step_allocator = step_arena.allocator();
+        var parsed = std.json.parseFromSlice(Step, step_allocator, line, .{
+            .ignore_unknown_fields = true,
+        }) catch |err| {
+            std.debug.panic("invalid agy delivery fixture line ({s}): {s}", .{ @errorName(err), line });
+        };
+        defer parsed.deinit();
+        const step = parsed.value;
+        if (std.mem.eql(u8, step.type, "meta")) {
+            var meta = try std.json.parseFromSlice(std.json.Value, step_allocator, line, .{});
+            defer meta.deinit();
+            const object = meta.value.object;
+            try std.testing.expectEqualStrings("agy-hook-delivery", object.get("fixture").?.string);
+            try std.testing.expectEqualStrings("1.5.17", object.get("cliVersion").?.string);
+            try std.testing.expectEqual(@as(i64, 2), object.get("config").?.object.get("reminderEvery").?.integer);
+            const envelope = object.get("envelope").?.object;
+            try std.testing.expectEqualStrings("injectSteps", envelope.get("top").?.string);
+            try std.testing.expectEqualStrings("systemMessage.systemMessage", envelope.get("step").?.string);
+            try std.testing.expectEqualStrings("{}", envelope.get("neutral").?.string);
+            saw_meta = true;
+            continue;
+        }
+        try std.testing.expectEqualStrings("step", step.type);
+        steps_seen += 1;
+        const case_name = step.case.?;
+        const expected = step.expect.?;
+
+        if (!cases.contains(case_name)) {
+            const name = try std.fmt.allocPrint(a, "{s}.jsonl", .{case_name});
+            errdefer a.free(name);
+            const transcript = try std.fs.path.join(a, &.{ transcripts, name });
+            errdefer a.free(transcript);
+            try cases.put(try a.dupe(u8, case_name), .{ .name = name, .transcript = transcript });
+        }
+        const case = cases.getPtr(case_name).?;
+        if (step.append) |append| {
+            try case.content.appendSlice(a, append);
+            const relative_transcript = try std.fmt.allocPrint(a, "transcripts/{s}", .{case.name});
+            defer a.free(relative_transcript);
+            try tmp.dir.writeFile(io, .{ .sub_path = relative_transcript, .data = case.content.items });
+        }
+
+        const project_value: []const u8 = if (std.mem.indexOf(u8, step.hook.?, "{{EMPTY}}") != null) empty_project else project;
+        const substituted = try std.mem.replaceOwned(u8, step_allocator, step.hook.?, "{{PROJECT}}", project_value);
+        const hook_bytes = try std.mem.replaceOwned(u8, step_allocator, substituted, "{{EMPTY}}", empty_project);
+        const with_transcript = try std.mem.replaceOwned(u8, step_allocator, hook_bytes, "{{TRANSCRIPT}}", case.transcript);
+
+        var hook_run = try runAgyHook(io, &env, state_root, config_path, step.kind.?, with_transcript);
+        defer hook_run.deinit();
+        try std.testing.expectEqual(ExitCode.ok, hook_run.code);
+        try std.testing.expectEqual(@as(usize, 0), hook_run.stderr.written().len);
+
+        var output = try std.json.parseFromSlice(std.json.Value, a, hook_run.stdout.written(), .{});
+        defer output.deinit();
+        try std.testing.expect(output.value == .object);
+        if (expected.injectSteps == 0) {
+            try std.testing.expectEqualStrings("{}\n", hook_run.stdout.written());
+            try std.testing.expect(output.value.object.get("injectSteps") == null);
+        } else {
+            const steps_value = output.value.object.get("injectSteps") orelse {
+                std.debug.panic("step {d} ({s}/{s}) expected {d} injectSteps, got {s}", .{
+                    steps_seen,
+                    case_name,
+                    step.kind.?,
+                    expected.injectSteps,
+                    hook_run.stdout.written(),
+                });
+            };
+            const steps = steps_value.array;
+            try std.testing.expectEqual(@as(usize, expected.injectSteps), steps.items.len);
+            var instructions: std.ArrayList(u8) = .empty;
+            defer instructions.deinit(a);
+            for (steps.items) |inject_step| {
+                const message = inject_step.object.get("systemMessage").?.object.get("systemMessage").?.string;
+                try instructions.appendSlice(a, message);
+            }
+            if (expected.contains) |needle| {
+                try std.testing.expect(std.mem.indexOf(u8, instructions.items, needle) != null);
+            }
+            if (std.mem.indexOf(u8, instructions.items, etiquette.reminder_sentence) != null) {
+                try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, instructions.items, etiquette.reminder_sentence));
+            }
+        }
+
+        if (expected.stateSubmissions) |submissions| {
+            const conversation = try std.fmt.allocPrint(a, "conversation-{s}", .{case_name});
+            defer a.free(conversation);
+            const state_path = try hooks.statePathAlloc(a, state_root, hooks.harness_agy, conversation);
+            defer a.free(state_path);
+            const bytes = try std.Io.Dir.cwd().readFileAlloc(io, state_path, a, .limited(16 * 1024));
+            defer a.free(bytes);
+            var state = try std.json.parseFromSlice(hooks.SessionState, a, bytes, .{ .allocate = .alloc_always });
+            defer state.deinit();
+            try std.testing.expectEqual(submissions, state.value.submissions);
+            if (expected.lastTurnId) |turn_id| {
+                try std.testing.expectEqualStrings(turn_id, state.value.last_turn_id.?);
+            }
+        }
+    }
+
+    try std.testing.expect(saw_meta);
+    try std.testing.expect(steps_seen > 0);
+
+    const unrelated_path = try hooks.statePathAlloc(a, state_root, hooks.harness_agy, "conversation-unrelated");
+    defer a.free(unrelated_path);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, unrelated_path, .{}));
+}
+
+test "etiquette agy hook stays neutral for a managed child" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "project/etiquette");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "project/etiquette/10-rules.md",
+        .data = "Follow project rules.\n",
+    });
+
+    const repo = try std.process.currentPathAlloc(io, a);
+    defer a.free(repo[0 .. repo.len + 1]);
+    const relative_root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer a.free(relative_root);
+    const project = try std.fs.path.join(a, &.{ repo, relative_root, "project" });
+    defer a.free(project);
+    const state_root = try std.fs.path.join(a, &.{ repo, relative_root, "state" });
+    defer a.free(state_root);
+
+    const startup = try std.fmt.allocPrint(a,
+        \\{{"conversationId":"conversation-managed","hookEventName":"SessionStart","cwd":"{s}","workspacePaths":["{s}"]}}
+    , .{ project, project });
+    defer a.free(startup);
+
+    var managed_env = std.process.Environ.Map.init(a);
+    defer managed_env.deinit();
+    try managed_env.put("PATH", "/bin:/usr/bin");
+    try managed_env.put("MATCHA_LOOP_ID", "loop-managed");
+
+    var managed = try runAgyHook(io, &managed_env, state_root, null, "session-start", startup);
+    defer managed.deinit();
+    try std.testing.expectEqual(ExitCode.ok, managed.code);
+    try std.testing.expectEqualStrings("{}\n", managed.stdout.written());
+    try std.testing.expectEqual(@as(usize, 0), managed.stderr.written().len);
+
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("PATH", "/bin:/usr/bin");
+    var direct = try runAgyHook(io, &env, state_root, null, "session-start", startup);
+    defer direct.deinit();
+    try std.testing.expectEqual(ExitCode.ok, direct.code);
+    try std.testing.expect(std.mem.indexOf(u8, direct.stdout.written(), "Follow project rules.") != null);
+
+    const hooks = @import("etiquette_hooks.zig");
+    const managed_path = try hooks.statePathAlloc(a, state_root, hooks.harness_agy, "conversation-managed");
+    defer a.free(managed_path);
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, managed_path, a, .limited(16 * 1024));
+    defer a.free(bytes);
+    var state = try std.json.parseFromSlice(hooks.SessionState, a, bytes, .{ .allocate = .alloc_always });
+    defer state.deinit();
+    try std.testing.expectEqual(@as(u32, 0), state.value.submissions);
+
+    var unknown = try runAgyHook(io, &env, state_root, null, "stop", startup);
+    defer unknown.deinit();
+    try std.testing.expectEqual(ExitCode.usage, unknown.code);
+    try std.testing.expect(std.mem.indexOf(u8, unknown.stderr.written(), "Unknown etiquette hook adapter.") != null);
+
+    var malformed = try runAgyHook(io, &env, state_root, null, "pre-invocation", "{");
+    defer malformed.deinit();
+    try std.testing.expectEqual(ExitCode.ok, malformed.code);
+    try std.testing.expectEqualStrings("{}\n", malformed.stdout.written());
+    try std.testing.expect(std.mem.indexOf(u8, malformed.stderr.written(), "invalid hook event JSON") != null);
+}
+
+test "etiquette install writes agy named groups alongside codex" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const repo = try std.process.currentPathAlloc(io, a);
+    defer a.free(repo[0 .. repo.len + 1]);
+    const relative_root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer a.free(relative_root);
+    const root = try std.fs.path.join(a, &.{ repo, relative_root });
+    defer a.free(root);
+    const home = try std.fs.path.join(a, &.{ root, "home" });
+    defer a.free(home);
+    const xdg = try std.fs.path.join(a, &.{ home, ".config" });
+    defer a.free(xdg);
+    const codex = try std.fs.path.join(a, &.{ root, "codex home" });
+    defer a.free(codex);
+    const gemini = try std.fs.path.join(a, &.{ home, ".gemini", "config" });
+    defer a.free(gemini);
+    const codex_hooks = try std.fs.path.join(a, &.{ codex, "hooks.json" });
+    defer a.free(codex_hooks);
+    const agy_hooks = try std.fs.path.join(a, &.{ gemini, "hooks.json" });
+    defer a.free(agy_hooks);
+    const ignore_path = try std.fs.path.join(a, &.{ xdg, "git", "ignore" });
+    defer a.free(ignore_path);
+    const matcha_exe = try std.fs.path.join(a, &.{ root, "Matcha Tools", "matcha" });
+    defer a.free(matcha_exe);
+    const expected_codex_command = try etiquette_install.hookCommandAlloc(a, matcha_exe, .codex);
+    defer a.free(expected_codex_command);
+    const expected_session_start = try etiquette_install.agyHookCommandAlloc(
+        a,
+        matcha_exe,
+        etiquette_install.agy_session_start_command,
+    );
+    defer a.free(expected_session_start);
+    const expected_pre_invocation = try etiquette_install.agyHookCommandAlloc(
+        a,
+        matcha_exe,
+        etiquette_install.agy_pre_invocation_command,
+    );
+    defer a.free(expected_pre_invocation);
+
+    try std.Io.Dir.cwd().createDirPath(io, codex);
+    try std.Io.Dir.cwd().createDirPath(io, gemini);
+    try std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(ignore_path).?);
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = codex_hooks,
+        .data =
+        \\{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"echo codex-user"}]}]}}
+        ,
+    });
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = agy_hooks,
+        .data =
+        \\{"my-linter":{"PostToolUse":[{"matcher":"run_command","hooks":[{"type":"command","command":"./scripts/lint.sh","timeout":10}]}]},"safety-gate":{"enabled":false,"PreToolUse":[{"hooks":[{"type":"command","command":"./scripts/gate.sh"}]}]}}
+        ,
+    });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = ignore_path, .data = "# keep\n" });
+
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("HOME", home);
+    try env.put("XDG_CONFIG_HOME", xdg);
+    try env.put("CODEX_HOME", codex);
+    try env.put("PATH", "/usr/bin:/bin:/opt/homebrew/bin");
+
+    var first = try runInstallArgs(io, &env, root, matcha_exe, &.{ "codex", "agy" });
+    defer first.deinit();
+    try std.testing.expectEqual(ExitCode.ok, first.code);
+    try std.testing.expectEqual(@as(usize, 0), first.stderr.written().len);
+    try std.testing.expect(std.mem.indexOf(u8, first.stdout.written(), agy_hooks) != null);
+    try std.testing.expect(std.mem.indexOf(u8, first.stdout.written(), "Review the active hooks with /hooks in agy.") != null);
+
+    const ignore_bytes = try std.Io.Dir.cwd().readFileAlloc(io, ignore_path, a, .limited(64 * 1024));
+    defer a.free(ignore_bytes);
+    try std.testing.expectEqualStrings("# keep\netiquette/\n", ignore_bytes);
+
+    const codex_bytes = try std.Io.Dir.cwd().readFileAlloc(io, codex_hooks, a, .limited(64 * 1024));
+    defer a.free(codex_bytes);
+    var codex_document = try std.json.parseFromSlice(std.json.Value, a, codex_bytes, .{});
+    defer codex_document.deinit();
+    const codex_hook_object = codex_document.value.object.get("hooks").?.object;
+    try std.testing.expectEqual(@as(usize, 1), countCommandHandlers(codex_hook_object.get("SessionStart").?, expected_codex_command));
+    try std.testing.expectEqual(@as(usize, 1), countCommandHandlers(codex_hook_object.get("UserPromptSubmit").?, expected_codex_command));
+    try std.testing.expect(std.mem.indexOf(u8, codex_bytes, "echo codex-user") != null);
+
+    const agy_bytes = try std.Io.Dir.cwd().readFileAlloc(io, agy_hooks, a, .limited(64 * 1024));
+    defer a.free(agy_bytes);
+    var agy_document = try std.json.parseFromSlice(std.json.Value, a, agy_bytes, .{});
+    defer agy_document.deinit();
+    const groups = agy_document.value.object;
+    try std.testing.expect(groups.get("my-linter") != null);
+    try std.testing.expect(groups.get("safety-gate") != null);
+    try std.testing.expectEqual(false, groups.get("safety-gate").?.object.get("enabled").?.bool);
+    try std.testing.expect(std.mem.indexOf(u8, agy_bytes, "./scripts/lint.sh") != null);
+    try std.testing.expect(std.mem.indexOf(u8, agy_bytes, "\"timeout\":10") != null);
+    const matcha_group = groups.get(etiquette_install.agy_group_name).?.object;
+    try std.testing.expectEqual(@as(usize, 1), countCommandHandlers(matcha_group.get("SessionStart").?, expected_session_start));
+    try std.testing.expectEqual(@as(usize, 1), countCommandHandlers(matcha_group.get("PreInvocation").?, expected_pre_invocation));
+    // agy expects SessionStart and PreInvocation handlers flat, unlike tool events.
+    for ([_][]const u8{ "SessionStart", "PreInvocation" }) |event_name| {
+        const handlers = matcha_group.get(event_name).?.array.items;
+        try std.testing.expectEqual(@as(usize, 1), handlers.len);
+        try std.testing.expect(handlers[0].object.get("command") != null);
+        try std.testing.expect(handlers[0].object.get("hooks") == null);
+        try std.testing.expect(handlers[0].object.get("matcher") == null);
+    }
+
+    var second = try runInstallArgs(io, &env, root, matcha_exe, &.{ "codex", "agy" });
+    defer second.deinit();
+    try std.testing.expectEqual(ExitCode.ok, second.code);
+    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, second.stdout.written(), "Unchanged "));
+    try std.testing.expectEqual(@as(usize, 0), second.stderr.written().len);
+    const agy_second = try std.Io.Dir.cwd().readFileAlloc(io, agy_hooks, a, .limited(64 * 1024));
+    defer a.free(agy_second);
+    try std.testing.expectEqualStrings(agy_bytes, agy_second);
+    const ignore_second = try std.Io.Dir.cwd().readFileAlloc(io, ignore_path, a, .limited(64 * 1024));
+    defer a.free(ignore_second);
+    try std.testing.expectEqualStrings("# keep\netiquette/\n", ignore_second);
+
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = agy_hooks, .data = "{broken" });
+    var malformed = try runInstallArgs(io, &env, root, matcha_exe, &.{"agy"});
+    defer malformed.deinit();
+    try std.testing.expectEqual(ExitCode.failure, malformed.code);
+    try std.testing.expectEqual(@as(usize, 0), malformed.stdout.written().len);
+    try std.testing.expect(std.mem.indexOf(u8, malformed.stderr.written(), agy_hooks) != null);
+    try std.testing.expect(std.mem.indexOf(u8, malformed.stderr.written(), "Invalid agy hooks file") != null);
+    const after_malformed = try std.Io.Dir.cwd().readFileAlloc(io, agy_hooks, a, .limited(64 * 1024));
+    defer a.free(after_malformed);
+    try std.testing.expectEqualStrings("{broken", after_malformed);
+    const ignore_after = try std.Io.Dir.cwd().readFileAlloc(io, ignore_path, a, .limited(64 * 1024));
+    defer a.free(ignore_after);
+    try std.testing.expectEqualStrings("# keep\netiquette/\n", ignore_after);
+}
+
 const HookRun = struct {
     code: ExitCode,
     stdout: std.Io.Writer.Allocating,
@@ -3738,7 +4145,8 @@ fn runCodexHook(
     config_path: ?[]const u8,
     input: []const u8,
 ) !HookRun {
-    return runHookAdapter("codex", io, environment, state_root, config_path, input);
+    const argv = [_][]const u8{ "etiquette", "hook", "codex" };
+    return runHookArgs(&argv, io, environment, state_root, config_path, input);
 }
 
 fn runDroidHook(
@@ -3748,11 +4156,24 @@ fn runDroidHook(
     config_path: ?[]const u8,
     input: []const u8,
 ) !HookRun {
-    return runHookAdapter("droid", io, environment, state_root, config_path, input);
+    const argv = [_][]const u8{ "etiquette", "hook", "droid" };
+    return runHookArgs(&argv, io, environment, state_root, config_path, input);
 }
 
-fn runHookAdapter(
-    adapter: []const u8,
+fn runAgyHook(
+    io: std.Io,
+    environment: *const std.process.Environ.Map,
+    state_root: []const u8,
+    config_path: ?[]const u8,
+    kind: []const u8,
+    input: []const u8,
+) !HookRun {
+    const argv = [_][]const u8{ "etiquette", "hook", "agy", kind };
+    return runHookArgs(&argv, io, environment, state_root, config_path, input);
+}
+
+fn runHookArgs(
+    argv: []const []const u8,
     io: std.Io,
     environment: *const std.process.Environ.Map,
     state_root: []const u8,
@@ -3764,7 +4185,7 @@ fn runHookAdapter(
     var stderr: std.Io.Writer.Allocating = .init(std.testing.allocator);
     errdefer stderr.deinit();
     const code = try runArgsRuntimeWithInputs(
-        &.{ "etiquette", "hook", adapter },
+        argv,
         io,
         &stdout.writer,
         &stderr.writer,
@@ -3787,17 +4208,27 @@ fn runInstallCommand(
     matcha_exe: []const u8,
     args: []const u8,
 ) !HookRun {
+    const names: []const []const u8 = if (args.len == 0) &.{} else &.{args};
+    return runInstallArgs(io, environment, root, matcha_exe, names);
+}
+
+fn runInstallArgs(
+    io: std.Io,
+    environment: *const std.process.Environ.Map,
+    root: []const u8,
+    matcha_exe: []const u8,
+    names: []const []const u8,
+) !HookRun {
     var argv: [8][]const u8 = undefined;
     argv[0] = "etiquette";
     argv[1] = "install";
-    const extra: usize = if (args.len == 0) 0 else 1;
-    if (extra == 1) argv[2] = args;
+    @memcpy(argv[2..][0..names.len], names);
     var stdout: std.Io.Writer.Allocating = .init(std.testing.allocator);
     errdefer stdout.deinit();
     var stderr: std.Io.Writer.Allocating = .init(std.testing.allocator);
     errdefer stderr.deinit();
     const code = try runArgsRuntimeWithInputs(
-        argv[0 .. 2 + extra],
+        argv[0 .. 2 + names.len],
         io,
         &stdout.writer,
         &stderr.writer,
@@ -3831,9 +4262,12 @@ fn gitRun(
 fn countCommandHandlers(event: std.json.Value, command: []const u8) usize {
     if (event != .array) return 0;
     var count: usize = 0;
-    for (event.array.items) |group| {
-        if (group != .object) continue;
-        const handlers = group.object.get("hooks") orelse continue;
+    for (event.array.items) |entry| {
+        if (entry != .object) continue;
+        if (entry.object.get("command")) |value| {
+            if (value == .string and std.mem.eql(u8, value.string, command)) count += 1;
+        }
+        const handlers = entry.object.get("hooks") orelse continue;
         if (handlers != .array) continue;
         for (handlers.array.items) |handler| {
             if (handler != .object) continue;
@@ -4230,7 +4664,7 @@ test "etiquette install rejects malformed hooks and unknown harness before write
     var help = try runInstallCommand(io, &env, root, "/tmp/matcha", "--help");
     defer help.deinit();
     try std.testing.expectEqual(ExitCode.ok, help.code);
-    try std.testing.expect(std.mem.indexOf(u8, help.stdout.written(), "install [codex|droid]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, help.stdout.written(), "install [codex|droid|agy]") != null);
 
     var malformed = try runInstallCommand(io, &env, root, "/tmp/matcha", "codex");
     defer malformed.deinit();

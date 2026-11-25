@@ -1,5 +1,14 @@
 const std = @import("std");
 
+const etiquette = @import("etiquette.zig");
+const etiquette_hooks = @import("etiquette_hooks.zig");
+
+/// Maximum hook event bytes read from stdin.
+pub const max_event_bytes: usize = etiquette_hooks.max_event_bytes;
+
+pub const StartupInterval = etiquette_hooks.StartupInterval;
+pub const HandleOptions = etiquette_hooks.HandleOptions;
+
 /// Maximum transcript bytes inspected by a single scan.
 pub const max_scan_bytes: usize = 1024 * 1024;
 
@@ -54,6 +63,42 @@ pub fn kindFromName(name: ?[]const u8) EventKind {
     if (std.mem.eql(u8, value, "PostToolUse")) return .post_tool_use;
     if (std.mem.eql(u8, value, "Stop")) return .stop;
     return .unknown;
+}
+
+/// Map the subcommand registered in `~/.gemini/config/hooks.json` to an event
+/// kind. The registered command identifies the event when a payload omits
+/// `hookEventName`; it also lets one executable serve several events.
+pub fn kindFromCommandName(name: []const u8) ?EventKind {
+    if (std.mem.eql(u8, name, "session-start")) return .session_start;
+    if (std.mem.eql(u8, name, "pre-invocation")) return .pre_invocation;
+    return null;
+}
+
+/// Documented Antigravity CLI injection envelope. Only `systemMessage` steps
+/// are emitted; `ephemeralMessage` is deprecated upstream.
+pub const SystemMessage = struct {
+    systemMessage: []const u8,
+};
+
+pub const InjectStep = struct {
+    systemMessage: SystemMessage,
+};
+
+pub const InjectOutput = struct {
+    injectSteps: []const InjectStep,
+};
+
+/// Serialize literal instruction text as the documented `injectSteps` object.
+pub fn injectStepsAlloc(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
+    return std.json.Stringify.valueAlloc(allocator, InjectOutput{
+        .injectSteps = &.{.{ .systemMessage = .{ .systemMessage = text } }},
+    }, .{});
+}
+
+/// Neutral response. Antigravity CLI expects an object, so this is `{}` rather
+/// than empty stdout.
+pub fn neutralAlloc(allocator: std.mem.Allocator) ![]u8 {
+    return allocator.dupe(u8, "{}");
 }
 
 pub const EventParseError = std.mem.Allocator.Error || error{InvalidHookEvent};
@@ -398,6 +443,226 @@ pub fn observeEventKind(
         .cwd = resolveAgentCwd(io, event),
         .transcript = transcript,
     };
+}
+
+/// Decode one Antigravity CLI event and write its documented JSON response.
+///
+/// `kind` comes from the registered hook command and is authoritative when
+/// known; the payload's `hookEventName` is the fallback. Managed Matcha
+/// children and lifecycle events other than startup and pre-invocation emit
+/// `{}` immediately. Diagnostics go to stderr, never into the response.
+pub fn handle(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    environment: *const std.process.Environ.Map,
+    options: HandleOptions,
+    kind: EventKind,
+    input: []const u8,
+    stdout: *std.Io.Writer,
+    stderr: *std.Io.Writer,
+) !void {
+    if (etiquette_hooks.isManagedChild(environment)) {
+        try writeNeutral(allocator, stdout);
+        return;
+    }
+
+    var parsed = parseEvent(allocator, input) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidHookEvent => {
+            try stderr.writeAll("agy hook: invalid hook event JSON on stdin.\n");
+            try writeNeutral(allocator, stdout);
+            return;
+        },
+    };
+    defer parsed.deinit();
+
+    const effective = if (kind == .unknown) parsed.value.kind() else kind;
+    switch (effective) {
+        .session_start => try handleSessionStart(allocator, io, environment, options, parsed.value, stdout, stderr),
+        .pre_invocation => try handlePreInvocation(allocator, io, options, parsed.value, stdout, stderr),
+        .post_invocation, .pre_tool_use, .post_tool_use, .stop, .unknown => try writeNeutral(allocator, stdout),
+    }
+}
+
+fn handleSessionStart(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    environment: *const std.process.Environ.Map,
+    options: HandleOptions,
+    event: Event,
+    stdout: *std.Io.Writer,
+    stderr: *std.Io.Writer,
+) !void {
+    const session_id = event.conversationId orelse {
+        try stderr.writeAll("agy SessionStart hook: missing conversationId.\n");
+        try writeNeutral(allocator, stdout);
+        return;
+    };
+    if (!etiquette_hooks.validSessionId(session_id)) {
+        try stderr.writeAll("agy SessionStart hook: conversationId is empty or too long.\n");
+        try writeNeutral(allocator, stdout);
+        return;
+    }
+    const resolution = resolveAgentCwd(io, event);
+    const cwd = resolution.path() orelse {
+        reportAmbiguousCwd(stderr, "SessionStart", resolution);
+        try writeNeutral(allocator, stdout);
+        return;
+    };
+
+    const interval = options.startup_interval.get() catch |err| interval: {
+        try stderr.print("agy SessionStart hook: cannot read reminder interval: {s}; using {d}.\n", .{
+            @errorName(err),
+            etiquette.default_reminder_every,
+        });
+        break :interval etiquette.default_reminder_every;
+    };
+
+    var store = etiquette_hooks.StateStore.init(allocator, io, options.state_root) catch |err| {
+        try stderr.print("agy SessionStart hook: cannot resolve state directory: {s}\n", .{@errorName(err)});
+        try writeNeutral(allocator, stdout);
+        return;
+    };
+    defer store.deinit();
+
+    const block = etiquette_hooks.startSession(
+        allocator,
+        io,
+        &store,
+        etiquette_hooks.harness_agy,
+        session_id,
+        cwd,
+        interval,
+        environment,
+        stderr,
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            try stderr.print("agy SessionStart hook: cannot record session: {s}\n", .{@errorName(err)});
+            try writeNeutral(allocator, stdout);
+            return;
+        },
+    } orelse {
+        try writeNeutral(allocator, stdout);
+        return;
+    };
+    defer allocator.free(block);
+
+    try writeInjectSteps(allocator, stdout, block);
+}
+
+fn handlePreInvocation(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    options: HandleOptions,
+    event: Event,
+    stdout: *std.Io.Writer,
+    stderr: *std.Io.Writer,
+) !void {
+    const session_id = event.conversationId orelse {
+        try stderr.writeAll("agy PreInvocation hook: missing conversationId.\n");
+        try writeNeutral(allocator, stdout);
+        return;
+    };
+    if (!etiquette_hooks.validSessionId(session_id)) {
+        try stderr.writeAll("agy PreInvocation hook: conversationId is empty or too long.\n");
+        try writeNeutral(allocator, stdout);
+        return;
+    }
+
+    var store = etiquette_hooks.StateStore.init(allocator, io, options.state_root) catch |err| {
+        try stderr.print("agy PreInvocation hook: cannot resolve state directory: {s}\n", .{@errorName(err)});
+        try writeNeutral(allocator, stdout);
+        return;
+    };
+    defer store.deinit();
+
+    const snapshot = store.cursorSnapshot(etiquette_hooks.harness_agy, session_id) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            try stderr.print("agy PreInvocation hook: cannot read session state: {s}\n", .{@errorName(err)});
+            try writeNeutral(allocator, stdout);
+            return;
+        },
+    } orelse {
+        // The session never opted in, or startup declined its workspace.
+        try writeNeutral(allocator, stdout);
+        return;
+    };
+    if (!snapshot.active) {
+        try writeNeutral(allocator, stdout);
+        return;
+    }
+
+    const cursor: Cursor = .{
+        .offset = snapshot.cursor.offset,
+        .records = snapshot.cursor.records,
+        .user_inputs = snapshot.cursor.user_inputs,
+        .discarding_long_line = snapshot.cursor.discarding_long_line,
+    };
+    const observation = observeEventKind(allocator, io, event, .pre_invocation, cursor, stderr) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidHookEvent => {
+            try stderr.writeAll("agy PreInvocation hook: invalid conversation identity.\n");
+            try writeNeutral(allocator, stdout);
+            return;
+        },
+    };
+    const update = observation.transcript orelse {
+        try writeNeutral(allocator, stdout);
+        return;
+    };
+
+    var turn_buffer: [32]u8 = undefined;
+    var turn_id: ?[]const u8 = null;
+    if (update.hasNewSubmission()) {
+        turn_id = std.fmt.bufPrint(&turn_buffer, "user-{d}", .{update.cursor.user_inputs}) catch unreachable;
+    }
+
+    const result = store.recordAgyObservation(etiquette_hooks.harness_agy, session_id, .{
+        .cursor = .{
+            .offset = update.cursor.offset,
+            .records = update.cursor.records,
+            .user_inputs = update.cursor.user_inputs,
+            .discarding_long_line = update.cursor.discarding_long_line,
+        },
+        .truncated = update.truncated,
+        .turn_id = turn_id,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            try stderr.print("agy PreInvocation hook: cannot record observation: {s}\n", .{@errorName(err)});
+            try writeNeutral(allocator, stdout);
+            return;
+        },
+    };
+    if (result != .reminder) {
+        try writeNeutral(allocator, stdout);
+        return;
+    }
+
+    try writeInjectSteps(allocator, stdout, etiquette.reminder_sentence);
+}
+
+fn reportAmbiguousCwd(stderr: *std.Io.Writer, event_name: []const u8, resolution: CwdResolution) void {
+    stderr.print("agy {s} hook: cannot verify a single workspace ({s}); no etiquette context.\n", .{
+        event_name,
+        @tagName(resolution.ambiguous.reason),
+    }) catch {};
+}
+
+fn writeInjectSteps(allocator: std.mem.Allocator, stdout: *std.Io.Writer, text: []const u8) !void {
+    const encoded = try injectStepsAlloc(allocator, text);
+    defer allocator.free(encoded);
+    try stdout.writeAll(encoded);
+    try stdout.writeByte('\n');
+}
+
+fn writeNeutral(allocator: std.mem.Allocator, stdout: *std.Io.Writer) !void {
+    const encoded = try neutralAlloc(allocator);
+    defer allocator.free(encoded);
+    try stdout.writeAll(encoded);
+    try stdout.writeByte('\n');
 }
 
 fn openFile(io: std.Io, path: []const u8) std.Io.File.OpenError!std.Io.File {
@@ -944,4 +1209,222 @@ fn expectObservation(expected: FixtureExpect, observation: Observation) !void {
         try std.testing.expect(observation.transcript != null);
         try std.testing.expectEqualStrings(status, @tagName(observation.transcript.?.status));
     }
+}
+
+test "injectSteps envelope and neutral response match the documented shape" {
+    const a = std.testing.allocator;
+    const encoded = try injectStepsAlloc(a, etiquette.reminder_sentence);
+    defer a.free(encoded);
+    try std.testing.expectEqualStrings(
+        "{\"injectSteps\":[{\"systemMessage\":{\"systemMessage\":\"Continue following all project rules in etiquette/ for this session.\"}}]}",
+        encoded,
+    );
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, encoded, .{});
+    defer parsed.deinit();
+    const steps = parsed.value.object.get("injectSteps").?.array;
+    try std.testing.expectEqual(@as(usize, 1), steps.items.len);
+    try std.testing.expectEqualStrings(
+        etiquette.reminder_sentence,
+        steps.items[0].object.get("systemMessage").?.object.get("systemMessage").?.string,
+    );
+
+    const neutral = try neutralAlloc(a);
+    defer a.free(neutral);
+    try std.testing.expectEqualStrings("{}", neutral);
+}
+
+test "registered agy command names identify the hook kind" {
+    try std.testing.expectEqual(EventKind.session_start, kindFromCommandName("session-start").?);
+    try std.testing.expectEqual(EventKind.pre_invocation, kindFromCommandName("pre-invocation").?);
+    try std.testing.expect(kindFromCommandName("stop") == null);
+    try std.testing.expect(kindFromCommandName("") == null);
+}
+
+const TestInterval = struct {
+    value: u32,
+
+    fn get(context: *anyopaque) anyerror!u32 {
+        const self: *TestInterval = @ptrCast(@alignCast(context));
+        return self.value;
+    }
+};
+
+test "managed child and unrelated lifecycle events stay neutral" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const repo = try std.process.currentPathAlloc(io, a);
+    defer a.free(repo[0 .. repo.len + 1]);
+    const relative_root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer a.free(relative_root);
+    const state_root = try std.fs.path.join(a, &.{ repo, relative_root, "state" });
+    defer a.free(state_root);
+
+    var interval = TestInterval{ .value = 2 };
+    const options: HandleOptions = .{
+        .state_root = state_root,
+        .startup_interval = .{ .context = &interval, .getFn = TestInterval.get },
+    };
+
+    var managed = std.process.Environ.Map.init(a);
+    defer managed.deinit();
+    try managed.put("MATCHA_LOOP_ID", "loop-managed");
+
+    var stdout: std.Io.Writer.Allocating = .init(a);
+    defer stdout.deinit();
+    var stderr: std.Io.Writer.Allocating = .init(a);
+    defer stderr.deinit();
+
+    // The managed child yields before parsing, so even malformed input is neutral.
+    try handle(a, io, &managed, options, .session_start, "{", &stdout.writer, &stderr.writer);
+    try std.testing.expectEqualStrings("{}\n", stdout.written());
+    try std.testing.expectEqual(@as(usize, 0), stderr.written().len);
+    try std.testing.expectError(
+        error.FileNotFound,
+        std.Io.Dir.cwd().statFile(io, state_root, .{}),
+    );
+
+    var direct = std.process.Environ.Map.init(a);
+    defer direct.deinit();
+    const stop_event =
+        \\{"conversationId":"conversation-stop","hookEventName":"Stop","cwd":"/work/project","workspacePaths":["/work/project"],"executionNum":1}
+    ;
+    try handle(a, io, &direct, options, .stop, stop_event, &stdout.writer, &stderr.writer);
+    try std.testing.expectEqualStrings("{}\n{}\n", stdout.written());
+    try std.testing.expectEqual(@as(usize, 0), stderr.written().len);
+    const state_path = try etiquette_hooks.statePathAlloc(a, state_root, etiquette_hooks.harness_agy, "conversation-stop");
+    defer a.free(state_path);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, state_path, .{}));
+}
+
+test "agy startup and pre-invocation deliver through the handler" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "project/etiquette");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "project/etiquette/10-rules.md",
+        .data = "Follow project rules.\n",
+    });
+
+    const repo = try std.process.currentPathAlloc(io, a);
+    defer a.free(repo[0 .. repo.len + 1]);
+    const relative_root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer a.free(relative_root);
+    const project = try std.fs.path.join(a, &.{ repo, relative_root, "project" });
+    defer a.free(project);
+    const state_root = try std.fs.path.join(a, &.{ repo, relative_root, "state" });
+    defer a.free(state_root);
+    const transcript = try std.fs.path.join(a, &.{ project, "transcript.jsonl" });
+    defer a.free(transcript);
+
+    var interval = TestInterval{ .value = 2 };
+    const options: HandleOptions = .{
+        .state_root = state_root,
+        .startup_interval = .{ .context = &interval, .getFn = TestInterval.get },
+    };
+    var environment = std.process.Environ.Map.init(a);
+    defer environment.deinit();
+
+    const startup = try std.fmt.allocPrint(a,
+        \\{{"conversationId":"conversation-delivery","hookEventName":"SessionStart","cwd":"{s}","workspacePaths":["{s}"],"transcriptPath":"{s}"}}
+    , .{ project, project, transcript });
+    defer a.free(startup);
+
+    var stdout: std.Io.Writer.Allocating = .init(a);
+    defer stdout.deinit();
+    var stderr: std.Io.Writer.Allocating = .init(a);
+    defer stderr.deinit();
+
+    try handle(a, io, &environment, options, .session_start, startup, &stdout.writer, &stderr.writer);
+    try std.testing.expect(std.mem.indexOf(u8, stdout.written(), "Follow project rules.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, stdout.written(), "\"injectSteps\"") != null);
+    try std.testing.expectEqual(@as(usize, 0), stderr.written().len);
+
+    // A repeated startup keeps a single activation and emits nothing.
+    const before_repeat = stdout.written().len;
+    try handle(a, io, &environment, options, .session_start, startup, &stdout.writer, &stderr.writer);
+    try std.testing.expectEqualStrings("{}\n", stdout.written()[before_repeat..]);
+
+    const first_turn = try std.fmt.allocPrint(a,
+        \\{{"conversationId":"conversation-delivery","hookEventName":"PreInvocation","cwd":"{s}","workspacePaths":["{s}"],"transcriptPath":"{s}","invocationNum":0,"initialNumSteps":1,"lastUserInput":"synthetic"}}
+    , .{ project, project, transcript });
+    defer a.free(first_turn);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "project/transcript.jsonl",
+        .data =
+        \\{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE"}
+        \\
+        ,
+    });
+
+    const before_first = stdout.written().len;
+    try handle(a, io, &environment, options, .pre_invocation, first_turn, &stdout.writer, &stderr.writer);
+    try std.testing.expectEqualStrings("{}\n", stdout.written()[before_first..]);
+
+    // A tool-only invocation in the same user turn stays neutral.
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "project/transcript.jsonl",
+        .data =
+        \\{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE"}
+        \\{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE"}
+        \\
+        ,
+    });
+    const tool_turn = try std.fmt.allocPrint(a,
+        \\{{"conversationId":"conversation-delivery","hookEventName":"PreInvocation","cwd":"{s}","workspacePaths":["{s}"],"transcriptPath":"{s}","invocationNum":1,"initialNumSteps":3}}
+    , .{ project, project, transcript });
+    defer a.free(tool_turn);
+    const before_tool = stdout.written().len;
+    try handle(a, io, &environment, options, .pre_invocation, tool_turn, &stdout.writer, &stderr.writer);
+    try std.testing.expectEqualStrings("{}\n", stdout.written()[before_tool..]);
+
+    // Submissions two and three at interval two: only the third carries a reminder.
+    const second_turn = try std.fmt.allocPrint(a,
+        \\{{"conversationId":"conversation-delivery","hookEventName":"PreInvocation","cwd":"{s}","workspacePaths":["{s}"],"transcriptPath":"{s}","invocationNum":2,"initialNumSteps":3}}
+    , .{ project, project, transcript });
+    defer a.free(second_turn);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "project/transcript.jsonl",
+        .data =
+        \\{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE"}
+        \\{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE"}
+        \\{"step_index":2,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE"}
+        \\
+        ,
+    });
+    const before_second = stdout.written().len;
+    try handle(a, io, &environment, options, .pre_invocation, second_turn, &stdout.writer, &stderr.writer);
+    try std.testing.expectEqualStrings("{}\n", stdout.written()[before_second..]);
+
+    const third_turn = try std.fmt.allocPrint(a,
+        \\{{"conversationId":"conversation-delivery","hookEventName":"PreInvocation","cwd":"{s}","workspacePaths":["{s}"],"transcriptPath":"{s}","invocationNum":3,"initialNumSteps":5}}
+    , .{ project, project, transcript });
+    defer a.free(third_turn);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "project/transcript.jsonl",
+        .data =
+        \\{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE"}
+        \\{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE"}
+        \\{"step_index":2,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE"}
+        \\{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE"}
+        \\{"step_index":4,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE"}
+        \\
+        ,
+    });
+    const before_third = stdout.written().len;
+    try handle(a, io, &environment, options, .pre_invocation, third_turn, &stdout.writer, &stderr.writer);
+    const third_output = stdout.written()[before_third..];
+    try std.testing.expect(std.mem.indexOf(u8, third_output, "\"injectSteps\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, third_output, etiquette.reminder_sentence) != null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, third_output, etiquette.reminder_sentence));
+
+    // Replaying the same invocation never emits twice.
+    const before_replay = stdout.written().len;
+    try handle(a, io, &environment, options, .pre_invocation, third_turn, &stdout.writer, &stderr.writer);
+    try std.testing.expectEqualStrings("{}\n", stdout.written()[before_replay..]);
+    try std.testing.expectEqual(@as(usize, 0), stderr.written().len);
 }

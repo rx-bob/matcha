@@ -13,6 +13,7 @@ pub const max_turn_id_bytes: usize = 96;
 
 pub const harness_codex = "codex";
 pub const harness_droid = "droid";
+pub const harness_agy = "agy";
 
 /// Supplies the user's reminder interval only when a session activates.
 /// Prompt turns read the interval already pinned in the session record.
@@ -68,6 +69,36 @@ pub const SessionState = struct {
     submissions: u32 = 0,
     /// Stable host event identity used to deduplicate repeated hook calls.
     last_turn_id: ?[]const u8 = null,
+    /// Transcript cursor for hosts that expose user turns through a JSONL
+    /// transcript. Only positions are stored; transcript content never enters
+    /// this record. The defaults keep pre-agy records readable.
+    transcript_offset: u64 = 0,
+    transcript_records: u64 = 0,
+    transcript_user_inputs: u64 = 0,
+    transcript_discarding_long_line: bool = false,
+};
+
+/// Position-only view of the agy transcript cursor.
+pub const CursorSnapshot = struct {
+    offset: u64 = 0,
+    records: u64 = 0,
+    user_inputs: u64 = 0,
+    discarding_long_line: bool = false,
+};
+
+pub const SessionSnapshot = struct {
+    active: bool,
+    cursor: CursorSnapshot,
+};
+
+/// One observation of a host transcript, reported by the adapter.
+pub const AgyObservation = struct {
+    cursor: CursorSnapshot,
+    /// The scan reset its cursor because the transcript rotated or truncated.
+    truncated: bool = false,
+    /// Identity of the single user submission seen in this scan. Null when the
+    /// scan observed no new boundary or the host exposes no boundary at all.
+    turn_id: ?[]const u8 = null,
 };
 
 /// Stores one small activation record per harness and opaque session ID.
@@ -201,6 +232,10 @@ pub const StateStore = struct {
             .interval = previous.interval,
             .submissions = previous.submissions,
             .last_turn_id = previous.last_turn_id,
+            .transcript_offset = previous.transcript_offset,
+            .transcript_records = previous.transcript_records,
+            .transcript_user_inputs = previous.transcript_user_inputs,
+            .transcript_discarding_long_line = previous.transcript_discarding_long_line,
         });
         return if (carried) .carried else .already_present;
     }
@@ -255,23 +290,162 @@ pub const StateStore = struct {
         next.submissions +|= 1;
         next.last_turn_id = turn_id;
 
-        const encoded = try std.json.Stringify.valueAlloc(a, next, .{});
-        const temporary_path = try std.fmt.allocPrint(a, "{s}.tmp", .{file_path});
-        const output = try std.Io.Dir.cwd().createFile(self.io, temporary_path, .{ .truncate = true });
-        var output_open = true;
-        defer if (output_open) output.close(self.io);
-        try output.writeStreamingAll(self.io, encoded);
-        try output.sync(self.io);
-        output.close(self.io);
-        output_open = false;
-        try std.Io.Dir.rename(std.Io.Dir.cwd(), temporary_path, std.Io.Dir.cwd(), file_path, self.io);
+        try replaceStateAtomically(a, self.io, file_path, next);
 
         return switch (delivery) {
             .reminder => .reminder,
             .startup, .none => .none,
         };
     }
+
+    /// Read the activation record and its transcript cursor without locking.
+    /// Records are replaced atomically, so a reader sees a complete record.
+    /// Returns null when the session never activated.
+    pub fn cursorSnapshot(
+        self: *const StateStore,
+        harness: []const u8,
+        session_id: []const u8,
+    ) !?SessionSnapshot {
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+
+        const file_path = try statePathAlloc(a, self.root, harness, session_id);
+        const bytes = std.Io.Dir.cwd().readFileAlloc(self.io, file_path, a, .limited(16 * 1024)) catch |err| switch (err) {
+            error.FileNotFound => return null,
+            else => return err,
+        };
+        var parsed = std.json.parseFromSlice(SessionState, a, bytes, .{ .allocate = .alloc_always }) catch {
+            return error.InvalidSessionState;
+        };
+        defer parsed.deinit();
+        return .{
+            .active = parsed.value.active,
+            .cursor = .{
+                .offset = parsed.value.transcript_offset,
+                .records = parsed.value.transcript_records,
+                .user_inputs = parsed.value.transcript_user_inputs,
+                .discarding_long_line = parsed.value.transcript_discarding_long_line,
+            },
+        };
+    }
+
+    /// Commit one transcript scan and, when it revealed a new user submission,
+    /// advance the shared reminder schedule. The cursor and the submission are
+    /// written under one lock and one atomic replacement.
+    ///
+    /// A repeated submission identity is neutral and does not advance the
+    /// count. A cursor that moved backwards without a truncation signal is
+    /// treated as stale and is not written. Returns `.neutral` when no session
+    /// record exists, the session is inactive, or nothing was recorded.
+    pub fn recordAgyObservation(
+        self: *const StateStore,
+        harness: []const u8,
+        session_id: []const u8,
+        observation: AgyObservation,
+    ) !SubmitResult {
+        if (!validSessionId(session_id)) return error.InvalidSessionId;
+
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+
+        const file_path = try statePathAlloc(a, self.root, harness, session_id);
+        _ = std.Io.Dir.cwd().statFile(self.io, file_path, .{}) catch |err| switch (err) {
+            error.FileNotFound => return .neutral,
+            else => return err,
+        };
+
+        const lock_path = try std.fmt.allocPrint(a, "{s}.lock", .{file_path});
+        const file = std.Io.Dir.cwd().createFile(self.io, lock_path, .{
+            .truncate = false,
+            .lock = .exclusive,
+        }) catch |err| switch (err) {
+            error.FileNotFound => return .neutral,
+            else => return err,
+        };
+        defer file.close(self.io);
+
+        const bytes = std.Io.Dir.cwd().readFileAlloc(self.io, file_path, a, .limited(16 * 1024)) catch |err| switch (err) {
+            error.FileNotFound => return .neutral,
+            else => return err,
+        };
+        var parsed = std.json.parseFromSlice(SessionState, a, bytes, .{ .allocate = .alloc_always }) catch {
+            return error.InvalidSessionState;
+        };
+        defer parsed.deinit();
+
+        if (!parsed.value.active) return .neutral;
+
+        var next = parsed.value;
+        var changed = false;
+        var result: SubmitResult = .neutral;
+
+        if (observation.turn_id) |turn_id| {
+            if (validTurnId(turn_id)) {
+                const replayed = if (next.last_turn_id) |previous|
+                    std.mem.eql(u8, previous, turn_id)
+                else
+                    false;
+                if (!replayed) {
+                    result = switch (etiquette.deliveryFor(next.submissions, next.interval)) {
+                        .reminder => .reminder,
+                        .startup, .none => .none,
+                    };
+                    next.submissions +|= 1;
+                    next.last_turn_id = turn_id;
+                    changed = true;
+                }
+            }
+        }
+
+        const stored: CursorSnapshot = .{
+            .offset = next.transcript_offset,
+            .records = next.transcript_records,
+            .user_inputs = next.transcript_user_inputs,
+            .discarding_long_line = next.transcript_discarding_long_line,
+        };
+        if (observation.truncated or observation.cursor.offset >= stored.offset) {
+            if (!cursorSnapshotEqual(stored, observation.cursor)) {
+                next.transcript_offset = observation.cursor.offset;
+                next.transcript_records = observation.cursor.records;
+                next.transcript_user_inputs = observation.cursor.user_inputs;
+                next.transcript_discarding_long_line = observation.cursor.discarding_long_line;
+                changed = true;
+            }
+        }
+
+        if (!changed) return result;
+        try replaceStateAtomically(a, self.io, file_path, next);
+        return result;
+    }
 };
+
+fn cursorSnapshotEqual(left: CursorSnapshot, right: CursorSnapshot) bool {
+    return left.offset == right.offset and
+        left.records == right.records and
+        left.user_inputs == right.user_inputs and
+        left.discarding_long_line == right.discarding_long_line;
+}
+
+fn replaceStateAtomically(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    file_path: []const u8,
+    state: SessionState,
+) !void {
+    const encoded = try std.json.Stringify.valueAlloc(allocator, state, .{});
+    const temporary_path = try std.fmt.allocPrint(allocator, "{s}.tmp", .{file_path});
+    errdefer std.Io.Dir.cwd().deleteFile(io, temporary_path) catch {};
+    const output = try std.Io.Dir.cwd().createFile(io, temporary_path, .{ .truncate = true });
+    var output_open = true;
+    defer if (output_open) output.close(io);
+    try output.writeStreamingAll(io, encoded);
+    try output.sync(io);
+    output.close(io);
+    output_open = false;
+    try std.Io.Dir.rename(std.Io.Dir.cwd(), temporary_path, std.Io.Dir.cwd(), file_path, io);
+}
 
 pub const SubmitResult = enum {
     /// No activation record, inactive session, or a replay of the same turn.
@@ -578,6 +752,119 @@ test "legacy session state without interval falls back to the default" {
     var state = try readTestState(a, io, store.root, harness_codex, "legacy");
     defer state.deinit();
     try std.testing.expectEqual(etiquette.default_reminder_every, state.value.interval);
+    try std.testing.expectEqual(@as(u64, 0), state.value.transcript_offset);
+    try std.testing.expectEqual(@as(u64, 0), state.value.transcript_user_inputs);
+    try std.testing.expect(!state.value.transcript_discarding_long_line);
+}
+
+test "agy observation stores the cursor and deduplicates one user turn" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var store = try testStateStore(a, &tmp, io, "state");
+    defer store.deinit();
+    try std.testing.expect(try store.activate(harness_agy, "conversation", "/project", 5));
+
+    const empty = (try store.cursorSnapshot(harness_agy, "conversation")).?;
+    try std.testing.expect(empty.active);
+    try std.testing.expectEqual(@as(u64, 0), empty.cursor.offset);
+
+    const first = AgyObservation{
+        .cursor = .{ .offset = 100, .records = 2, .user_inputs = 1 },
+        .turn_id = "user-1",
+    };
+    try std.testing.expectEqual(SubmitResult.none, try store.recordAgyObservation(harness_agy, "conversation", first));
+
+    // A later invocation in the same user turn never submits again.
+    const replay = AgyObservation{
+        .cursor = .{ .offset = 160, .records = 3, .user_inputs = 1 },
+        .turn_id = "user-1",
+    };
+    try std.testing.expectEqual(SubmitResult.neutral, try store.recordAgyObservation(harness_agy, "conversation", replay));
+
+    // The second user turn submits, but a stale cursor scan is ignored.
+    const second = AgyObservation{
+        .cursor = .{ .offset = 220, .records = 5, .user_inputs = 2 },
+        .turn_id = "user-2",
+    };
+    try std.testing.expectEqual(SubmitResult.none, try store.recordAgyObservation(harness_agy, "conversation", second));
+    try std.testing.expectEqual(SubmitResult.neutral, try store.recordAgyObservation(harness_agy, "conversation", .{
+        .cursor = .{ .offset = 120, .records = 3, .user_inputs = 1 },
+    }));
+
+    var state = try readTestState(a, io, store.root, harness_agy, "conversation");
+    defer state.deinit();
+    try std.testing.expectEqual(@as(u32, 2), state.value.submissions);
+    try std.testing.expectEqualStrings("user-2", state.value.last_turn_id.?);
+    try std.testing.expectEqual(@as(u64, 220), state.value.transcript_offset);
+    try std.testing.expectEqual(@as(u64, 5), state.value.transcript_records);
+    try std.testing.expectEqual(@as(u64, 2), state.value.transcript_user_inputs);
+}
+
+test "agy observation reminds on the third and fifth turns at interval two" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var store = try testStateStore(a, &tmp, io, "state");
+    defer store.deinit();
+    try std.testing.expect(try store.activate(harness_agy, "conversation", "/project", 2));
+
+    var turn: u64 = 1;
+    while (turn <= 5) : (turn += 1) {
+        const turn_id = try std.fmt.allocPrint(a, "user-{d}", .{turn});
+        defer a.free(turn_id);
+        const expected: SubmitResult = if (turn == 3 or turn == 5) .reminder else .none;
+        const observation = AgyObservation{
+            .cursor = .{ .offset = turn * 100, .records = turn, .user_inputs = turn },
+            .turn_id = turn_id,
+        };
+        try std.testing.expectEqual(expected, try store.recordAgyObservation(harness_agy, "conversation", observation));
+    }
+
+    // Ending after the fifth turn produces no sixth submission.
+    try std.testing.expectEqual(SubmitResult.neutral, try store.recordAgyObservation(harness_agy, "conversation", .{
+        .cursor = .{ .offset = 600, .records = 7, .user_inputs = 5 },
+    }));
+
+    var state = try readTestState(a, io, store.root, harness_agy, "conversation");
+    defer state.deinit();
+    try std.testing.expectEqual(@as(u32, 5), state.value.submissions);
+    try std.testing.expectEqual(@as(u64, 600), state.value.transcript_offset);
+}
+
+test "agy observation without activation or with a truncation stays safe" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var store = try testStateStore(a, &tmp, io, "state");
+    defer store.deinit();
+
+    try std.testing.expectEqual(SubmitResult.neutral, try store.recordAgyObservation(harness_agy, "absent", .{
+        .cursor = .{ .offset = 10 },
+        .turn_id = "user-1",
+    }));
+    try std.testing.expect((try store.cursorSnapshot(harness_agy, "absent")) == null);
+
+    try std.testing.expect(try store.activate(harness_agy, "rotated", "/project", 5));
+    try std.testing.expectEqual(SubmitResult.none, try store.recordAgyObservation(harness_agy, "rotated", .{
+        .cursor = .{ .offset = 500, .records = 9, .user_inputs = 3 },
+        .turn_id = "user-3",
+    }));
+    try std.testing.expectEqual(SubmitResult.neutral, try store.recordAgyObservation(harness_agy, "rotated", .{
+        .cursor = .{ .offset = 40, .records = 1, .user_inputs = 1 },
+        .truncated = true,
+    }));
+
+    var state = try readTestState(a, io, store.root, harness_agy, "rotated");
+    defer state.deinit();
+    try std.testing.expectEqual(@as(u64, 40), state.value.transcript_offset);
+    try std.testing.expectEqual(@as(u32, 1), state.value.submissions);
 }
 
 test "state lock is exclusive and released after a submission" {

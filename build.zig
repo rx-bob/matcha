@@ -89,8 +89,11 @@ pub fn build(b: *std.Build) void {
             "etiquette codex hook reminds on sixth prompt and dedupes turn IDs",
             "etiquette droid hook preserves lifecycle identity",
             "etiquette droid hook reminds on direct submits and preserves resume",
+            "etiquette agy hook delivers startup and user-turn reminders",
+            "etiquette agy hook stays neutral for a managed child",
             "etiquette install writes codex hooks and git exclusion once",
             "etiquette install writes droid hooks and preserves effective handlers",
+            "etiquette install writes agy named groups alongside codex",
             "etiquette install rejects malformed hooks and unknown harness before writes",
             "etiquette install rejects malformed droid hooks before writes",
         },
@@ -168,6 +171,25 @@ pub fn build(b: *std.Build) void {
         });
         const run_module_tests_for_source = b.addRunArtifact(module_tests_for_source);
         test_step.dependOn(&run_module_tests_for_source.step);
+    }
+
+    // The agy adapter and the installer carry their own fixture, handler and
+    // merge tests. Compile each root directly so `zig build test` runs them.
+    const etiquette_test_roots = .{
+        "src/etiquette_agy.zig",
+        "src/etiquette_install.zig",
+    };
+    inline for (etiquette_test_roots) |source| {
+        const etiquette_tests = b.addTest(.{
+            .root_module = b.createModule(.{
+                .root_source_file = b.path(source),
+                .target = target,
+                .optimize = optimize,
+                .link_libc = true,
+            }),
+        });
+        const run_etiquette_tests = b.addRunArtifact(etiquette_tests);
+        test_step.dependOn(&run_etiquette_tests.step);
     }
 
     const leak_audit_tests = b.addTest(.{

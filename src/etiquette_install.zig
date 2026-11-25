@@ -9,10 +9,19 @@ pub const max_file_bytes: usize = 256 * 1024;
 pub const ignore_pattern = "etiquette/";
 pub const codex_session_start = "SessionStart";
 pub const codex_user_prompt_submit = "UserPromptSubmit";
+/// Antigravity CLI user-level hooks use named groups keyed by event name.
+pub const agy_session_start = "SessionStart";
+pub const agy_pre_invocation = "PreInvocation";
+pub const agy_group_name = "matcha-etiquette";
+/// Separately identifiable commands let one executable serve both events and
+/// let the adapter recover the kind when a payload omits `hookEventName`.
+pub const agy_session_start_command = "session-start";
+pub const agy_pre_invocation_command = "pre-invocation";
 
 pub const Target = enum {
     codex,
     droid,
+    agy,
 
     pub fn name(self: Target) []const u8 {
         return @tagName(self);
@@ -22,8 +31,15 @@ pub const Target = enum {
 pub fn targetFromName(name: []const u8) ?Target {
     if (std.mem.eql(u8, name, Target.codex.name())) return .codex;
     if (std.mem.eql(u8, name, Target.droid.name())) return .droid;
+    if (std.mem.eql(u8, name, Target.agy.name())) return .agy;
     return null;
 }
+
+/// The two agy hook commands installed for one event each.
+pub const AgyCommands = struct {
+    session_start: []const u8,
+    pre_invocation: []const u8,
+};
 
 pub const InstallInputs = struct {
     environment: *const std.process.Environ.Map,
@@ -54,6 +70,12 @@ const PreparedCodex = struct {
 };
 
 const PreparedDroid = struct {
+    path: []const u8,
+    existing: []const u8,
+    desired: []const u8,
+};
+
+const PreparedAgy = struct {
     path: []const u8,
     existing: []const u8,
     desired: []const u8,
@@ -95,6 +117,12 @@ pub fn install(
     };
     var droid_prepared: ?PreparedDroid = null;
     defer if (droid_prepared) |prepared| {
+        allocator.free(prepared.path);
+        allocator.free(prepared.existing);
+        allocator.free(prepared.desired);
+    };
+    var agy_prepared: ?PreparedAgy = null;
+    defer if (agy_prepared) |prepared| {
         allocator.free(prepared.path);
         allocator.free(prepared.existing);
         allocator.free(prepared.desired);
@@ -157,6 +185,38 @@ pub fn install(
                     stderr,
                 );
                 droid_prepared = .{
+                    .path = hooks_path,
+                    .existing = hooks_existing,
+                    .desired = hooks_desired,
+                };
+            },
+            .agy => {
+                if (agy_prepared != null) continue;
+                const session_start_command = try agyHookCommandAlloc(allocator, matcha_exe, agy_session_start_command);
+                defer allocator.free(session_start_command);
+                const pre_invocation_command = try agyHookCommandAlloc(allocator, matcha_exe, agy_pre_invocation_command);
+                defer allocator.free(pre_invocation_command);
+                const hooks_path = agyHooksPathAlloc(allocator, inputs.environment, cwd) catch |err| {
+                    try stderr.print("Cannot resolve agy hooks path: {s}\n", .{@errorName(err)});
+                    return err;
+                };
+                errdefer allocator.free(hooks_path);
+                const hooks_existing = readOptionalFileAlloc(allocator, io, hooks_path, stderr) catch |err| switch (err) {
+                    error.FileNotFound => try allocator.dupe(u8, "{}"),
+                    else => return err,
+                };
+                errdefer allocator.free(hooks_existing);
+                const hooks_desired = try mergeAgyHooksAlloc(
+                    allocator,
+                    hooks_existing,
+                    .{
+                        .session_start = session_start_command,
+                        .pre_invocation = pre_invocation_command,
+                    },
+                    hooks_path,
+                    stderr,
+                );
+                agy_prepared = .{
                     .path = hooks_path,
                     .existing = hooks_existing,
                     .desired = hooks_desired,
@@ -226,6 +286,25 @@ pub fn install(
             try stdout.writeAll("Droid hook registration was already present. Review the active hooks in /hooks.\n");
         }
     }
+
+    if (agy_prepared) |prepared| {
+        const hooks_state = try writePreparedFile(
+            allocator,
+            io,
+            .{
+                .path = prepared.path,
+                .existing = prepared.existing,
+                .desired = prepared.desired,
+            },
+            stderr,
+        );
+        try stdout.print("{s} {s}\n", .{ stateLabel(hooks_state), prepared.path });
+        if (hooks_state == .written) {
+            try stdout.writeAll("Antigravity CLI loads user hooks from this file. Review the active hooks with /hooks in agy.\n");
+        } else {
+            try stdout.writeAll("agy hook registration was already present. Review the active hooks with /hooks in agy.\n");
+        }
+    }
 }
 
 fn stateLabel(state: FileState) []const u8 {
@@ -238,6 +317,7 @@ fn stateLabel(state: FileState) []const u8 {
 /// Resolve installed, supported harnesses. Codex is considered installed when
 /// CODEX_HOME is explicit, ~/.codex exists, or a codex executable is on PATH.
 /// Droid is considered installed when ~/.factory exists or droid is on PATH.
+/// agy is considered installed when ~/.gemini exists or agy is on PATH.
 pub fn installedTargetsAlloc(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -250,6 +330,9 @@ pub fn installedTargetsAlloc(
     }
     if (try droidInstalled(allocator, io, environment)) {
         try targets.append(allocator, .droid);
+    }
+    if (try agyInstalled(allocator, io, environment)) {
+        try targets.append(allocator, .agy);
     }
     return targets.toOwnedSlice(allocator);
 }
@@ -298,6 +381,27 @@ fn droidInstalled(
     return executableOnPath(allocator, io, environment, "droid");
 }
 
+fn agyInstalled(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    environment: *const std.process.Environ.Map,
+) !bool {
+    if (try homeFromEnvironment(allocator, environment)) |home| {
+        defer allocator.free(home);
+        const gemini_home = try std.fs.path.join(allocator, &.{ home, ".gemini" });
+        defer allocator.free(gemini_home);
+        const stat = std.Io.Dir.cwd().statFile(io, gemini_home, .{}) catch |err| switch (err) {
+            error.FileNotFound => null,
+            else => return err,
+        };
+        if (stat) |value| {
+            if (value.kind == .file or value.kind == .directory) return true;
+        }
+    }
+
+    return executableOnPath(allocator, io, environment, "agy");
+}
+
 fn executableOnPath(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -329,6 +433,17 @@ pub fn hookCommandAlloc(
     const quoted = try shellQuoteAlloc(allocator, matcha_exe);
     defer allocator.free(quoted);
     return std.fmt.allocPrint(allocator, "{s} etiquette hook {s}", .{ quoted, target.name() });
+}
+
+/// Build one agy hook command with a distinct subcommand per event.
+pub fn agyHookCommandAlloc(
+    allocator: std.mem.Allocator,
+    matcha_exe: []const u8,
+    command: []const u8,
+) ![]u8 {
+    const quoted = try shellQuoteAlloc(allocator, matcha_exe);
+    defer allocator.free(quoted);
+    return std.fmt.allocPrint(allocator, "{s} etiquette hook agy {s}", .{ quoted, command });
 }
 
 fn shellQuoteAlloc(allocator: std.mem.Allocator, value: []const u8) ![]u8 {
@@ -448,6 +563,158 @@ pub fn mergeCodexHooksAlloc(
     return std.json.Stringify.valueAlloc(allocator, document.value, .{});
 }
 
+/// Merge the two Matcha registrations into the user-level agy file, which maps
+/// named hook groups to event arrays. agy stores `SessionStart` and
+/// `PreInvocation` handlers flat; only `PreToolUse`/`PostToolUse` use the
+/// `matcher` + `hooks` wrapper. Unrelated groups, their `enabled` flags,
+/// matchers and handlers are preserved. Stale Matcha agy commands are removed
+/// from every group first, so reinstalling leaves one effective command per
+/// event and produces identical bytes.
+pub fn mergeAgyHooksAlloc(
+    allocator: std.mem.Allocator,
+    existing: []const u8,
+    commands: AgyCommands,
+    hooks_path: []const u8,
+    stderr: *std.Io.Writer,
+) ![]u8 {
+    var document = try parseHookObject(allocator, existing, "agy hooks file", hooks_path, stderr);
+    defer document.deinit();
+    const arena = document.arena.allocator();
+    const groups = &document.value.object;
+
+    var iterator = groups.iterator();
+    while (iterator.next()) |entry| {
+        if (entry.value_ptr.* != .object) {
+            try stderr.print("Invalid agy hooks file {s}: group {s} must be an object\n", .{ hooks_path, entry.key_ptr.* });
+            return error.InvalidHooksShape;
+        }
+        try removeMatchaAgyHandlers(&entry.value_ptr.object, entry.key_ptr.*, hooks_path, stderr);
+    }
+
+    if (groups.getPtr(agy_group_name) == null) {
+        try groups.put(arena, agy_group_name, .{ .object = .empty });
+    }
+    const group = &groups.getPtr(agy_group_name).?.object;
+    try appendAgyHandler(arena, group, agy_session_start, commands.session_start, hooks_path, stderr);
+    try appendAgyHandler(arena, group, agy_pre_invocation, commands.pre_invocation, hooks_path, stderr);
+
+    return std.json.Stringify.valueAlloc(allocator, document.value, .{});
+}
+
+/// Event names documented for agy. Only these keys are treated as arrays; a
+/// group may also carry metadata such as `enabled`.
+const agy_event_names = [_][]const u8{
+    "SessionStart",
+    "PreToolUse",
+    "PostToolUse",
+    "PreInvocation",
+    "PostInvocation",
+    "Stop",
+};
+
+fn removeMatchaAgyHandlers(
+    group: *std.json.ObjectMap,
+    group_name: []const u8,
+    hooks_path: []const u8,
+    stderr: *std.Io.Writer,
+) !void {
+    for (agy_event_names) |event_name| {
+        const event = group.getPtr(event_name) orelse continue;
+        if (event.* != .array) {
+            try stderr.print("Invalid agy hooks file {s}: {s}.{s} must be an array\n", .{ hooks_path, group_name, event_name });
+            return error.InvalidHooksShape;
+        }
+        var group_index: usize = 0;
+        while (group_index < event.array.items.len) {
+            const entry = &event.array.items[group_index];
+            if (entry.* != .object) {
+                try stderr.print("Invalid agy hooks file {s}: {s}.{s} entries must be objects\n", .{ hooks_path, group_name, event_name });
+                return error.InvalidHooksShape;
+            }
+
+            // Flat events list handler objects directly. Tool events wrap them
+            // in a matcher group whose `hooks` array holds the handlers.
+            if (entry.object.getPtr("hooks")) |handlers| {
+                if (handlers.* != .array) {
+                    try stderr.print("Invalid agy hooks file {s}: {s}.{s}[].hooks must be an array\n", .{ hooks_path, group_name, event_name });
+                    return error.InvalidHooksShape;
+                }
+                var handler_index: usize = 0;
+                while (handler_index < handlers.array.items.len) {
+                    const handler = handlers.array.items[handler_index];
+                    if (handler == .object and isMatchaAgyHook(handler.object.get("command"))) {
+                        _ = handlers.array.orderedRemove(handler_index);
+                        continue;
+                    }
+                    handler_index += 1;
+                }
+                if (handlers.array.items.len == 0) {
+                    // A matcher group whose only handler was a stale Matcha
+                    // command is dropped so reinstalling converges.
+                    _ = event.array.orderedRemove(group_index);
+                    continue;
+                }
+                group_index += 1;
+                continue;
+            }
+
+            if (isMatchaAgyHook(entry.object.get("command"))) {
+                _ = event.array.orderedRemove(group_index);
+                continue;
+            }
+            group_index += 1;
+        }
+    }
+}
+
+fn appendAgyHandler(
+    allocator: std.mem.Allocator,
+    group: *std.json.ObjectMap,
+    event_name: []const u8,
+    hook_command: []const u8,
+    hooks_path: []const u8,
+    stderr: *std.Io.Writer,
+) !void {
+    if (group.getPtr(event_name) == null) {
+        try group.put(allocator, event_name, .{ .array = .init(allocator) });
+    }
+    const event = group.getPtr(event_name).?;
+    if (event.* != .array) {
+        try stderr.print("Invalid agy hooks file {s}: {s}.{s} must be an array\n", .{ hooks_path, agy_group_name, event_name });
+        return error.InvalidHooksShape;
+    }
+
+    // SessionStart and PreInvocation are flat handler lists in agy, so the
+    // handler object is appended directly rather than wrapped in `hooks`.
+    var handler: std.json.ObjectMap = .empty;
+    try handler.put(allocator, "type", .{ .string = "command" });
+    try handler.put(allocator, "command", .{ .string = hook_command });
+    try event.array.append(.{ .object = handler });
+}
+
+/// Match a command produced by any Matcha agy registration, including the
+/// bare `etiquette hook agy` form and the two supported subcommands.
+fn isMatchaAgyHook(command: ?std.json.Value) bool {
+    const value = command orelse return false;
+    if (value != .string) return false;
+    const trimmed = std.mem.trim(u8, value.string, " \t\r\n");
+    const base = "etiquette hook agy";
+
+    const start = if (std.mem.startsWith(u8, trimmed, base))
+        0
+    else if (std.mem.lastIndexOf(u8, trimmed, " etiquette hook agy")) |index|
+        index + 1
+    else
+        return false;
+
+    const rest = trimmed[start + base.len ..];
+    if (rest.len == 0) return true;
+    if (rest[0] != ' ') return false;
+    const subcommand = std.mem.trim(u8, rest[1..], " \t");
+    return std.mem.eql(u8, subcommand, agy_session_start_command) or
+        std.mem.eql(u8, subcommand, agy_pre_invocation_command);
+}
+
 fn parseHookObject(
     allocator: std.mem.Allocator,
     bytes: []const u8,
@@ -538,6 +805,7 @@ fn targetLabel(target: Target) []const u8 {
     return switch (target) {
         .codex => "Codex",
         .droid => "Droid",
+        .agy => "agy",
     };
 }
 
@@ -545,9 +813,12 @@ fn isMatchaHook(command: ?std.json.Value, target: Target) bool {
     const value = command orelse return false;
     if (value != .string) return false;
     const trimmed = std.mem.trim(u8, value.string, " \t\r\n");
+    // agy registrations are matched by `isMatchaAgyHook`, which understands
+    // the per-event subcommands.
     const suffix = switch (target) {
         .codex => "etiquette hook codex",
         .droid => "etiquette hook droid",
+        .agy => "etiquette hook agy",
     };
     if (std.mem.endsWith(u8, trimmed, suffix)) {
         return trimmed.len > suffix.len;
@@ -823,6 +1094,20 @@ fn codexHooksPathAlloc(
     return makeAbsoluteAlloc(allocator, cwd, default_path);
 }
 
+/// Antigravity CLI loads user-level hooks from a fixed location. There is no
+/// documented environment override, and its settings.json hooks are ignored.
+fn agyHooksPathAlloc(
+    allocator: std.mem.Allocator,
+    environment: *const std.process.Environ.Map,
+    cwd: []const u8,
+) ![]u8 {
+    const home = try homeFromEnvironment(allocator, environment) orelse return error.MissingHome;
+    defer allocator.free(home);
+    const absolute_home = try makeAbsoluteAlloc(allocator, cwd, home);
+    defer allocator.free(absolute_home);
+    return std.fs.path.join(allocator, &.{ absolute_home, ".gemini", "config", "hooks.json" });
+}
+
 fn nonEmpty(value: ?[]const u8) bool {
     return if (value) |text| text.len > 0 else false;
 }
@@ -1042,6 +1327,190 @@ test "installed targets include a droid home" {
     defer a.free(targets);
     try std.testing.expectEqual(@as(usize, 1), targets.len);
     try std.testing.expectEqual(Target.droid, targets[0]);
+}
+
+test "agy hooks merge preserves named groups and converges" {
+    const a = std.testing.allocator;
+    const existing =
+        \\{
+        \\  "my-linter": {
+        \\    "PostToolUse": [
+        \\      {"matcher": "run_command", "hooks": [{"type": "command", "command": "./scripts/lint.sh", "timeout": 10}]}
+        \\    ]
+        \\  },
+        \\  "safety-gate": {
+        \\    "enabled": false,
+        \\    "PreToolUse": [{"hooks": [{"type": "command", "command": "./scripts/gate.sh"}]}]
+        \\  },
+        \\  "matcha-etiquette": {
+        \\    "SessionStart": [{"hooks": [{"type": "command", "command": "'/old/matcha' etiquette hook agy session-start"}]}],
+        \\    "Stop": [{"hooks": [{"type": "command", "command": "echo stop"}]}]
+        \\  }
+        \\}
+    ;
+    const session_start = "'/new/matcha' etiquette hook agy session-start";
+    const pre_invocation = "'/new/matcha' etiquette hook agy pre-invocation";
+    var stderr: std.Io.Writer.Allocating = .init(a);
+    defer stderr.deinit();
+
+    const first = try mergeAgyHooksAlloc(
+        a,
+        existing,
+        .{ .session_start = session_start, .pre_invocation = pre_invocation },
+        "/tmp/.gemini/config/hooks.json",
+        &stderr.writer,
+    );
+    defer a.free(first);
+    try std.testing.expect(std.mem.indexOf(u8, first, "./scripts/lint.sh") != null);
+    try std.testing.expect(std.mem.indexOf(u8, first, "\"timeout\":10") != null);
+    try std.testing.expect(std.mem.indexOf(u8, first, "\"enabled\":false") != null);
+    try std.testing.expect(std.mem.indexOf(u8, first, "./scripts/gate.sh") != null);
+    try std.testing.expect(std.mem.indexOf(u8, first, "echo stop") != null);
+    try std.testing.expect(std.mem.indexOf(u8, first, "/old/matcha") == null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, first, session_start));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, first, pre_invocation));
+
+    var document = try std.json.parseFromSlice(std.json.Value, a, first, .{});
+    defer document.deinit();
+    const group = document.value.object.get("matcha-etiquette").?.object;
+    try std.testing.expectEqual(@as(usize, 1), countHandlers(group.get("SessionStart").?, session_start));
+    try std.testing.expectEqual(@as(usize, 1), countHandlers(group.get("PreInvocation").?, pre_invocation));
+    try std.testing.expectEqual(@as(usize, 1), countHandlers(group.get("Stop").?, "echo stop"));
+
+    const second = try mergeAgyHooksAlloc(
+        a,
+        first,
+        .{ .session_start = session_start, .pre_invocation = pre_invocation },
+        "/tmp/.gemini/config/hooks.json",
+        &stderr.writer,
+    );
+    defer a.free(second);
+    try std.testing.expectEqualStrings(first, second);
+    try std.testing.expectEqual(@as(usize, 0), stderr.written().len);
+}
+
+test "agy hooks merge removes bare and duplicate matcha commands and rejects malformed shapes" {
+    const a = std.testing.allocator;
+    const session_start = "'/new/matcha' etiquette hook agy session-start";
+    const pre_invocation = "'/new/matcha' etiquette hook agy pre-invocation";
+    var stderr: std.Io.Writer.Allocating = .init(a);
+    defer stderr.deinit();
+
+    const existing =
+        \\{
+        \\  "legacy": {
+        \\    "SessionStart": [
+        \\      {"hooks": [{"type": "command", "command": "'/old/matcha' etiquette hook agy"}]},
+        \\      {"hooks": [{"type": "command", "command": "'/older/matcha' etiquette hook agy pre-invocation"}, {"type": "command", "command": "echo user"}]}
+        \\    ]
+        \\  }
+        \\}
+    ;
+    const merged = try mergeAgyHooksAlloc(
+        a,
+        existing,
+        .{ .session_start = session_start, .pre_invocation = pre_invocation },
+        "/tmp/hooks.json",
+        &stderr.writer,
+    );
+    defer a.free(merged);
+    try std.testing.expect(std.mem.indexOf(u8, merged, "/old/matcha") == null);
+    try std.testing.expect(std.mem.indexOf(u8, merged, "/older/matcha") == null);
+    try std.testing.expect(std.mem.indexOf(u8, merged, "echo user") != null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, merged, session_start));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, merged, pre_invocation));
+
+    for ([_][]const u8{
+        \\{"group": []}
+        ,
+        \\{"group": {"SessionStart": {}}}
+        ,
+        \\{"group": {"PreInvocation": [{"hooks": {}}]}}
+        ,
+    }) |malformed| {
+        var malformed_stderr: std.Io.Writer.Allocating = .init(a);
+        defer malformed_stderr.deinit();
+        try std.testing.expectError(
+            error.InvalidHooksShape,
+            mergeAgyHooksAlloc(
+                a,
+                malformed,
+                .{ .session_start = session_start, .pre_invocation = pre_invocation },
+                "/tmp/hooks.json",
+                &malformed_stderr.writer,
+            ),
+        );
+        try std.testing.expect(std.mem.indexOf(u8, malformed_stderr.written(), "/tmp/hooks.json") != null);
+        try std.testing.expect(std.mem.indexOf(u8, malformed_stderr.written(), "Invalid agy hooks file") != null);
+    }
+
+    var json_stderr: std.Io.Writer.Allocating = .init(a);
+    defer json_stderr.deinit();
+    try std.testing.expectError(
+        error.InvalidHooksJson,
+        mergeAgyHooksAlloc(
+            a,
+            "{",
+            .{ .session_start = session_start, .pre_invocation = pre_invocation },
+            "/tmp/hooks.json",
+            &json_stderr.writer,
+        ),
+    );
+}
+
+fn countHandlers(event: std.json.Value, command: []const u8) usize {
+    if (event != .array) return 0;
+    var total: usize = 0;
+    for (event.array.items) |entry| {
+        if (entry != .object) continue;
+        if (entry.object.get("command")) |value| {
+            if (value == .string and std.mem.eql(u8, value.string, command)) total += 1;
+        }
+        const handlers = entry.object.get("hooks") orelse continue;
+        if (handlers != .array) continue;
+        for (handlers.array.items) |handler| {
+            if (handler != .object) continue;
+            const value = handler.object.get("command") orelse continue;
+            if (value == .string and std.mem.eql(u8, value.string, command)) total += 1;
+        }
+    }
+    return total;
+}
+
+test "installed targets include an agy home" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const repo = try std.process.currentPathAlloc(io, a);
+    defer a.free(repo[0 .. repo.len + 1]);
+    const relative_root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer a.free(relative_root);
+    const home = try std.fs.path.join(a, &.{ repo, relative_root, "home" });
+    defer a.free(home);
+    const gemini = try std.fs.path.join(a, &.{ home, ".gemini" });
+    defer a.free(gemini);
+    const empty_bin = try std.fs.path.join(a, &.{ repo, relative_root, "bin" });
+    defer a.free(empty_bin);
+    try std.Io.Dir.cwd().createDirPath(io, gemini);
+    try std.Io.Dir.cwd().createDirPath(io, empty_bin);
+
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("HOME", home);
+    try env.put("PATH", empty_bin);
+
+    const targets = try installedTargetsAlloc(a, io, &env);
+    defer a.free(targets);
+    try std.testing.expectEqual(@as(usize, 1), targets.len);
+    try std.testing.expectEqual(Target.agy, targets[0]);
+
+    const hooks_path = try agyHooksPathAlloc(a, &env, repo);
+    defer a.free(hooks_path);
+    const expected = try std.fs.path.join(a, &.{ gemini, "config", "hooks.json" });
+    defer a.free(expected);
+    try std.testing.expectEqualStrings(expected, hooks_path);
 }
 
 test "codex hooks merge replaces a stale matcha command and rejects malformed JSON" {
