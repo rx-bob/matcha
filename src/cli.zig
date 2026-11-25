@@ -20,6 +20,7 @@ const etiquette = @import("etiquette.zig");
 const etiquette_codex = @import("etiquette_codex.zig");
 const etiquette_droid = @import("etiquette_droid.zig");
 const etiquette_hooks = @import("etiquette_hooks.zig");
+const etiquette_install = @import("etiquette_install.zig");
 
 pub const version = "0.1.0";
 
@@ -84,6 +85,9 @@ pub const RuntimeInputs = struct {
     stdin_bytes: ?[]const u8 = null,
     etiquette_state_root: ?[]const u8 = null,
     etiquette_config_path: ?[]const u8 = null,
+    install_matcha_exe: ?[]const u8 = null,
+    install_cwd: ?[]const u8 = null,
+    install_git_program: ?[]const u8 = null,
 };
 
 pub fn runArgsRuntime(
@@ -166,6 +170,9 @@ fn runEtiquetteCommand(
         try writeEtiquetteUsage(stdout);
         return .ok;
     }
+    if (std.mem.eql(u8, args[0], "install")) {
+        return runEtiquetteInstallCommand(io, args[1..], stdout, stderr, parent_environment, runtime_inputs);
+    }
     if (std.mem.eql(u8, args[0], "hook")) {
         if (args.len == 2) {
             if (std.mem.eql(u8, args[1], "codex")) {
@@ -182,6 +189,77 @@ fn runEtiquetteCommand(
     try stderr.print("Unknown etiquette command: {s}\n", .{args[0]});
     try writeEtiquetteUsage(stderr);
     return .usage;
+}
+
+fn runEtiquetteInstallCommand(
+    io: std.Io,
+    args: []const []const u8,
+    stdout: *std.Io.Writer,
+    stderr: *std.Io.Writer,
+    parent_environment: *const std.process.Environ.Map,
+    runtime_inputs: ?RuntimeInputs,
+) !ExitCode {
+    for (args) |arg| {
+        if (isHelpCommand(arg)) {
+            try writeEtiquetteUsage(stdout);
+            return .ok;
+        }
+    }
+
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var target_buffer: [4]etiquette_install.Target = undefined;
+    var target_count: usize = 0;
+    for (args) |name| {
+        const target = etiquette_install.targetFromName(name) orelse {
+            try stderr.print("Unknown etiquette install harness: {s}\n", .{name});
+            try writeEtiquetteUsage(stderr);
+            return .usage;
+        };
+        if (std.mem.indexOfScalar(etiquette_install.Target, target_buffer[0..target_count], target) != null) continue;
+        if (target_count == target_buffer.len) {
+            try stderr.writeAll("Too many etiquette install harnesses.\n");
+            try writeEtiquetteUsage(stderr);
+            return .usage;
+        }
+        target_buffer[target_count] = target;
+        target_count += 1;
+    }
+
+    if (target_count == 0) {
+        const installed = try etiquette_install.installedTargetsAlloc(allocator, io, parent_environment);
+        if (installed.len == 0) {
+            try stderr.writeAll("No installed supported harnesses found. Pass a harness explicitly, for example: matcha etiquette install codex\n");
+            try writeEtiquetteUsage(stderr);
+            return .usage;
+        }
+        if (installed.len > target_buffer.len) {
+            try stderr.writeAll("Too many installed etiquette harnesses.\n");
+            return .usage;
+        }
+        @memcpy(target_buffer[0..installed.len], installed);
+        target_count = installed.len;
+    }
+
+    etiquette_install.install(
+        allocator,
+        io,
+        .{
+            .environment = parent_environment,
+            .matcha_exe_path = if (runtime_inputs) |inputs| inputs.install_matcha_exe else null,
+            .cwd = if (runtime_inputs) |inputs| inputs.install_cwd else null,
+            .git_program = if (runtime_inputs) |inputs| inputs.install_git_program orelse "git" else "git",
+        },
+        target_buffer[0..target_count],
+        stdout,
+        stderr,
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .failure,
+    };
+    return .ok;
 }
 
 const EtiquetteHookAdapter = enum { codex, droid };
@@ -259,8 +337,13 @@ fn readHookInput(io: std.Io, allocator: std.mem.Allocator, stderr: *std.Io.Write
 
 fn writeEtiquetteUsage(writer: *std.Io.Writer) !void {
     try writer.writeAll(
-        \\Usage: matcha etiquette hook codex
+        \\Usage: matcha etiquette install [codex]
+        \\       matcha etiquette hook codex
         \\       matcha etiquette hook droid
+        \\
+        \\Installs user-level hooks and adds etiquette/ to Git's user-level ignore file.
+        \\Without a harness name, install selects supported harnesses already present.
+        \\Codex hooks require native trust activation through /hooks after registration.
         \\
         \\Reads one native hook event from stdin and emits its JSON response.
         \\
@@ -1384,6 +1467,7 @@ pub fn writeHelp(writer: *std.Io.Writer) std.Io.Writer.Error!void {
         \\  map              Render a map based on the given input
         \\  serve            Serve generated Matcha HTML artifacts on the local network
         \\  loop             Run or inspect a persistent autonomous loop
+        \\  etiquette        Install native hooks and read hook events
         \\
         \\Plan commands:
         \\  matcha plan --help              Show detailed help for plan rendering
@@ -3479,6 +3563,303 @@ fn runHookAdapter(
         },
     );
     return .{ .code = code, .stdout = stdout, .stderr = stderr };
+}
+
+fn runInstallCommand(
+    io: std.Io,
+    environment: *const std.process.Environ.Map,
+    root: []const u8,
+    matcha_exe: []const u8,
+    args: []const u8,
+) !HookRun {
+    var argv: [8][]const u8 = undefined;
+    argv[0] = "etiquette";
+    argv[1] = "install";
+    const extra: usize = if (args.len == 0) 0 else 1;
+    if (extra == 1) argv[2] = args;
+    var stdout: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    errdefer stdout.deinit();
+    var stderr: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    errdefer stderr.deinit();
+    const code = try runArgsRuntimeWithInputs(
+        argv[0 .. 2 + extra],
+        io,
+        &stdout.writer,
+        &stderr.writer,
+        null,
+        environment,
+        null,
+        .{
+            .install_matcha_exe = matcha_exe,
+            .install_cwd = root,
+        },
+    );
+    return .{ .code = code, .stdout = stdout, .stderr = stderr };
+}
+
+fn gitRun(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    environment: *const std.process.Environ.Map,
+    cwd: []const u8,
+    argv: []const []const u8,
+) !std.process.RunResult {
+    return std.process.run(allocator, io, .{
+        .argv = argv,
+        .cwd = .{ .path = cwd },
+        .environ_map = environment,
+        .stdout_limit = .limited(64 * 1024),
+        .stderr_limit = .limited(64 * 1024),
+    });
+}
+
+fn countCommandHandlers(event: std.json.Value, command: []const u8) usize {
+    if (event != .array) return 0;
+    var count: usize = 0;
+    for (event.array.items) |group| {
+        if (group != .object) continue;
+        const handlers = group.object.get("hooks") orelse continue;
+        if (handlers != .array) continue;
+        for (handlers.array.items) |handler| {
+            if (handler != .object) continue;
+            const handler_command = handler.object.get("command") orelse continue;
+            if (handler_command == .string and std.mem.eql(u8, handler_command.string, command)) {
+                count += 1;
+            }
+        }
+    }
+    return count;
+}
+
+test "etiquette install writes codex hooks and git exclusion once" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const repo = try std.process.currentPathAlloc(io, a);
+    defer a.free(repo[0 .. repo.len + 1]);
+    const relative_root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer a.free(relative_root);
+    const root = try std.fs.path.join(a, &.{ repo, relative_root });
+    defer a.free(root);
+    const home = try std.fs.path.join(a, &.{ root, "home" });
+    defer a.free(home);
+    const xdg = try std.fs.path.join(a, &.{ home, ".config" });
+    defer a.free(xdg);
+    const codex = try std.fs.path.join(a, &.{ root, "codex home" });
+    defer a.free(codex);
+    const hooks_path = try std.fs.path.join(a, &.{ codex, "hooks.json" });
+    defer a.free(hooks_path);
+    const ignore_path = try std.fs.path.join(a, &.{ xdg, "git", "ignore" });
+    defer a.free(ignore_path);
+    const matcha_exe = try std.fs.path.join(a, &.{ root, "Matcha Tools", "it's", "matcha" });
+    defer a.free(matcha_exe);
+    const custom_ignore = try std.fs.path.join(a, &.{ root, "custom ignore file" });
+    defer a.free(custom_ignore);
+    const expected_command = try etiquette_install.hookCommandAlloc(a, matcha_exe, .codex);
+    defer a.free(expected_command);
+
+    try std.Io.Dir.cwd().createDirPath(io, codex);
+    try std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(ignore_path).?);
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = hooks_path,
+        .data =
+        \\{"description":"keep","hooks":{"SessionStart":[{"matcher":"startup","hooks":[{"type":"command","command":"echo user"}]}],"Stop":[{"hooks":[{"type":"command","command":"echo stop"}]}]},"other":{"keep":true}}
+        ,
+    });
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = ignore_path,
+        .data = "# keep\n*.tmp",
+    });
+    try std.Io.Dir.cwd().setFilePermissions(io, ignore_path, @fromBackingInt(0o600), .{});
+
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("HOME", home);
+    try env.put("XDG_CONFIG_HOME", xdg);
+    try env.put("CODEX_HOME", codex);
+    try env.put("PATH", "/usr/bin:/bin:/opt/homebrew/bin");
+
+    var first = try runInstallCommand(io, &env, root, matcha_exe, "codex");
+    defer first.deinit();
+    try std.testing.expectEqual(ExitCode.ok, first.code);
+    try std.testing.expect(std.mem.indexOf(u8, first.stdout.written(), "Wrote ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, first.stdout.written(), "native trust activation") != null);
+    try std.testing.expectEqual(@as(usize, 0), first.stderr.written().len);
+
+    const ignore_bytes = try std.Io.Dir.cwd().readFileAlloc(io, ignore_path, a, .limited(64 * 1024));
+    defer a.free(ignore_bytes);
+    try std.testing.expectEqualStrings("# keep\n*.tmp\netiquette/\n", ignore_bytes);
+    const ignore_stat = try std.Io.Dir.cwd().statFile(io, ignore_path, .{});
+    try std.testing.expect((@backingInt(ignore_stat.permissions) & 0o777) == 0o600);
+
+    const hooks_bytes = try std.Io.Dir.cwd().readFileAlloc(io, hooks_path, a, .limited(64 * 1024));
+    defer a.free(hooks_bytes);
+    var document = try std.json.parseFromSlice(std.json.Value, a, hooks_bytes, .{});
+    defer document.deinit();
+    try std.testing.expect(std.mem.indexOf(u8, hooks_bytes, "\"description\":\"keep\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hooks_bytes, "echo user") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hooks_bytes, "echo stop") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hooks_bytes, "\"other\":{\"keep\":true}") != null);
+    const hooks = document.value.object.get("hooks").?.object;
+    try std.testing.expectEqual(@as(usize, 1), countCommandHandlers(hooks.get("SessionStart").?, expected_command));
+    try std.testing.expectEqual(@as(usize, 1), countCommandHandlers(hooks.get("UserPromptSubmit").?, expected_command));
+
+    var second = try runInstallCommand(io, &env, root, matcha_exe, "codex");
+    defer second.deinit();
+    try std.testing.expectEqual(ExitCode.ok, second.code);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, second.stdout.written(), "Unchanged "));
+    try std.testing.expectEqual(@as(usize, 0), second.stderr.written().len);
+    const second_hooks = try std.Io.Dir.cwd().readFileAlloc(io, hooks_path, a, .limited(64 * 1024));
+    defer a.free(second_hooks);
+    var second_document = try std.json.parseFromSlice(std.json.Value, a, second_hooks, .{});
+    defer second_document.deinit();
+    const second_hooks_object = second_document.value.object.get("hooks").?.object;
+    try std.testing.expectEqual(@as(usize, 1), countCommandHandlers(second_hooks_object.get("SessionStart").?, expected_command));
+    try std.testing.expectEqual(@as(usize, 1), countCommandHandlers(second_hooks_object.get("UserPromptSubmit").?, expected_command));
+
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = custom_ignore, .data = "# custom" });
+    var config_result = try gitRun(a, io, &env, root, &.{ "git", "config", "--global", "core.excludesFile", custom_ignore });
+    defer a.free(config_result.stdout);
+    defer a.free(config_result.stderr);
+    try std.testing.expect(config_result.term.success());
+
+    var custom = try runInstallCommand(io, &env, root, matcha_exe, "codex");
+    defer custom.deinit();
+    try std.testing.expectEqual(ExitCode.ok, custom.code);
+    const custom_bytes = try std.Io.Dir.cwd().readFileAlloc(io, custom_ignore, a, .limited(64 * 1024));
+    defer a.free(custom_bytes);
+    try std.testing.expectEqualStrings("# custom\netiquette/\n", custom_bytes);
+    const xdg_after_custom = try std.Io.Dir.cwd().readFileAlloc(io, ignore_path, a, .limited(64 * 1024));
+    defer a.free(xdg_after_custom);
+    try std.testing.expectEqualStrings("# keep\n*.tmp\netiquette/\n", xdg_after_custom);
+
+    const git_repo = try std.fs.path.join(a, &.{ root, "repo" });
+    defer a.free(git_repo);
+    const git_etiquette = try std.fs.path.join(a, &.{ git_repo, "etiquette" });
+    defer a.free(git_etiquette);
+    try std.Io.Dir.cwd().createDirPath(io, git_etiquette);
+    const tracked_path = try std.fs.path.join(a, &.{ git_repo, "etiquette", "style.md" });
+    defer a.free(tracked_path);
+    const project_ignore = try std.fs.path.join(a, &.{ git_repo, ".gitignore" });
+    defer a.free(project_ignore);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = tracked_path, .data = "rules\n" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = project_ignore, .data = "project-only\n" });
+
+    var init_result = try gitRun(a, io, &env, git_repo, &.{ "git", "init", "-q" });
+    defer a.free(init_result.stdout);
+    defer a.free(init_result.stderr);
+    try std.testing.expect(init_result.term.success());
+
+    var ignored = try gitRun(a, io, &env, git_repo, &.{ "git", "check-ignore", "-v", "etiquette/style.md" });
+    defer a.free(ignored.stdout);
+    defer a.free(ignored.stderr);
+    try std.testing.expect(ignored.term.success());
+    try std.testing.expect(std.mem.indexOf(u8, ignored.stdout, custom_ignore) != null);
+
+    var add_result = try gitRun(a, io, &env, git_repo, &.{ "git", "add", "-f", "etiquette/style.md" });
+    defer a.free(add_result.stdout);
+    defer a.free(add_result.stderr);
+    try std.testing.expect(add_result.term.success());
+    var tracked_before = try gitRun(a, io, &env, git_repo, &.{ "git", "ls-files", "--stage", "etiquette/style.md" });
+    defer a.free(tracked_before.stdout);
+    defer a.free(tracked_before.stderr);
+    try std.testing.expect(tracked_before.term.success());
+    try std.testing.expect(tracked_before.stdout.len > 0);
+
+    var after_tracked = try runInstallCommand(io, &env, root, matcha_exe, "codex");
+    defer after_tracked.deinit();
+    try std.testing.expectEqual(ExitCode.ok, after_tracked.code);
+    var tracked_after = try gitRun(a, io, &env, git_repo, &.{ "git", "ls-files", "--stage", "etiquette/style.md" });
+    defer a.free(tracked_after.stdout);
+    defer a.free(tracked_after.stderr);
+    try std.testing.expect(tracked_after.term.success());
+    try std.testing.expectEqualStrings(tracked_before.stdout, tracked_after.stdout);
+
+    var tracked_ignored = try gitRun(a, io, &env, git_repo, &.{ "git", "check-ignore", "-v", "etiquette/style.md" });
+    defer a.free(tracked_ignored.stdout);
+    defer a.free(tracked_ignored.stderr);
+    try std.testing.expect(!tracked_ignored.term.success());
+    const project_ignore_after = try std.Io.Dir.cwd().readFileAlloc(io, project_ignore, a, .limited(64 * 1024));
+    defer a.free(project_ignore_after);
+    try std.testing.expectEqualStrings("project-only\n", project_ignore_after);
+}
+
+test "etiquette install rejects malformed hooks and unknown harness before writes" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const repo = try std.process.currentPathAlloc(io, a);
+    defer a.free(repo[0 .. repo.len + 1]);
+    const relative_root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer a.free(relative_root);
+    const root = try std.fs.path.join(a, &.{ repo, relative_root });
+    defer a.free(root);
+    const home = try std.fs.path.join(a, &.{ root, "home" });
+    defer a.free(home);
+    const xdg = try std.fs.path.join(a, &.{ home, ".config" });
+    defer a.free(xdg);
+    const codex = try std.fs.path.join(a, &.{ root, "codex home" });
+    defer a.free(codex);
+    const hooks_path = try std.fs.path.join(a, &.{ codex, "hooks.json" });
+    defer a.free(hooks_path);
+    const ignore_path = try std.fs.path.join(a, &.{ xdg, "git", "ignore" });
+    defer a.free(ignore_path);
+
+    try std.Io.Dir.cwd().createDirPath(io, codex);
+    try std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(ignore_path).?);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = hooks_path, .data = "{broken" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = ignore_path, .data = "# keep\n" });
+
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("HOME", home);
+    try env.put("XDG_CONFIG_HOME", xdg);
+    try env.put("CODEX_HOME", codex);
+    try env.put("PATH", "/usr/bin:/bin");
+
+    var help = try runInstallCommand(io, &env, root, "/tmp/matcha", "--help");
+    defer help.deinit();
+    try std.testing.expectEqual(ExitCode.ok, help.code);
+    try std.testing.expect(std.mem.indexOf(u8, help.stdout.written(), "install [codex]") != null);
+
+    var malformed = try runInstallCommand(io, &env, root, "/tmp/matcha", "codex");
+    defer malformed.deinit();
+    try std.testing.expectEqual(ExitCode.failure, malformed.code);
+    try std.testing.expectEqual(@as(usize, 0), malformed.stdout.written().len);
+    try std.testing.expect(std.mem.indexOf(u8, malformed.stderr.written(), hooks_path) != null);
+    try std.testing.expect(std.mem.indexOf(u8, malformed.stderr.written(), "Invalid Codex hooks file") != null);
+    const after_malformed_hooks = try std.Io.Dir.cwd().readFileAlloc(io, hooks_path, a, .limited(64 * 1024));
+    defer a.free(after_malformed_hooks);
+    try std.testing.expectEqualStrings("{broken", after_malformed_hooks);
+    const after_malformed_ignore = try std.Io.Dir.cwd().readFileAlloc(io, ignore_path, a, .limited(64 * 1024));
+    defer a.free(after_malformed_ignore);
+    try std.testing.expectEqualStrings("# keep\n", after_malformed_ignore);
+
+    var unknown = try runInstallCommand(io, &env, root, "/tmp/matcha", "droid");
+    defer unknown.deinit();
+    try std.testing.expectEqual(ExitCode.usage, unknown.code);
+    try std.testing.expect(std.mem.indexOf(u8, unknown.stderr.written(), "Unknown etiquette install harness: droid") != null);
+    const after_unknown_ignore = try std.Io.Dir.cwd().readFileAlloc(io, ignore_path, a, .limited(64 * 1024));
+    defer a.free(after_unknown_ignore);
+    try std.testing.expectEqualStrings("# keep\n", after_unknown_ignore);
+
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = hooks_path, .data = "{}" });
+    var repaired = try runInstallCommand(io, &env, root, "/tmp/matcha", "codex");
+    defer repaired.deinit();
+    try std.testing.expectEqual(ExitCode.ok, repaired.code);
+    try std.testing.expect(std.mem.indexOf(u8, repaired.stdout.written(), "native trust activation") != null);
+    const repaired_ignore = try std.Io.Dir.cwd().readFileAlloc(io, ignore_path, a, .limited(64 * 1024));
+    defer a.free(repaired_ignore);
+    try std.testing.expectEqualStrings("# keep\netiquette/\n", repaired_ignore);
+
+    var no_name = try runInstallCommand(io, &env, root, "/tmp/matcha", "");
+    defer no_name.deinit();
+    try std.testing.expectEqual(ExitCode.ok, no_name.code);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, no_name.stdout.written(), "Unchanged "));
 }
 
 test "loop resume CLI reports a missing ID without an internal error" {

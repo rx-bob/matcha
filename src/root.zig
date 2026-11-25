@@ -6,6 +6,7 @@ pub const etiquette_agy = @import("etiquette_agy.zig");
 pub const etiquette_codex = @import("etiquette_codex.zig");
 pub const etiquette_droid = @import("etiquette_droid.zig");
 pub const etiquette_hooks = @import("etiquette_hooks.zig");
+pub const etiquette_install = @import("etiquette_install.zig");
 pub const path = @import("path.zig");
 pub const json_input = @import("json_input.zig");
 pub const plan_read = @import("plan_read.zig");
