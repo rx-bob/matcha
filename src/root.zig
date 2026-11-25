@@ -2,6 +2,7 @@ pub const assets = @import("assets.zig");
 pub const cli = @import("cli.zig");
 pub const errors = @import("errors.zig");
 pub const etiquette = @import("etiquette.zig");
+pub const etiquette_agy = @import("etiquette_agy.zig");
 pub const path = @import("path.zig");
 pub const json_input = @import("json_input.zig");
 pub const plan_read = @import("plan_read.zig");

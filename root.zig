@@ -5,6 +5,7 @@ pub const assets = root.assets;
 pub const cli = root.cli;
 pub const errors = root.errors;
 pub const etiquette = root.etiquette;
+pub const etiquette_agy = root.etiquette_agy;
 pub const path = root.path;
 pub const json_input = root.json_input;
 pub const plan_read = root.plan_read;
