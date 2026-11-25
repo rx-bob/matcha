@@ -18,6 +18,8 @@ const loop_runtime = @import("loop.zig");
 const loop_backend = @import("loop_backend.zig");
 const etiquette = @import("etiquette.zig");
 const etiquette_codex = @import("etiquette_codex.zig");
+const etiquette_droid = @import("etiquette_droid.zig");
+const etiquette_hooks = @import("etiquette_hooks.zig");
 
 pub const version = "0.1.0";
 
@@ -165,8 +167,13 @@ fn runEtiquetteCommand(
         return .ok;
     }
     if (std.mem.eql(u8, args[0], "hook")) {
-        if (args.len == 2 and std.mem.eql(u8, args[1], "codex")) {
-            return runEtiquetteHookCodex(io, stdout, stderr, parent_environment, runtime_inputs);
+        if (args.len == 2) {
+            if (std.mem.eql(u8, args[1], "codex")) {
+                return runEtiquetteHookAdapter(.codex, io, stdout, stderr, parent_environment, runtime_inputs);
+            }
+            if (std.mem.eql(u8, args[1], "droid")) {
+                return runEtiquetteHookAdapter(.droid, io, stdout, stderr, parent_environment, runtime_inputs);
+            }
         }
         try stderr.writeAll("Unknown etiquette hook adapter.\n");
         try writeEtiquetteUsage(stderr);
@@ -177,7 +184,10 @@ fn runEtiquetteCommand(
     return .usage;
 }
 
-fn runEtiquetteHookCodex(
+const EtiquetteHookAdapter = enum { codex, droid };
+
+fn runEtiquetteHookAdapter(
+    adapter: EtiquetteHookAdapter,
     io: std.Io,
     stdout: *std.Io.Writer,
     stderr: *std.Io.Writer,
@@ -199,21 +209,17 @@ fn runEtiquetteHookCodex(
         .stderr = stderr,
         .config_path = if (runtime_inputs) |inputs| inputs.etiquette_config_path else null,
     };
-    try etiquette_codex.handle(
-        allocator,
-        io,
-        parent_environment,
-        .{
-            .state_root = if (runtime_inputs) |inputs| inputs.etiquette_state_root else null,
-            .startup_interval = .{
-                .context = &interval_context,
-                .getFn = HookIntervalContext.get,
-            },
+    const options: etiquette_hooks.HandleOptions = .{
+        .state_root = if (runtime_inputs) |inputs| inputs.etiquette_state_root else null,
+        .startup_interval = .{
+            .context = &interval_context,
+            .getFn = HookIntervalContext.get,
         },
-        input,
-        stdout,
-        stderr,
-    );
+    };
+    switch (adapter) {
+        .codex => try etiquette_codex.handle(allocator, io, parent_environment, options, input, stdout, stderr),
+        .droid => try etiquette_droid.handle(allocator, io, parent_environment, options, input, stdout, stderr),
+    }
     return .ok;
 }
 
@@ -245,7 +251,7 @@ const HookIntervalContext = struct {
 fn readHookInput(io: std.Io, allocator: std.mem.Allocator, stderr: *std.Io.Writer) ![]const u8 {
     var buffer: [4096]u8 = undefined;
     var reader = std.Io.File.stdin().reader(io, &buffer);
-    return reader.interface.allocRemaining(allocator, .limited(etiquette_codex.max_event_bytes)) catch |err| {
+    return reader.interface.allocRemaining(allocator, .limited(etiquette_hooks.max_event_bytes)) catch |err| {
         try stderr.print("Cannot read hook stdin (maximum 1 MiB): {s}\n", .{@errorName(err)});
         return "";
     };
@@ -254,8 +260,9 @@ fn readHookInput(io: std.Io, allocator: std.mem.Allocator, stderr: *std.Io.Write
 fn writeEtiquetteUsage(writer: *std.Io.Writer) !void {
     try writer.writeAll(
         \\Usage: matcha etiquette hook codex
+        \\       matcha etiquette hook droid
         \\
-        \\Reads one Codex hook event from stdin and emits its JSON response.
+        \\Reads one native hook event from stdin and emits its JSON response.
         \\
     );
 }
@@ -2834,7 +2841,7 @@ test "etiquette codex hook delivers startup once per direct session" {
     try tmp.dir.writeFile(io, .{ .sub_path = "project with spaces/etiquette/20-style.md", .data = "Use short lines.\n" });
 
     const repo = try std.process.currentPathAlloc(io, a);
-    defer a.free(repo);
+    defer a.free(repo[0 .. repo.len + 1]);
     const relative_root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
     defer a.free(relative_root);
     const project = try std.fs.path.join(a, &.{ repo, relative_root, "project with spaces" });
@@ -2960,7 +2967,7 @@ test "etiquette codex hook reminds on sixth prompt and dedupes turn IDs" {
     try tmp.dir.writeFile(io, .{ .sub_path = "project/etiquette/10-rules.md", .data = "Keep it simple.\n" });
 
     const repo = try std.process.currentPathAlloc(io, a);
-    defer a.free(repo);
+    defer a.free(repo[0 .. repo.len + 1]);
     const relative_root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
     defer a.free(relative_root);
     const project = try std.fs.path.join(a, &.{ repo, relative_root, "project" });
@@ -3198,12 +3205,228 @@ test "etiquette codex hook reminds on sixth prompt and dedupes turn IDs" {
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, managed_state_path, .{}));
 }
 
-const CodexHookRun = struct {
+test "etiquette droid hook preserves lifecycle identity" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "project with spaces/etiquette");
+    try tmp.dir.createDirPath(io, "empty project");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "project with spaces/etiquette/10-rules.md",
+        .data = "Follow project rules.\n",
+    });
+
+    const repo = try std.process.currentPathAlloc(io, a);
+    defer a.free(repo[0 .. repo.len + 1]);
+    const relative_root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer a.free(relative_root);
+    const project = try std.fs.path.join(a, &.{ repo, relative_root, "project with spaces" });
+    defer a.free(project);
+    const empty_project = try std.fs.path.join(a, &.{ repo, relative_root, "empty project" });
+    defer a.free(empty_project);
+    const state_root = try std.fs.path.join(a, &.{ repo, relative_root, "state" });
+    defer a.free(state_root);
+    const config_path = try std.fs.path.join(a, &.{ repo, relative_root, "loop.json" });
+    defer a.free(config_path);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "loop.json",
+        .data = "{\"etiquette\":{\"reminder_every\":5}}",
+    });
+
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("PATH", "/bin:/usr/bin");
+
+    const events = struct {
+        const DroidSession = struct {
+            session_id: []const u8,
+            transcript_path: []const u8 = "/tmp/droid-session.jsonl",
+            cwd: []const u8,
+            permission_mode: []const u8 = "auto-low",
+            hook_event_name: []const u8 = "SessionStart",
+            source: []const u8,
+            previous_session_id: ?[]const u8 = null,
+            calling_session_id: ?[]const u8 = null,
+        };
+        const DroidStop = struct {
+            session_id: []const u8,
+            transcript_path: []const u8 = "/tmp/droid-session.jsonl",
+            cwd: []const u8,
+            permission_mode: []const u8 = "auto-low",
+            hook_event_name: []const u8 = "Stop",
+            stop_hook_active: bool = false,
+            tool_execution_count: u32 = 1,
+            elapsed_time: u32 = 20,
+        };
+        const CodexStart = struct {
+            session_id: []const u8,
+            cwd: []const u8,
+            hook_event_name: []const u8 = "SessionStart",
+            model: []const u8 = "gpt-5",
+            source: []const u8 = "startup",
+            permission_mode: []const u8 = "default",
+        };
+
+        fn droidSession(
+            allocator: std.mem.Allocator,
+            session_id: []const u8,
+            cwd: []const u8,
+            source: []const u8,
+            previous_session_id: ?[]const u8,
+            calling_session_id: ?[]const u8,
+        ) ![]u8 {
+            return std.json.Stringify.valueAlloc(allocator, DroidSession{
+                .session_id = session_id,
+                .cwd = cwd,
+                .source = source,
+                .previous_session_id = previous_session_id,
+                .calling_session_id = calling_session_id,
+            }, .{});
+        }
+
+        fn droidStop(allocator: std.mem.Allocator, session_id: []const u8, cwd: []const u8) ![]u8 {
+            return std.json.Stringify.valueAlloc(allocator, DroidStop{
+                .session_id = session_id,
+                .cwd = cwd,
+            }, .{});
+        }
+
+        fn codexStart(allocator: std.mem.Allocator, session_id: []const u8, cwd: []const u8) ![]u8 {
+            return std.json.Stringify.valueAlloc(allocator, CodexStart{
+                .session_id = session_id,
+                .cwd = cwd,
+            }, .{});
+        }
+    };
+
+    const hooks = @import("etiquette_hooks.zig");
+    const startup = try events.droidSession(a, "session-parent", project, "startup", null, null);
+    defer a.free(startup);
+    var first = try runDroidHook(io, &env, state_root, config_path, startup);
+    defer first.deinit();
+    try std.testing.expectEqual(ExitCode.ok, first.code);
+    var first_json = try std.json.parseFromSlice(std.json.Value, a, first.stdout.written(), .{});
+    defer first_json.deinit();
+    const first_output = first_json.value.object.get("hookSpecificOutput").?.object;
+    try std.testing.expectEqualStrings("SessionStart", first_output.get("hookEventName").?.string);
+    try std.testing.expect(std.mem.indexOf(u8, first_output.get("additionalContext").?.string, "Follow project rules.") != null);
+
+    var store = try hooks.StateStore.init(a, io, state_root);
+    defer store.deinit();
+    try std.testing.expectEqual(hooks.SubmitResult.none, try store.submit(hooks.harness_droid, "session-parent", "turn-1"));
+    try std.testing.expectEqual(hooks.SubmitResult.none, try store.submit(hooks.harness_droid, "session-parent", "turn-2"));
+    try std.testing.expectEqual(hooks.SubmitResult.none, try store.submit(hooks.harness_droid, "session-parent", "turn-3"));
+
+    const parent_path = try hooks.statePathAlloc(a, state_root, hooks.harness_droid, "session-parent");
+    defer a.free(parent_path);
+    const parent_before = try std.Io.Dir.cwd().readFileAlloc(io, parent_path, a, .limited(16 * 1024));
+    defer a.free(parent_before);
+
+    const resume_event = try events.droidSession(a, "session-parent", project, "resume", null, null);
+    defer a.free(resume_event);
+    var resumed = try runDroidHook(io, &env, state_root, config_path, resume_event);
+    defer resumed.deinit();
+    try std.testing.expectEqual(@as(usize, 0), resumed.stdout.written().len);
+    const parent_after_resume = try std.Io.Dir.cwd().readFileAlloc(io, parent_path, a, .limited(16 * 1024));
+    defer a.free(parent_after_resume);
+    try std.testing.expectEqualStrings(parent_before, parent_after_resume);
+
+    const compact_event = try events.droidSession(a, "session-parent", project, "compact", null, null);
+    defer a.free(compact_event);
+    var compacted = try runDroidHook(io, &env, state_root, config_path, compact_event);
+    defer compacted.deinit();
+    try std.testing.expect(compacted.stdout.written().len > 0);
+    const parent_after_compact = try std.Io.Dir.cwd().readFileAlloc(io, parent_path, a, .limited(16 * 1024));
+    defer a.free(parent_after_compact);
+    try std.testing.expectEqualStrings(parent_before, parent_after_compact);
+
+    const clear_event = try events.droidSession(a, "session-next", project, "clear", "session-parent", null);
+    defer a.free(clear_event);
+    var cleared = try runDroidHook(io, &env, state_root, config_path, clear_event);
+    defer cleared.deinit();
+    try std.testing.expect(cleared.stdout.written().len > 0);
+    const next_path = try hooks.statePathAlloc(a, state_root, hooks.harness_droid, "session-next");
+    defer a.free(next_path);
+    const next_bytes = try std.Io.Dir.cwd().readFileAlloc(io, next_path, a, .limited(16 * 1024));
+    defer a.free(next_bytes);
+    var next_state = try std.json.parseFromSlice(hooks.SessionState, a, next_bytes, .{ .allocate = .alloc_always });
+    defer next_state.deinit();
+    try std.testing.expectEqual(@as(u32, 3), next_state.value.submissions);
+    try std.testing.expectEqualStrings("turn-3", next_state.value.last_turn_id.?);
+    try std.testing.expectEqual(@as(u32, 5), next_state.value.interval);
+
+    const parent_after_clear = try std.Io.Dir.cwd().readFileAlloc(io, parent_path, a, .limited(16 * 1024));
+    defer a.free(parent_after_clear);
+    try std.testing.expectEqualStrings(parent_before, parent_after_clear);
+
+    const codex_same_id = try events.codexStart(a, "session-parent", project);
+    defer a.free(codex_same_id);
+    var codex = try runCodexHook(io, &env, state_root, config_path, codex_same_id);
+    defer codex.deinit();
+    try std.testing.expect(codex.stdout.written().len > 0);
+    const codex_path = try hooks.statePathAlloc(a, state_root, hooks.harness_codex, "session-parent");
+    defer a.free(codex_path);
+    _ = try std.Io.Dir.cwd().statFile(io, codex_path, .{});
+
+    const child_event = try events.droidSession(a, "session-child", project, "startup", null, "session-parent");
+    defer a.free(child_event);
+    var child = try runDroidHook(io, &env, state_root, config_path, child_event);
+    defer child.deinit();
+    try std.testing.expect(child.stdout.written().len > 0);
+    const child_path = try hooks.statePathAlloc(a, state_root, hooks.harness_droid, "session-child");
+    defer a.free(child_path);
+    const child_bytes = try std.Io.Dir.cwd().readFileAlloc(io, child_path, a, .limited(16 * 1024));
+    defer a.free(child_bytes);
+    var child_state = try std.json.parseFromSlice(hooks.SessionState, a, child_bytes, .{ .allocate = .alloc_always });
+    defer child_state.deinit();
+    try std.testing.expectEqual(@as(u32, 0), child_state.value.submissions);
+    const parent_after_child = try std.Io.Dir.cwd().readFileAlloc(io, parent_path, a, .limited(16 * 1024));
+    defer a.free(parent_after_child);
+    try std.testing.expectEqualStrings(parent_before, parent_after_child);
+
+    var managed_env = std.process.Environ.Map.init(a);
+    defer managed_env.deinit();
+    try managed_env.put("PATH", "/bin:/usr/bin");
+    try managed_env.put("MATCHA_LOOP_ID", "loop-managed");
+    const managed_event = try events.droidSession(a, "session-managed", project, "startup", null, null);
+    defer a.free(managed_event);
+    var managed = try runDroidHook(io, &managed_env, state_root, config_path, managed_event);
+    defer managed.deinit();
+    try std.testing.expectEqual(@as(usize, 0), managed.stdout.written().len);
+    const managed_path = try hooks.statePathAlloc(a, state_root, hooks.harness_droid, "session-managed");
+    defer a.free(managed_path);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, managed_path, .{}));
+
+    const unrelated = try events.droidSession(a, "session-empty", empty_project, "startup", null, null);
+    defer a.free(unrelated);
+    var empty = try runDroidHook(io, &env, state_root, config_path, unrelated);
+    defer empty.deinit();
+    try std.testing.expectEqual(@as(usize, 0), empty.stdout.written().len);
+    const empty_path = try hooks.statePathAlloc(a, state_root, hooks.harness_droid, "session-empty");
+    defer a.free(empty_path);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, empty_path, .{}));
+
+    const stop_event = try events.droidStop(a, "session-parent", project);
+    defer a.free(stop_event);
+    var stopped = try runDroidHook(io, &env, state_root, config_path, stop_event);
+    defer stopped.deinit();
+    try std.testing.expectEqual(@as(usize, 0), stopped.stdout.written().len);
+    try std.testing.expectEqual(@as(usize, 0), stopped.stderr.written().len);
+
+    var malformed = try runDroidHook(io, &env, state_root, config_path, "{");
+    defer malformed.deinit();
+    try std.testing.expectEqual(ExitCode.ok, malformed.code);
+    try std.testing.expectEqual(@as(usize, 0), malformed.stdout.written().len);
+    try std.testing.expect(std.mem.indexOf(u8, malformed.stderr.written(), "invalid hook event") != null);
+}
+
+const HookRun = struct {
     code: ExitCode,
     stdout: std.Io.Writer.Allocating,
     stderr: std.Io.Writer.Allocating,
 
-    fn deinit(self: *CodexHookRun) void {
+    fn deinit(self: *HookRun) void {
         self.stdout.deinit();
         self.stderr.deinit();
     }
@@ -3215,13 +3438,34 @@ fn runCodexHook(
     state_root: []const u8,
     config_path: ?[]const u8,
     input: []const u8,
-) !CodexHookRun {
+) !HookRun {
+    return runHookAdapter("codex", io, environment, state_root, config_path, input);
+}
+
+fn runDroidHook(
+    io: std.Io,
+    environment: *const std.process.Environ.Map,
+    state_root: []const u8,
+    config_path: ?[]const u8,
+    input: []const u8,
+) !HookRun {
+    return runHookAdapter("droid", io, environment, state_root, config_path, input);
+}
+
+fn runHookAdapter(
+    adapter: []const u8,
+    io: std.Io,
+    environment: *const std.process.Environ.Map,
+    state_root: []const u8,
+    config_path: ?[]const u8,
+    input: []const u8,
+) !HookRun {
     var stdout: std.Io.Writer.Allocating = .init(std.testing.allocator);
     errdefer stdout.deinit();
     var stderr: std.Io.Writer.Allocating = .init(std.testing.allocator);
     errdefer stderr.deinit();
     const code = try runArgsRuntimeWithInputs(
-        &.{ "etiquette", "hook", "codex" },
+        &.{ "etiquette", "hook", adapter },
         io,
         &stdout.writer,
         &stderr.writer,

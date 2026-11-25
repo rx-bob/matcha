@@ -87,6 +87,7 @@ pub fn build(b: *std.Build) void {
             "CLI rejects unsupported enabled verifier policy",
             "etiquette codex hook delivers startup once per direct session",
             "etiquette codex hook reminds on sixth prompt and dedupes turn IDs",
+            "etiquette droid hook preserves lifecycle identity",
         },
     });
     const run_cli_loop_tests = b.addRunArtifact(cli_loop_tests);

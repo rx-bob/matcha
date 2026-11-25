@@ -7,6 +7,7 @@ pub const errors = root.errors;
 pub const etiquette = root.etiquette;
 pub const etiquette_agy = root.etiquette_agy;
 pub const etiquette_codex = root.etiquette_codex;
+pub const etiquette_droid = root.etiquette_droid;
 pub const etiquette_hooks = root.etiquette_hooks;
 pub const path = root.path;
 pub const json_input = root.json_input;
@@ -34,6 +35,7 @@ test "loop runtime declarations are included" {
 test "native etiquette hooks are included" {
     std.testing.refAllDecls(@import("src/etiquette_hooks.zig"));
     std.testing.refAllDecls(@import("src/etiquette_codex.zig"));
+    std.testing.refAllDecls(@import("src/etiquette_droid.zig"));
 }
 
 test "CLI loop declarations are included when enabled" {

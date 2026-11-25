@@ -4,7 +4,11 @@ const etiquette = @import("etiquette.zig");
 const etiquette_hooks = @import("etiquette_hooks.zig");
 
 /// Maximum hook event bytes read from stdin.
-pub const max_event_bytes: usize = 1024 * 1024;
+pub const max_event_bytes = etiquette_hooks.max_event_bytes;
+
+pub const StartupInterval = etiquette_hooks.StartupInterval;
+pub const HandleOptions = etiquette_hooks.HandleOptions;
+pub const contextAllocFor = etiquette_hooks.contextAllocFor;
 
 pub const EventKind = enum {
     session_start,
@@ -48,40 +52,6 @@ pub fn parseEvent(allocator: std.mem.Allocator, bytes: []const u8) EventParseErr
         else => return error.InvalidHookEvent,
     };
     return parsed;
-}
-
-const HookSpecificOutput = struct {
-    hookEventName: []const u8,
-    additionalContext: []const u8,
-};
-
-const HookOutput = struct {
-    hookSpecificOutput: HookSpecificOutput,
-};
-
-/// Supplies the user's reminder interval only when a session activates.
-/// Prompt turns read the interval already pinned in the session record.
-pub const StartupInterval = struct {
-    context: *anyopaque,
-    getFn: *const fn (*anyopaque) anyerror!u32,
-
-    pub fn get(self: StartupInterval) anyerror!u32 {
-        return self.getFn(self.context);
-    }
-};
-
-pub const HandleOptions = struct {
-    state_root: ?[]const u8 = null,
-    startup_interval: StartupInterval,
-};
-
-pub fn contextAllocFor(allocator: std.mem.Allocator, event_name: []const u8, block: []const u8) ![]u8 {
-    return std.json.Stringify.valueAlloc(allocator, HookOutput{
-        .hookSpecificOutput = .{
-            .hookEventName = event_name,
-            .additionalContext = block,
-        },
-    }, .{});
 }
 
 pub fn contextAlloc(allocator: std.mem.Allocator, block: []const u8) ![]u8 {
