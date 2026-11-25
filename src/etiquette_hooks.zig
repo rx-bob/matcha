@@ -5,6 +5,8 @@ const path = @import("path.zig");
 
 /// Maximum opaque session identifier bytes accepted before encoding.
 pub const max_session_id_bytes: usize = 96;
+/// Maximum opaque host event identity bytes accepted for deduplication.
+pub const max_turn_id_bytes: usize = 96;
 
 pub const harness_codex = "codex";
 
@@ -23,7 +25,11 @@ pub const SessionState = struct {
     session_id: []const u8,
     cwd: []const u8,
     active: bool = true,
+    /// Pinned from the global user setting when this session activates.
+    interval: u32 = etiquette.default_reminder_every,
     submissions: u32 = 0,
+    /// Stable host event identity used to deduplicate repeated hook calls.
+    last_turn_id: ?[]const u8 = null,
 };
 
 /// Stores one small activation record per harness and opaque session ID.
@@ -65,6 +71,7 @@ pub const StateStore = struct {
         harness: []const u8,
         session_id: []const u8,
         cwd: []const u8,
+        interval: u32,
     ) !bool {
         const file_path = try statePathAlloc(self.allocator, self.root, harness, session_id);
         defer self.allocator.free(file_path);
@@ -73,6 +80,7 @@ pub const StateStore = struct {
             .harness = harness,
             .session_id = session_id,
             .cwd = cwd,
+            .interval = normalizedInterval(interval),
         }, .{});
         defer self.allocator.free(encoded);
 
@@ -92,7 +100,87 @@ pub const StateStore = struct {
         open = false;
         return true;
     }
+
+    /// Record one distinct host submission and report whether a reminder is
+    /// due. The lock covers the read, decision and atomic replacement so
+    /// overlapping hook processes cannot lose or duplicate a count.
+    pub fn submit(
+        self: *const StateStore,
+        harness: []const u8,
+        session_id: []const u8,
+        turn_id: []const u8,
+    ) !SubmitResult {
+        if (!validTurnId(turn_id)) return error.InvalidTurnId;
+
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+
+        const file_path = try statePathAlloc(a, self.root, harness, session_id);
+        _ = std.Io.Dir.cwd().statFile(self.io, file_path, .{}) catch |err| switch (err) {
+            error.FileNotFound => return .neutral,
+            else => return err,
+        };
+
+        const lock_path = try std.fmt.allocPrint(a, "{s}.lock", .{file_path});
+        const file = std.Io.Dir.cwd().createFile(self.io, lock_path, .{
+            .truncate = false,
+            .lock = .exclusive,
+        }) catch |err| switch (err) {
+            error.FileNotFound => return .neutral,
+            else => return err,
+        };
+        defer file.close(self.io);
+
+        const bytes = std.Io.Dir.cwd().readFileAlloc(self.io, file_path, a, .limited(16 * 1024)) catch |err| switch (err) {
+            error.FileNotFound => return .neutral,
+            else => return err,
+        };
+        var parsed = std.json.parseFromSlice(SessionState, a, bytes, .{ .allocate = .alloc_always }) catch {
+            return error.InvalidSessionState;
+        };
+        defer parsed.deinit();
+
+        if (!parsed.value.active) return .neutral;
+        if (parsed.value.last_turn_id) |previous| {
+            if (std.mem.eql(u8, previous, turn_id)) return .neutral;
+        }
+
+        const delivery = etiquette.deliveryFor(parsed.value.submissions, parsed.value.interval);
+        var next = parsed.value;
+        next.submissions +|= 1;
+        next.last_turn_id = turn_id;
+
+        const encoded = try std.json.Stringify.valueAlloc(a, next, .{});
+        const temporary_path = try std.fmt.allocPrint(a, "{s}.tmp", .{file_path});
+        const output = try std.Io.Dir.cwd().createFile(self.io, temporary_path, .{ .truncate = true });
+        var output_open = true;
+        defer if (output_open) output.close(self.io);
+        try output.writeStreamingAll(self.io, encoded);
+        try output.sync(self.io);
+        output.close(self.io);
+        output_open = false;
+        try std.Io.Dir.rename(std.Io.Dir.cwd(), temporary_path, std.Io.Dir.cwd(), file_path, self.io);
+
+        return switch (delivery) {
+            .reminder => .reminder,
+            .startup, .none => .none,
+        };
+    }
 };
+
+pub const SubmitResult = enum {
+    /// No activation record, inactive session, or a replay of the same turn.
+    neutral,
+    /// The turn was recorded but no reminder is due.
+    none,
+    /// The turn was recorded and the caller should emit one reminder.
+    reminder,
+};
+
+fn normalizedInterval(interval: u32) u32 {
+    return if (interval == 0) etiquette.default_reminder_every else interval;
+}
 
 /// Load the ordered startup block and claim a session exactly once.
 ///
@@ -105,6 +193,7 @@ pub fn startSession(
     harness: []const u8,
     session_id: []const u8,
     cwd: []const u8,
+    interval: u32,
     environment: *const std.process.Environ.Map,
     diagnostics: ?*std.Io.Writer,
 ) !?[]u8 {
@@ -114,7 +203,7 @@ pub fn startSession(
     const block = try etiquette.loadBlock(allocator, io, cwd, diagnostics) orelse return null;
     errdefer allocator.free(block);
 
-    if (!try store.activate(harness, session_id, cwd)) {
+    if (!try store.activate(harness, session_id, cwd, interval)) {
         allocator.free(block);
         return null;
     }
@@ -129,6 +218,10 @@ pub fn isManagedChild(environment: *const std.process.Environ.Map) bool {
 
 pub fn validSessionId(session_id: []const u8) bool {
     return session_id.len > 0 and session_id.len <= max_session_id_bytes;
+}
+
+pub fn validTurnId(turn_id: []const u8) bool {
+    return turn_id.len > 0 and turn_id.len <= max_turn_id_bytes;
 }
 
 /// Build the filesystem-safe record path without creating anything.
@@ -173,9 +266,9 @@ test "activation is idempotent and keeps the first record" {
     var store = try StateStore.init(a, io, root);
     defer store.deinit();
     try std.testing.expect(!try store.hasSession(harness_codex, "session-one"));
-    try std.testing.expect(try store.activate(harness_codex, "session-one", "/project one"));
+    try std.testing.expect(try store.activate(harness_codex, "session-one", "/project one", 5));
     try std.testing.expect(try store.hasSession(harness_codex, "session-one"));
-    try std.testing.expect(!try store.activate(harness_codex, "session-one", "/project two"));
+    try std.testing.expect(!try store.activate(harness_codex, "session-one", "/project two", 2));
 
     const file_path = try statePathAlloc(a, root, harness_codex, "session-one");
     defer a.free(file_path);
@@ -184,6 +277,7 @@ test "activation is idempotent and keeps the first record" {
     var parsed = try std.json.parseFromSlice(SessionState, a, bytes, .{ .allocate = .alloc_always });
     defer parsed.deinit();
     try std.testing.expectEqualStrings("/project one", parsed.value.cwd);
+    try std.testing.expectEqual(@as(u32, 5), parsed.value.interval);
     try std.testing.expectEqual(@as(u32, 0), parsed.value.submissions);
 }
 
@@ -206,11 +300,11 @@ test "managed child and absent rules leave no state" {
     var managed = std.process.Environ.Map.init(a);
     defer managed.deinit();
     try managed.put("MATCHA_LOOP_ID", "loop-1");
-    try std.testing.expect((try startSession(a, io, &store, harness_codex, "managed", empty_cwd, &managed, null)) == null);
+    try std.testing.expect((try startSession(a, io, &store, harness_codex, "managed", empty_cwd, 5, &managed, null)) == null);
 
     var direct = std.process.Environ.Map.init(a);
     defer direct.deinit();
-    try std.testing.expect((try startSession(a, io, &store, harness_codex, "empty", empty_cwd, &direct, null)) == null);
+    try std.testing.expect((try startSession(a, io, &store, harness_codex, "empty", empty_cwd, 5, &direct, null)) == null);
 
     const managed_path = try statePathAlloc(a, state_root, harness_codex, "managed");
     defer a.free(managed_path);
@@ -218,4 +312,206 @@ test "managed child and absent rules leave no state" {
     defer a.free(empty_path);
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, managed_path, .{}));
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, empty_path, .{}));
+}
+
+fn testStateStore(allocator: std.mem.Allocator, tmp: *std.testing.TmpDir, io: std.Io, name: []const u8) !StateStore {
+    const root = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/{s}", .{ tmp.sub_path, name });
+    defer allocator.free(root);
+    return StateStore.init(allocator, io, root);
+}
+
+fn readTestState(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    root: []const u8,
+    session_id: []const u8,
+) !std.json.Parsed(SessionState) {
+    const file_path = try statePathAlloc(allocator, root, harness_codex, session_id);
+    defer allocator.free(file_path);
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, file_path, allocator, .limited(16 * 1024));
+    defer allocator.free(bytes);
+    return std.json.parseFromSlice(SessionState, allocator, bytes, .{ .allocate = .alloc_always });
+}
+
+test "submission deduplicates stable turn IDs and advances one count" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var store = try testStateStore(a, &tmp, io, "state");
+    defer store.deinit();
+
+    try std.testing.expect(try store.activate(harness_codex, "session-one", "/project", 5));
+
+    var turn: u32 = 1;
+    while (turn <= 5) : (turn += 1) {
+        const id = try std.fmt.allocPrint(a, "turn-{d}", .{turn});
+        defer a.free(id);
+        try std.testing.expectEqual(SubmitResult.none, try store.submit(harness_codex, "session-one", id));
+    }
+
+    try std.testing.expectEqual(SubmitResult.reminder, try store.submit(harness_codex, "session-one", "turn-6"));
+    try std.testing.expectEqual(SubmitResult.neutral, try store.submit(harness_codex, "session-one", "turn-6"));
+
+    var state = try readTestState(a, io, store.root, "session-one");
+    defer state.deinit();
+    try std.testing.expectEqual(@as(u32, 6), state.value.submissions);
+    try std.testing.expectEqualStrings("turn-6", state.value.last_turn_id.?);
+
+    turn = 7;
+    while (turn <= 11) : (turn += 1) {
+        const id = try std.fmt.allocPrint(a, "turn-{d}", .{turn});
+        defer a.free(id);
+        const expected: SubmitResult = if (turn == 11) .reminder else .none;
+        try std.testing.expectEqual(expected, try store.submit(harness_codex, "session-one", id));
+    }
+}
+
+test "submission without an activation stays neutral" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var store = try testStateStore(a, &tmp, io, "state");
+    defer store.deinit();
+
+    try std.testing.expectEqual(SubmitResult.neutral, try store.submit(harness_codex, "absent", "turn-1"));
+    const file_path = try statePathAlloc(a, store.root, harness_codex, "absent");
+    defer a.free(file_path);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, file_path, .{}));
+    try std.testing.expectError(error.InvalidTurnId, store.submit(harness_codex, "absent", ""));
+}
+
+test "legacy session state without interval falls back to the default" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var store = try testStateStore(a, &tmp, io, "state");
+    defer store.deinit();
+
+    const file_path = try statePathAlloc(a, store.root, harness_codex, "legacy");
+    defer a.free(file_path);
+    const parent = std.fs.path.dirname(file_path) orelse ".";
+    try std.Io.Dir.cwd().createDirPath(io, parent);
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = file_path,
+        .data = "{\"harness\":\"codex\",\"session_id\":\"legacy\",\"cwd\":\"/project\"}",
+    });
+
+    var turn: u32 = 1;
+    while (turn <= 5) : (turn += 1) {
+        const id = try std.fmt.allocPrint(a, "legacy-turn-{d}", .{turn});
+        defer a.free(id);
+        try std.testing.expectEqual(SubmitResult.none, try store.submit(harness_codex, "legacy", id));
+    }
+    try std.testing.expectEqual(SubmitResult.reminder, try store.submit(harness_codex, "legacy", "legacy-turn-6"));
+
+    var state = try readTestState(a, io, store.root, "legacy");
+    defer state.deinit();
+    try std.testing.expectEqual(etiquette.default_reminder_every, state.value.interval);
+}
+
+test "state lock is exclusive and released after a submission" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var store = try testStateStore(a, &tmp, io, "state");
+    defer store.deinit();
+
+    try std.testing.expect(try store.activate(harness_codex, "locked", "/project", 5));
+    const file_path = try statePathAlloc(a, store.root, harness_codex, "locked");
+    defer a.free(file_path);
+    const lock_path = try std.fmt.allocPrint(a, "{s}.lock", .{file_path});
+    defer a.free(lock_path);
+
+    const held = try std.Io.Dir.cwd().createFile(io, lock_path, .{
+        .truncate = false,
+        .lock = .exclusive,
+        .lock_nonblocking = true,
+    });
+    var held_open = true;
+    defer if (held_open) held.close(io);
+    try std.testing.expectError(error.WouldBlock, std.Io.Dir.cwd().createFile(io, lock_path, .{
+        .truncate = false,
+        .lock = .exclusive,
+        .lock_nonblocking = true,
+    }));
+    held.close(io);
+    held_open = false;
+
+    const released = try std.Io.Dir.cwd().createFile(io, lock_path, .{
+        .truncate = false,
+        .lock = .exclusive,
+        .lock_nonblocking = true,
+    });
+    released.close(io);
+
+    try std.testing.expectEqual(SubmitResult.none, try store.submit(harness_codex, "locked", "turn-1"));
+}
+
+const ConcurrentSubmission = struct {
+    store: *const StateStore,
+    turn_id: []const u8,
+    result: ?SubmitResult = null,
+    failure: ?anyerror = null,
+
+    fn run(self: *ConcurrentSubmission) void {
+        self.result = self.store.submit(harness_codex, "concurrent", self.turn_id) catch |err| {
+            self.failure = err;
+            return;
+        };
+    }
+};
+
+test "concurrent updates against a temp state directory preserve every count" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/state", .{tmp.sub_path});
+    defer a.free(root);
+    var store = try StateStore.init(std.heap.page_allocator, io, root);
+    defer store.deinit();
+    try std.testing.expect(try store.activate(harness_codex, "concurrent", "/project", 5));
+
+    const count = 20;
+    var ids: [count][]u8 = undefined;
+    var work: [count]ConcurrentSubmission = undefined;
+    var threads: [count]std.Thread = undefined;
+    var spawned: usize = 0;
+    var ids_created: usize = 0;
+    defer {
+        for (threads[0..spawned]) |thread| thread.join();
+        for (ids[0..ids_created]) |id| a.free(id);
+    }
+
+    for (0..count) |index| {
+        ids[index] = try std.fmt.allocPrint(a, "concurrent-{d}", .{index});
+        ids_created += 1;
+        work[index] = .{ .store = &store, .turn_id = ids[index] };
+        threads[index] = try std.Thread.spawn(.{}, ConcurrentSubmission.run, .{&work[index]});
+        spawned += 1;
+    }
+    for (threads) |thread| thread.join();
+    spawned = 0;
+
+    var reminders: usize = 0;
+    for (work) |item| {
+        try std.testing.expect(item.failure == null);
+        if (item.result) |result| {
+            if (result == .reminder) reminders += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 3), reminders);
+
+    var state = try readTestState(a, io, store.root, "concurrent");
+    defer state.deinit();
+    try std.testing.expectEqual(@as(u32, count), state.value.submissions);
 }

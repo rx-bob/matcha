@@ -86,6 +86,7 @@ pub fn build(b: *std.Build) void {
             "CLI resume sandbox",
             "CLI rejects unsupported enabled verifier policy",
             "etiquette codex hook delivers startup once per direct session",
+            "etiquette codex hook reminds on sixth prompt and dedupes turn IDs",
         },
     });
     const run_cli_loop_tests = b.addRunArtifact(cli_loop_tests);

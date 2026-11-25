@@ -1,5 +1,6 @@
 const std = @import("std");
 
+const etiquette = @import("etiquette.zig");
 const etiquette_hooks = @import("etiquette_hooks.zig");
 
 /// Maximum hook event bytes read from stdin.
@@ -21,6 +22,8 @@ pub const Event = struct {
     model: ?[]const u8 = null,
     source: ?[]const u8 = null,
     permission_mode: ?[]const u8 = null,
+    turn_id: ?[]const u8 = null,
+    prompt: ?[]const u8 = null,
 
     pub fn kind(self: Event) EventKind {
         return kindFromName(self.hook_event_name);
@@ -52,27 +55,47 @@ const HookSpecificOutput = struct {
     additionalContext: []const u8,
 };
 
-const SessionStartOutput = struct {
+const HookOutput = struct {
     hookSpecificOutput: HookSpecificOutput,
 };
 
-pub fn contextAlloc(allocator: std.mem.Allocator, block: []const u8) ![]u8 {
-    return std.json.Stringify.valueAlloc(allocator, SessionStartOutput{
+/// Supplies the user's reminder interval only when a session activates.
+/// Prompt turns read the interval already pinned in the session record.
+pub const StartupInterval = struct {
+    context: *anyopaque,
+    getFn: *const fn (*anyopaque) anyerror!u32,
+
+    pub fn get(self: StartupInterval) anyerror!u32 {
+        return self.getFn(self.context);
+    }
+};
+
+pub const HandleOptions = struct {
+    state_root: ?[]const u8 = null,
+    startup_interval: StartupInterval,
+};
+
+pub fn contextAllocFor(allocator: std.mem.Allocator, event_name: []const u8, block: []const u8) ![]u8 {
+    return std.json.Stringify.valueAlloc(allocator, HookOutput{
         .hookSpecificOutput = .{
-            .hookEventName = "SessionStart",
+            .hookEventName = event_name,
             .additionalContext = block,
         },
     }, .{});
 }
 
-/// Decode one Codex event, activate startup context once, and write only the
-/// Codex JSON response on stdout. Diagnostics go to stderr; neutral events
-/// produce no stdout at all, which Codex treats as a successful no-op.
+pub fn contextAlloc(allocator: std.mem.Allocator, block: []const u8) ![]u8 {
+    return contextAllocFor(allocator, "SessionStart", block);
+}
+
+/// Decode one Codex event, activate startup context once, count distinct user
+/// prompts, and write only the Codex JSON response on stdout. Diagnostics go
+/// to stderr; neutral events produce no stdout at all.
 pub fn handle(
     allocator: std.mem.Allocator,
     io: std.Io,
     environment: *const std.process.Environ.Map,
-    state_root: ?[]const u8,
+    options: HandleOptions,
     input: []const u8,
     stdout: *std.Io.Writer,
     stderr: *std.Io.Writer,
@@ -86,10 +109,25 @@ pub fn handle(
     };
     defer parsed.deinit();
 
-    if (parsed.value.kind() != .session_start) return;
     if (etiquette_hooks.isManagedChild(environment)) return;
 
-    const session_id = parsed.value.session_id orelse {
+    switch (parsed.value.kind()) {
+        .session_start => try handleSessionStart(allocator, io, environment, options, parsed.value, stdout, stderr),
+        .user_prompt_submit => try handleUserPromptSubmit(allocator, io, options, parsed.value, stdout, stderr),
+        .stop, .unknown => {},
+    }
+}
+
+fn handleSessionStart(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    environment: *const std.process.Environ.Map,
+    options: HandleOptions,
+    event: Event,
+    stdout: *std.Io.Writer,
+    stderr: *std.Io.Writer,
+) !void {
+    const session_id = event.session_id orelse {
         try stderr.writeAll("Codex SessionStart hook: missing session_id.\n");
         return;
     };
@@ -97,7 +135,7 @@ pub fn handle(
         try stderr.writeAll("Codex SessionStart hook: session_id is empty or too long.\n");
         return;
     }
-    const cwd = parsed.value.cwd orelse {
+    const cwd = event.cwd orelse {
         try stderr.writeAll("Codex SessionStart hook: missing cwd.\n");
         return;
     };
@@ -106,7 +144,15 @@ pub fn handle(
         return;
     }
 
-    var store = etiquette_hooks.StateStore.init(allocator, io, state_root) catch |err| {
+    const interval = options.startup_interval.get() catch |err| interval: {
+        try stderr.print("Codex SessionStart hook: cannot read reminder interval: {s}; using {d}.\n", .{
+            @errorName(err),
+            etiquette.default_reminder_every,
+        });
+        break :interval etiquette.default_reminder_every;
+    };
+
+    var store = etiquette_hooks.StateStore.init(allocator, io, options.state_root) catch |err| {
         try stderr.print("Codex SessionStart hook: cannot resolve state directory: {s}\n", .{@errorName(err)});
         return;
     };
@@ -119,6 +165,7 @@ pub fn handle(
         etiquette_hooks.harness_codex,
         session_id,
         cwd,
+        interval,
         environment,
         stderr,
     ) catch |err| switch (err) {
@@ -136,6 +183,55 @@ pub fn handle(
     try stdout.writeByte('\n');
 }
 
+fn handleUserPromptSubmit(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    options: HandleOptions,
+    event: Event,
+    stdout: *std.Io.Writer,
+    stderr: *std.Io.Writer,
+) !void {
+    const session_id = event.session_id orelse {
+        try stderr.writeAll("Codex UserPromptSubmit hook: missing session_id.\n");
+        return;
+    };
+    if (!etiquette_hooks.validSessionId(session_id)) {
+        try stderr.writeAll("Codex UserPromptSubmit hook: session_id is empty or too long.\n");
+        return;
+    }
+    const turn_id = event.turn_id orelse {
+        try stderr.writeAll("Codex UserPromptSubmit hook: missing turn_id.\n");
+        return;
+    };
+    if (!etiquette_hooks.validTurnId(turn_id)) {
+        try stderr.writeAll("Codex UserPromptSubmit hook: turn_id is empty or too long.\n");
+        return;
+    }
+
+    var store = etiquette_hooks.StateStore.init(allocator, io, options.state_root) catch |err| {
+        try stderr.print("Codex UserPromptSubmit hook: cannot resolve state directory: {s}\n", .{@errorName(err)});
+        return;
+    };
+    defer store.deinit();
+
+    const result = store.submit(etiquette_hooks.harness_codex, session_id, turn_id) catch |err| switch (err) {
+        error.InvalidTurnId => {
+            try stderr.writeAll("Codex UserPromptSubmit hook: turn_id is empty or too long.\n");
+            return;
+        },
+        else => {
+            try stderr.print("Codex UserPromptSubmit hook: cannot record submission: {s}\n", .{@errorName(err)});
+            return;
+        },
+    };
+    if (result != .reminder) return;
+
+    const encoded = try contextAllocFor(allocator, "UserPromptSubmit", etiquette.reminder_sentence);
+    defer allocator.free(encoded);
+    try stdout.writeAll(encoded);
+    try stdout.writeByte('\n');
+}
+
 test "parses documented SessionStart fixture and ignores unknown fields" {
     const a = std.testing.allocator;
     var parsed = try parseEvent(a,
@@ -148,9 +244,61 @@ test "parses documented SessionStart fixture and ignores unknown fields" {
     try std.testing.expectEqualStrings("startup", parsed.value.source.?);
 }
 
+test "parses documented UserPromptSubmit fixture" {
+    const a = std.testing.allocator;
+    var parsed = try parseEvent(a,
+        \\{"session_id":"0193f1e2","transcript_path":"/tmp/transcript.jsonl","cwd":"/tmp/project","hook_event_name":"UserPromptSubmit","model":"gpt-5","turn_id":"turn-6","prompt":"repeat this prompt","permission_mode":"default"}
+    );
+    defer parsed.deinit();
+    try std.testing.expectEqual(EventKind.user_prompt_submit, parsed.value.kind());
+    try std.testing.expectEqualStrings("turn-6", parsed.value.turn_id.?);
+    try std.testing.expectEqualStrings("repeat this prompt", parsed.value.prompt.?);
+}
+
 test "malformed events are rejected" {
     try std.testing.expectError(error.InvalidHookEvent, parseEvent(std.testing.allocator, "{"));
     try std.testing.expectError(error.InvalidHookEvent, parseEvent(std.testing.allocator, "[]"));
+}
+
+test "UserPromptSubmit envelope names its own event" {
+    const a = std.testing.allocator;
+    const encoded = try contextAllocFor(a, "UserPromptSubmit", etiquette.reminder_sentence);
+    defer a.free(encoded);
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, encoded, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("UserPromptSubmit", parsed.value.object.get("hookSpecificOutput").?.object.get("hookEventName").?.string);
+    try std.testing.expectEqualStrings(etiquette.reminder_sentence, parsed.value.object.get("hookSpecificOutput").?.object.get("additionalContext").?.string);
+}
+
+const TestInterval = struct {
+    fn get(_: *anyopaque) anyerror!u32 {
+        return etiquette.default_reminder_every;
+    }
+};
+
+test "UserPromptSubmit without turn_id stays neutral and reports once" {
+    const a = std.testing.allocator;
+    var dummy: u8 = 0;
+    var stdout = std.Io.Writer.Allocating.init(a);
+    defer stdout.deinit();
+    var stderr = std.Io.Writer.Allocating.init(a);
+    defer stderr.deinit();
+    var environment = std.process.Environ.Map.init(a);
+    defer environment.deinit();
+
+    const input = "{\"session_id\":\"session-one\",\"hook_event_name\":\"UserPromptSubmit\",\"prompt\":\"hello\"}";
+    try handle(
+        a,
+        std.testing.io,
+        &environment,
+        .{ .startup_interval = .{ .context = &dummy, .getFn = TestInterval.get } },
+        input,
+        &stdout.writer,
+        &stderr.writer,
+    );
+
+    try std.testing.expectEqual(@as(usize, 0), stdout.written().len);
+    try std.testing.expect(std.mem.indexOf(u8, stderr.written(), "turn_id") != null);
 }
 
 test "SessionStart JSON envelope preserves escaped context" {

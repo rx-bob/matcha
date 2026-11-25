@@ -16,6 +16,7 @@ const loop_models = @import("loop_models.zig");
 const loop_store = @import("loop_store.zig");
 const loop_runtime = @import("loop.zig");
 const loop_backend = @import("loop_backend.zig");
+const etiquette = @import("etiquette.zig");
 const etiquette_codex = @import("etiquette_codex.zig");
 
 pub const version = "0.1.0";
@@ -80,6 +81,7 @@ fn runArgsWithLoopStoreRoot(
 pub const RuntimeInputs = struct {
     stdin_bytes: ?[]const u8 = null,
     etiquette_state_root: ?[]const u8 = null,
+    etiquette_config_path: ?[]const u8 = null,
 };
 
 pub fn runArgsRuntime(
@@ -190,17 +192,55 @@ fn runEtiquetteHookCodex(
         inputs.stdin_bytes orelse try readHookInput(io, allocator, stderr)
     else
         try readHookInput(io, allocator, stderr);
+
+    var interval_context = HookIntervalContext{
+        .allocator = allocator,
+        .io = io,
+        .stderr = stderr,
+        .config_path = if (runtime_inputs) |inputs| inputs.etiquette_config_path else null,
+    };
     try etiquette_codex.handle(
         allocator,
         io,
         parent_environment,
-        if (runtime_inputs) |inputs| inputs.etiquette_state_root else null,
+        .{
+            .state_root = if (runtime_inputs) |inputs| inputs.etiquette_state_root else null,
+            .startup_interval = .{
+                .context = &interval_context,
+                .getFn = HookIntervalContext.get,
+            },
+        },
         input,
         stdout,
         stderr,
     );
     return .ok;
 }
+
+const HookIntervalContext = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    stderr: *std.Io.Writer,
+    config_path: ?[]const u8,
+
+    fn get(context: *anyopaque) anyerror!u32 {
+        const self: *HookIntervalContext = @ptrCast(@alignCast(context));
+        return self.load() catch |err| {
+            try self.stderr.print("Etiquette hook: cannot read reminder interval: {s}; using {d}.\n", .{
+                @errorName(err),
+                etiquette.default_reminder_every,
+            });
+            return etiquette.default_reminder_every;
+        };
+    }
+
+    fn load(self: *HookIntervalContext) !u32 {
+        if (self.config_path) |config_path| {
+            return loop_config.loadEtiquetteReminderEveryAtPath(self.allocator, self.io, config_path, self.stderr);
+        }
+        return loop_config.loadEtiquetteReminderEvery(self.allocator, self.io, self.stderr);
+    }
+};
 
 fn readHookInput(io: std.Io, allocator: std.mem.Allocator, stderr: *std.Io.Writer) ![]const u8 {
     var buffer: [4096]u8 = undefined;
@@ -2803,6 +2843,12 @@ test "etiquette codex hook delivers startup once per direct session" {
     defer a.free(empty_project);
     const state_root = try std.fs.path.join(a, &.{ repo, relative_root, "state" });
     defer a.free(state_root);
+    const config_path = try std.fs.path.join(a, &.{ repo, relative_root, "loop.json" });
+    defer a.free(config_path);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "loop.json",
+        .data = "{\"etiquette\":{\"reminder_every\":5}}",
+    });
 
     var env = std.process.Environ.Map.init(a);
     defer env.deinit();
@@ -2831,7 +2877,7 @@ test "etiquette codex hook delivers startup once per direct session" {
 
     const start_a = try event(a, "session-a", project, "SessionStart", "startup");
     defer a.free(start_a);
-    var first = try runCodexHook(io, &env, state_root, start_a);
+    var first = try runCodexHook(io, &env, state_root, config_path, start_a);
     defer first.deinit();
     try std.testing.expectEqual(ExitCode.ok, first.code);
     var first_json = try std.json.parseFromSlice(std.json.Value, a, first.stdout.written(), .{});
@@ -2850,14 +2896,14 @@ test "etiquette codex hook delivers startup once per direct session" {
     const first_state = try std.Io.Dir.cwd().readFileAlloc(io, state_path, a, .limited(16 * 1024));
     defer a.free(first_state);
 
-    var duplicate = try runCodexHook(io, &env, state_root, start_a);
+    var duplicate = try runCodexHook(io, &env, state_root, config_path, start_a);
     defer duplicate.deinit();
     try std.testing.expectEqual(ExitCode.ok, duplicate.code);
     try std.testing.expectEqual(@as(usize, 0), duplicate.stdout.written().len);
 
     const resume_a = try event(a, "session-a", project, "SessionStart", "resume");
     defer a.free(resume_a);
-    var resumed = try runCodexHook(io, &env, state_root, resume_a);
+    var resumed = try runCodexHook(io, &env, state_root, config_path, resume_a);
     defer resumed.deinit();
     try std.testing.expectEqual(@as(usize, 0), resumed.stdout.written().len);
     const resumed_state = try std.Io.Dir.cwd().readFileAlloc(io, state_path, a, .limited(16 * 1024));
@@ -2866,13 +2912,13 @@ test "etiquette codex hook delivers startup once per direct session" {
 
     const start_b = try event(a, "session-b", project, "SessionStart", "startup");
     defer a.free(start_b);
-    var second = try runCodexHook(io, &env, state_root, start_b);
+    var second = try runCodexHook(io, &env, state_root, config_path, start_b);
     defer second.deinit();
     try std.testing.expect(second.stdout.written().len > 0);
 
     const start_empty = try event(a, "session-empty", empty_project, "SessionStart", "startup");
     defer a.free(start_empty);
-    var empty = try runCodexHook(io, &env, state_root, start_empty);
+    var empty = try runCodexHook(io, &env, state_root, config_path, start_empty);
     defer empty.deinit();
     try std.testing.expectEqual(@as(usize, 0), empty.stdout.written().len);
     const empty_state_path = try @import("etiquette_hooks.zig").statePathAlloc(a, state_root, "codex", "session-empty");
@@ -2884,14 +2930,14 @@ test "etiquette codex hook delivers startup once per direct session" {
     try managed_env.put("MATCHA_LOOP_ID", "loop-managed");
     const start_managed = try event(a, "session-managed", project, "SessionStart", "startup");
     defer a.free(start_managed);
-    var managed = try runCodexHook(io, &managed_env, state_root, start_managed);
+    var managed = try runCodexHook(io, &managed_env, state_root, config_path, start_managed);
     defer managed.deinit();
     try std.testing.expectEqual(@as(usize, 0), managed.stdout.written().len);
     const managed_state_path = try @import("etiquette_hooks.zig").statePathAlloc(a, state_root, "codex", "session-managed");
     defer a.free(managed_state_path);
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, managed_state_path, .{}));
 
-    var malformed = try runCodexHook(io, &env, state_root, "{");
+    var malformed = try runCodexHook(io, &env, state_root, config_path, "{");
     defer malformed.deinit();
     try std.testing.expectEqual(ExitCode.ok, malformed.code);
     try std.testing.expectEqual(@as(usize, 0), malformed.stdout.written().len);
@@ -2899,10 +2945,257 @@ test "etiquette codex hook delivers startup once per direct session" {
 
     const stop_event = try event(a, "session-a", project, "Stop", "startup");
     defer a.free(stop_event);
-    var irrelevant = try runCodexHook(io, &env, state_root, stop_event);
+    var irrelevant = try runCodexHook(io, &env, state_root, config_path, stop_event);
     defer irrelevant.deinit();
     try std.testing.expectEqual(@as(usize, 0), irrelevant.stdout.written().len);
     try std.testing.expectEqual(@as(usize, 0), irrelevant.stderr.written().len);
+}
+
+test "etiquette codex hook reminds on sixth prompt and dedupes turn IDs" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "project/etiquette");
+    try tmp.dir.writeFile(io, .{ .sub_path = "project/etiquette/10-rules.md", .data = "Keep it simple.\n" });
+
+    const repo = try std.process.currentPathAlloc(io, a);
+    defer a.free(repo);
+    const relative_root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer a.free(relative_root);
+    const project = try std.fs.path.join(a, &.{ repo, relative_root, "project" });
+    defer a.free(project);
+    const state_root = try std.fs.path.join(a, &.{ repo, relative_root, "state" });
+    defer a.free(state_root);
+    const config_path = try std.fs.path.join(a, &.{ repo, relative_root, "loop.json" });
+    defer a.free(config_path);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "loop.json",
+        .data = "{\"etiquette\":{\"reminder_every\":5}}",
+    });
+
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("PATH", "/bin:/usr/bin");
+
+    const events = struct {
+        const Start = struct {
+            session_id: []const u8,
+            cwd: []const u8,
+            hook_event_name: []const u8 = "SessionStart",
+            model: []const u8 = "gpt-5",
+            source: []const u8 = "startup",
+            permission_mode: []const u8 = "default",
+        };
+        const Prompt = struct {
+            session_id: []const u8,
+            cwd: []const u8,
+            hook_event_name: []const u8 = "UserPromptSubmit",
+            model: []const u8 = "gpt-5",
+            permission_mode: []const u8 = "default",
+            turn_id: []const u8,
+            prompt: []const u8 = "same text every time",
+        };
+
+        fn start(allocator: std.mem.Allocator, session_id: []const u8, cwd: []const u8) ![]u8 {
+            return std.json.Stringify.valueAlloc(allocator, Start{
+                .session_id = session_id,
+                .cwd = cwd,
+            }, .{});
+        }
+
+        fn stop(allocator: std.mem.Allocator, session_id: []const u8, cwd: []const u8) ![]u8 {
+            return std.json.Stringify.valueAlloc(allocator, Start{
+                .session_id = session_id,
+                .cwd = cwd,
+                .hook_event_name = "Stop",
+            }, .{});
+        }
+
+        fn resumeSession(allocator: std.mem.Allocator, session_id: []const u8, cwd: []const u8) ![]u8 {
+            return std.json.Stringify.valueAlloc(allocator, Start{
+                .session_id = session_id,
+                .cwd = cwd,
+                .source = "resume",
+            }, .{});
+        }
+
+        fn prompt(allocator: std.mem.Allocator, session_id: []const u8, cwd: []const u8, turn_id: []const u8) ![]u8 {
+            return std.json.Stringify.valueAlloc(allocator, Prompt{
+                .session_id = session_id,
+                .cwd = cwd,
+                .turn_id = turn_id,
+            }, .{});
+        }
+    };
+
+    const start_a = try events.start(a, "session-a", project);
+    defer a.free(start_a);
+    var first = try runCodexHook(io, &env, state_root, config_path, start_a);
+    defer first.deinit();
+    try std.testing.expect(first.stdout.written().len > 0);
+
+    var turn: u32 = 1;
+    while (turn <= 5) : (turn += 1) {
+        const turn_id = try std.fmt.allocPrint(a, "turn-{d}", .{turn});
+        defer a.free(turn_id);
+        const input = try events.prompt(a, "session-a", project, turn_id);
+        defer a.free(input);
+        var hook_run = try runCodexHook(io, &env, state_root, config_path, input);
+        defer hook_run.deinit();
+        try std.testing.expectEqual(ExitCode.ok, hook_run.code);
+        try std.testing.expectEqual(@as(usize, 0), hook_run.stdout.written().len);
+    }
+
+    const stop_event = try events.stop(a, "session-a", project);
+    defer a.free(stop_event);
+    var stopped = try runCodexHook(io, &env, state_root, config_path, stop_event);
+    defer stopped.deinit();
+    try std.testing.expectEqual(@as(usize, 0), stopped.stdout.written().len);
+
+    const resume_a = try events.resumeSession(a, "session-a", project);
+    defer a.free(resume_a);
+    var resumed = try runCodexHook(io, &env, state_root, config_path, resume_a);
+    defer resumed.deinit();
+    try std.testing.expectEqual(@as(usize, 0), resumed.stdout.written().len);
+
+    const turn_six = try events.prompt(a, "session-a", project, "turn-6");
+    defer a.free(turn_six);
+    var sixth = try runCodexHook(io, &env, state_root, config_path, turn_six);
+    defer sixth.deinit();
+    var sixth_json = try std.json.parseFromSlice(std.json.Value, a, sixth.stdout.written(), .{});
+    defer sixth_json.deinit();
+    const sixth_output = sixth_json.value.object.get("hookSpecificOutput").?.object;
+    try std.testing.expectEqualStrings("UserPromptSubmit", sixth_output.get("hookEventName").?.string);
+    try std.testing.expectEqualStrings(etiquette.reminder_sentence, sixth_output.get("additionalContext").?.string);
+
+    var duplicate = try runCodexHook(io, &env, state_root, config_path, turn_six);
+    defer duplicate.deinit();
+    try std.testing.expectEqual(@as(usize, 0), duplicate.stdout.written().len);
+
+    turn = 7;
+    while (turn <= 10) : (turn += 1) {
+        const turn_id = try std.fmt.allocPrint(a, "turn-{d}", .{turn});
+        defer a.free(turn_id);
+        const input = try events.prompt(a, "session-a", project, turn_id);
+        defer a.free(input);
+        var hook_run = try runCodexHook(io, &env, state_root, config_path, input);
+        defer hook_run.deinit();
+        try std.testing.expectEqual(@as(usize, 0), hook_run.stdout.written().len);
+    }
+    const turn_eleven = try events.prompt(a, "session-a", project, "turn-11");
+    defer a.free(turn_eleven);
+    var eleventh = try runCodexHook(io, &env, state_root, config_path, turn_eleven);
+    defer eleventh.deinit();
+    try std.testing.expect(eleventh.stdout.written().len > 0);
+
+    const hooks = @import("etiquette_hooks.zig");
+    const state_a_path = try hooks.statePathAlloc(a, state_root, "codex", "session-a");
+    defer a.free(state_a_path);
+    const state_a_bytes = try std.Io.Dir.cwd().readFileAlloc(io, state_a_path, a, .limited(16 * 1024));
+    defer a.free(state_a_bytes);
+    try std.testing.expect(std.mem.indexOf(u8, state_a_bytes, "same text every time") == null);
+    try std.testing.expect(std.mem.indexOf(u8, state_a_bytes, "Keep it simple.") == null);
+    var state_a = try std.json.parseFromSlice(hooks.SessionState, a, state_a_bytes, .{ .allocate = .alloc_always });
+    defer state_a.deinit();
+    try std.testing.expectEqual(@as(u32, 11), state_a.value.submissions);
+    try std.testing.expectEqualStrings("turn-11", state_a.value.last_turn_id.?);
+    try std.testing.expectEqual(@as(u32, 5), state_a.value.interval);
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "loop.json",
+        .data = "{\"etiquette\":{\"reminder_every\":2}}",
+    });
+    const start_b = try events.start(a, "session-b", project);
+    defer a.free(start_b);
+    var second = try runCodexHook(io, &env, state_root, config_path, start_b);
+    defer second.deinit();
+    try std.testing.expect(second.stdout.written().len > 0);
+
+    var b_turn: u32 = 1;
+    while (b_turn <= 2) : (b_turn += 1) {
+        const turn_id = try std.fmt.allocPrint(a, "b-turn-{d}", .{b_turn});
+        defer a.free(turn_id);
+        const input = try events.prompt(a, "session-b", project, turn_id);
+        defer a.free(input);
+        var hook_run = try runCodexHook(io, &env, state_root, config_path, input);
+        defer hook_run.deinit();
+        try std.testing.expectEqual(@as(usize, 0), hook_run.stdout.written().len);
+    }
+    const b_third = try events.prompt(a, "session-b", project, "b-turn-3");
+    defer a.free(b_third);
+    var b_third_run = try runCodexHook(io, &env, state_root, config_path, b_third);
+    defer b_third_run.deinit();
+    try std.testing.expect(b_third_run.stdout.written().len > 0);
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "loop.json",
+        .data = "{\"etiquette\":{\"reminder_every\":5}}",
+    });
+    const b_fourth = try events.prompt(a, "session-b", project, "b-turn-4");
+    defer a.free(b_fourth);
+    var b_fourth_run = try runCodexHook(io, &env, state_root, config_path, b_fourth);
+    defer b_fourth_run.deinit();
+    try std.testing.expectEqual(@as(usize, 0), b_fourth_run.stdout.written().len);
+    const b_fifth = try events.prompt(a, "session-b", project, "b-turn-5");
+    defer a.free(b_fifth);
+    var b_fifth_run = try runCodexHook(io, &env, state_root, config_path, b_fifth);
+    defer b_fifth_run.deinit();
+    try std.testing.expect(b_fifth_run.stdout.written().len > 0);
+
+    const a_twelve = try events.prompt(a, "session-a", project, "turn-12");
+    defer a.free(a_twelve);
+    var a_twelve_run = try runCodexHook(io, &env, state_root, config_path, a_twelve);
+    defer a_twelve_run.deinit();
+    try std.testing.expectEqual(@as(usize, 0), a_twelve_run.stdout.written().len);
+    const b_sixth = try events.prompt(a, "session-b", project, "b-turn-6");
+    defer a.free(b_sixth);
+    var b_sixth_run = try runCodexHook(io, &env, state_root, config_path, b_sixth);
+    defer b_sixth_run.deinit();
+    try std.testing.expectEqual(@as(usize, 0), b_sixth_run.stdout.written().len);
+    const a_thirteen = try events.prompt(a, "session-a", project, "turn-13");
+    defer a.free(a_thirteen);
+    var a_thirteen_run = try runCodexHook(io, &env, state_root, config_path, a_thirteen);
+    defer a_thirteen_run.deinit();
+    try std.testing.expectEqual(@as(usize, 0), a_thirteen_run.stdout.written().len);
+
+    const state_b_path = try hooks.statePathAlloc(a, state_root, "codex", "session-b");
+    defer a.free(state_b_path);
+    const state_b_bytes = try std.Io.Dir.cwd().readFileAlloc(io, state_b_path, a, .limited(16 * 1024));
+    defer a.free(state_b_bytes);
+    var state_b = try std.json.parseFromSlice(hooks.SessionState, a, state_b_bytes, .{ .allocate = .alloc_always });
+    defer state_b.deinit();
+    try std.testing.expectEqual(@as(u32, 6), state_b.value.submissions);
+    try std.testing.expectEqualStrings("b-turn-6", state_b.value.last_turn_id.?);
+    try std.testing.expectEqual(@as(u32, 2), state_b.value.interval);
+
+    const state_a_final_bytes = try std.Io.Dir.cwd().readFileAlloc(io, state_a_path, a, .limited(16 * 1024));
+    defer a.free(state_a_final_bytes);
+    var state_a_final = try std.json.parseFromSlice(hooks.SessionState, a, state_a_final_bytes, .{ .allocate = .alloc_always });
+    defer state_a_final.deinit();
+    try std.testing.expectEqual(@as(u32, 13), state_a_final.value.submissions);
+
+    const unknown_prompt = try events.prompt(a, "session-unknown", project, "turn-1");
+    defer a.free(unknown_prompt);
+    var unknown = try runCodexHook(io, &env, state_root, config_path, unknown_prompt);
+    defer unknown.deinit();
+    try std.testing.expectEqual(@as(usize, 0), unknown.stdout.written().len);
+    const unknown_state_path = try hooks.statePathAlloc(a, state_root, "codex", "session-unknown");
+    defer a.free(unknown_state_path);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, unknown_state_path, .{}));
+
+    var managed_env = std.process.Environ.Map.init(a);
+    defer managed_env.deinit();
+    try managed_env.put("PATH", "/bin:/usr/bin");
+    try managed_env.put("MATCHA_LOOP_ID", "loop-managed");
+    const managed_prompt = try events.prompt(a, "session-managed", project, "managed-turn-1");
+    defer a.free(managed_prompt);
+    var managed = try runCodexHook(io, &managed_env, state_root, config_path, managed_prompt);
+    defer managed.deinit();
+    try std.testing.expectEqual(@as(usize, 0), managed.stdout.written().len);
+    const managed_state_path = try hooks.statePathAlloc(a, state_root, "codex", "session-managed");
+    defer a.free(managed_state_path);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, managed_state_path, .{}));
 }
 
 const CodexHookRun = struct {
@@ -2920,6 +3213,7 @@ fn runCodexHook(
     io: std.Io,
     environment: *const std.process.Environ.Map,
     state_root: []const u8,
+    config_path: ?[]const u8,
     input: []const u8,
 ) !CodexHookRun {
     var stdout: std.Io.Writer.Allocating = .init(std.testing.allocator);
@@ -2934,7 +3228,11 @@ fn runCodexHook(
         null,
         environment,
         null,
-        .{ .stdin_bytes = input, .etiquette_state_root = state_root },
+        .{
+            .stdin_bytes = input,
+            .etiquette_state_root = state_root,
+            .etiquette_config_path = config_path,
+        },
     );
     return .{ .code = code, .stdout = stdout, .stderr = stderr };
 }
