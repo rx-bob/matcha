@@ -92,10 +92,10 @@ const ProjectWorkflowRunner = struct {
         }
         try std.testing.expectEqual(@as(i32, 0), result.exit_code);
         if (call == 0 or call == 5) {
-            try std.testing.expectEqual(ExitCode.ok, try runArgsRuntime(&.{ "loop", "update", request.loop_id, "--status", "complete", "--summary", "fixture ready" }, request.io, request.diagnostics.?, request.diagnostics.?, self.store.root, request.environ_map, null));
+            try std.testing.expectEqual(ExitCode.ok, try runArgsRuntime(std.testing.allocator, &.{ "loop", "update", request.loop_id, "--status", "complete", "--summary", "fixture ready" }, request.io, request.diagnostics.?, request.diagnostics.?, self.store.root, request.environ_map, null));
         } else if (call == 1 or call == 6) {
             const args: []const []const u8 = if (call == 6) &.{ "loop", "verify", request.loop_id, "--pass" } else &.{ "loop", "verify", request.loop_id, "--fail", "--reason", "needs repair" };
-            try std.testing.expectEqual(ExitCode.ok, try runArgsRuntime(args, request.io, request.diagnostics.?, request.diagnostics.?, self.store.root, request.environ_map, null));
+            try std.testing.expectEqual(ExitCode.ok, try runArgsRuntime(std.testing.allocator, args, request.io, request.diagnostics.?, request.diagnostics.?, self.store.root, request.environ_map, null));
         } else {
             result.was_interrupted = true;
         }
@@ -236,7 +236,7 @@ test "offline project config drives real worker verifier logs and durable resume
     var err: std.Io.Writer.Allocating = .init(a);
     defer err.deinit();
     try std.Io.Threaded.chdir(project);
-    try std.testing.expectEqual(ExitCode.failure, try runLoopCommandWithInputs(io, &.{}, &out.writer, &err.writer, store_root, &parent, runner.runner(), .{ .project_path = ".matcha.json" }));
+    try std.testing.expectEqual(ExitCode.failure, try runLoopCommandWithInputs(std.testing.allocator, io, &.{}, &out.writer, &err.writer, store_root, &parent, runner.runner(), .{ .project_path = ".matcha.json" }));
     try std.testing.expectEqual(@as(usize, 3), runner.calls);
     const id = (try store.resolveLatestLoopId()).?;
     defer a.free(id);
@@ -287,7 +287,7 @@ test "offline project config drives real worker verifier logs and durable resume
     try std.Io.Threaded.chdir(elsewhere);
     out.clearRetainingCapacity();
     err.clearRetainingCapacity();
-    try std.testing.expectEqual(ExitCode.failure, try runArgsRuntime(&.{ "loop", "resume", id }, io, &out.writer, &err.writer, store_root, &parent, runner.runner()));
+    try std.testing.expectEqual(ExitCode.failure, try runArgsRuntime(std.testing.allocator, &.{ "loop", "resume", id }, io, &out.writer, &err.writer, store_root, &parent, runner.runner()));
     try std.testing.expectEqual(@as(usize, 4), runner.calls);
     var ordinary = try store.loadState(id);
     defer ordinary.deinit();
@@ -305,7 +305,7 @@ test "offline project config drives real worker verifier logs and durable resume
     repair_env.close(io);
     out.clearRetainingCapacity();
     err.clearRetainingCapacity();
-    try std.testing.expectEqual(ExitCode.failure, try runArgsRuntime(&.{ "loop", "resume", id, "--env-file=repair.env", "--path-prepend=repair-bin", "--backend-bin=./worker-repair.sh", "--verifier-bin=./verifier-repair.sh", "--model=repair-model", "--verifier-model=repair-model", "--reasoning-effort=xhigh", "--verifier-reasoning-effort=xhigh", "--sandbox=workspace-write", "--log-dir=repair-logs" }, io, &out.writer, &err.writer, store_root, &parent, runner.runner()));
+    try std.testing.expectEqual(ExitCode.failure, try runArgsRuntime(std.testing.allocator, &.{ "loop", "resume", id, "--env-file=repair.env", "--path-prepend=repair-bin", "--backend-bin=./worker-repair.sh", "--verifier-bin=./verifier-repair.sh", "--model=repair-model", "--verifier-model=repair-model", "--reasoning-effort=xhigh", "--verifier-reasoning-effort=xhigh", "--sandbox=workspace-write", "--log-dir=repair-logs" }, io, &out.writer, &err.writer, store_root, &parent, runner.runner()));
     try std.testing.expectEqual(@as(usize, 5), runner.calls);
     var repaired = try store.loadState(id);
     defer repaired.deinit();
@@ -325,7 +325,7 @@ test "offline project config drives real worker verifier logs and durable resume
     defer a.free(accepted_state);
     out.clearRetainingCapacity();
     err.clearRetainingCapacity();
-    try std.testing.expectEqual(ExitCode.failure, try runArgsRuntime(&.{ "loop", "resume", id, "--verifier-reasoning-effort=unsupported" }, io, &out.writer, &err.writer, store_root, &parent, runner.runner()));
+    try std.testing.expectEqual(ExitCode.failure, try runArgsRuntime(std.testing.allocator, &.{ "loop", "resume", id, "--verifier-reasoning-effort=unsupported" }, io, &out.writer, &err.writer, store_root, &parent, runner.runner()));
     const state_after_invalid = try std.Io.Dir.cwd().readFileAlloc(io, state_path, a, .unlimited);
     defer a.free(state_after_invalid);
     try std.testing.expectEqualStrings(accepted_state, state_after_invalid);
@@ -333,7 +333,7 @@ test "offline project config drives real worker verifier logs and durable resume
     try elsewhere_dir.deleteFile(io, "repair.env");
     out.clearRetainingCapacity();
     err.clearRetainingCapacity();
-    try std.testing.expectEqual(ExitCode.ok, try runArgsRuntime(&.{ "loop", "resume", id }, io, &out.writer, &err.writer, store_root, &parent, runner.runner()));
+    try std.testing.expectEqual(ExitCode.ok, try runArgsRuntime(std.testing.allocator, &.{ "loop", "resume", id }, io, &out.writer, &err.writer, store_root, &parent, runner.runner()));
     try std.testing.expectEqual(@as(usize, 7), runner.calls);
     var completed = try store.loadState(id);
     defer completed.deinit();

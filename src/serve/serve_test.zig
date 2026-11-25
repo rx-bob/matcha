@@ -121,6 +121,7 @@ test "serve command dispatch remains non-interactive-safe for missing directory"
     var stderr: std.Io.Writer = .fixed(&stderr_buffer);
 
     const code = try cli.runArgs(
+        std.testing.allocator,
         &.{"serve"},
         std.testing.io,
         &stdout,
@@ -147,7 +148,7 @@ const IntegrationServeState = struct {
         var handled: usize = 0;
         while (handled < self.expected_requests) {
             var stream = server.accept(self.io) catch break;
-            serve.handleConnection(self.io, stream, self.scanner) catch {};
+            serve.handleConnection(std.testing.allocator, self.io, stream, self.scanner) catch {};
             stream.close(self.io);
             handled += 1;
         }

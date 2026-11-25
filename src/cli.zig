@@ -50,7 +50,7 @@ pub fn run(init: std.process.Init) !void {
     var stderr_file_writer: std.Io.File.Writer = .init(.stderr(), init.io, &stderr_buffer);
     const stderr = &stderr_file_writer.interface;
 
-    const exit_code = runArgsRuntime(args, init.io, stdout, stderr, null, init.environ_map, null) catch |err| blk: {
+    const exit_code = runArgsRuntime(init.gpa, args, init.io, stdout, stderr, null, init.environ_map, null) catch |err| blk: {
         try stderr.print("Internal error: {s}\n", .{@errorName(err)});
         break :blk ExitCode.failure;
     };
@@ -62,24 +62,25 @@ pub fn run(init: std.process.Init) !void {
     }
 }
 
-pub fn runArgs(args: []const []const u8, io: std.Io, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !ExitCode {
-    var environment = std.process.Environ.Map.init(std.heap.page_allocator);
+pub fn runArgs(allocator: std.mem.Allocator, args: []const []const u8, io: std.Io, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !ExitCode {
+    var environment = std.process.Environ.Map.init(allocator);
     defer environment.deinit();
     if (std.c.getenv("PATH")) |path_value| try environment.put("PATH", std.mem.span(path_value));
-    return runArgsRuntime(args, io, stdout, stderr, null, &environment, null);
+    return runArgsRuntime(allocator, args, io, stdout, stderr, null, &environment, null);
 }
 
 fn runArgsWithLoopStoreRoot(
+    allocator: std.mem.Allocator,
     args: []const []const u8,
     io: std.Io,
     stdout: *std.Io.Writer,
     stderr: *std.Io.Writer,
     store_root: ?[]const u8,
 ) !ExitCode {
-    var environment = std.process.Environ.Map.init(std.heap.page_allocator);
+    var environment = std.process.Environ.Map.init(allocator);
     defer environment.deinit();
     if (std.c.getenv("PATH")) |path_value| try environment.put("PATH", std.mem.span(path_value));
-    return runArgsRuntime(args, io, stdout, stderr, store_root, &environment, null);
+    return runArgsRuntime(allocator, args, io, stdout, stderr, store_root, &environment, null);
 }
 
 pub const RuntimeInputs = struct {
@@ -92,6 +93,7 @@ pub const RuntimeInputs = struct {
 };
 
 pub fn runArgsRuntime(
+    allocator: std.mem.Allocator,
     args: []const []const u8,
     io: std.Io,
     stdout: *std.Io.Writer,
@@ -100,10 +102,11 @@ pub fn runArgsRuntime(
     parent_environment: *const std.process.Environ.Map,
     runner_override: ?loop_backend.BackendRunner,
 ) !ExitCode {
-    return runArgsRuntimeWithInputs(args, io, stdout, stderr, store_root, parent_environment, runner_override, null);
+    return runArgsRuntimeWithInputs(allocator, args, io, stdout, stderr, store_root, parent_environment, runner_override, null);
 }
 
 pub fn runArgsRuntimeWithInputs(
+    allocator: std.mem.Allocator,
     args: []const []const u8,
     io: std.Io,
     stdout: *std.Io.Writer,
@@ -131,26 +134,26 @@ pub fn runArgsRuntimeWithInputs(
     }
 
     if (std.mem.eql(u8, command, "etiquette")) {
-        return runEtiquetteCommand(io, args[1..], stdout, stderr, parent_environment, runtime_inputs);
+        return runEtiquetteCommand(allocator, io, args[1..], stdout, stderr, parent_environment, runtime_inputs);
     }
 
     if (std.mem.eql(u8, command, "plan")) {
         if (args.len > 1 and std.mem.eql(u8, args[1], "read")) {
-            return runPlanReadCommand(io, args[2..], stdout, stderr);
+            return runPlanReadCommand(allocator, io, args[2..], stdout, stderr);
         }
-        return runRenderCommand(.plan, io, args[1..], stdout, stderr);
+        return runRenderCommand(allocator, .plan, io, args[1..], stdout, stderr);
     }
 
     if (std.mem.eql(u8, command, "map")) {
-        return runRenderCommand(.map, io, args[1..], stdout, stderr);
+        return runRenderCommand(allocator, .map, io, args[1..], stdout, stderr);
     }
 
     if (std.mem.eql(u8, command, "serve")) {
-        return runServeCommand(io, args[1..], stdout, stderr);
+        return runServeCommand(allocator, io, args[1..], stdout, stderr);
     }
 
     if (std.mem.eql(u8, command, "loop")) {
-        return runLoopCommand(io, args[1..], stdout, stderr, store_root, parent_environment, runner_override);
+        return runLoopCommand(allocator, io, args[1..], stdout, stderr, store_root, parent_environment, runner_override);
     }
 
     try writeHelp(stdout);
@@ -160,6 +163,7 @@ pub fn runArgsRuntimeWithInputs(
 }
 
 fn runEtiquetteCommand(
+    allocator: std.mem.Allocator,
     io: std.Io,
     args: []const []const u8,
     stdout: *std.Io.Writer,
@@ -172,20 +176,20 @@ fn runEtiquetteCommand(
         return .ok;
     }
     if (std.mem.eql(u8, args[0], "install")) {
-        return runEtiquetteInstallCommand(io, args[1..], stdout, stderr, parent_environment, runtime_inputs);
+        return runEtiquetteInstallCommand(allocator, io, args[1..], stdout, stderr, parent_environment, runtime_inputs);
     }
     if (std.mem.eql(u8, args[0], "hook")) {
         if (args.len == 2) {
             if (std.mem.eql(u8, args[1], "codex")) {
-                return runEtiquetteHookAdapter(.codex, null, io, stdout, stderr, parent_environment, runtime_inputs);
+                return runEtiquetteHookAdapter(allocator, .codex, null, io, stdout, stderr, parent_environment, runtime_inputs);
             }
             if (std.mem.eql(u8, args[1], "droid")) {
-                return runEtiquetteHookAdapter(.droid, null, io, stdout, stderr, parent_environment, runtime_inputs);
+                return runEtiquetteHookAdapter(allocator, .droid, null, io, stdout, stderr, parent_environment, runtime_inputs);
             }
         }
         if (args.len == 3 and std.mem.eql(u8, args[1], "agy")) {
             if (etiquette_agy.kindFromCommandName(args[2])) |kind| {
-                return runEtiquetteHookAdapter(.agy, kind, io, stdout, stderr, parent_environment, runtime_inputs);
+                return runEtiquetteHookAdapter(allocator, .agy, kind, io, stdout, stderr, parent_environment, runtime_inputs);
             }
         }
         try stderr.writeAll("Unknown etiquette hook adapter.\n");
@@ -198,6 +202,7 @@ fn runEtiquetteCommand(
 }
 
 fn runEtiquetteInstallCommand(
+    allocator: std.mem.Allocator,
     io: std.Io,
     args: []const []const u8,
     stdout: *std.Io.Writer,
@@ -212,9 +217,9 @@ fn runEtiquetteInstallCommand(
         }
     }
 
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
-    const allocator = arena.allocator();
+    const session_allocator = arena.allocator();
 
     var target_buffer: [4]etiquette_install.Target = undefined;
     var target_count: usize = 0;
@@ -235,7 +240,7 @@ fn runEtiquetteInstallCommand(
     }
 
     if (target_count == 0) {
-        const installed = try etiquette_install.installedTargetsAlloc(allocator, io, parent_environment);
+        const installed = try etiquette_install.installedTargetsAlloc(session_allocator, io, parent_environment);
         if (installed.len == 0) {
             try stderr.writeAll("No installed supported harnesses found. Pass a harness explicitly, for example: matcha etiquette install codex\n");
             try writeEtiquetteUsage(stderr);
@@ -250,7 +255,7 @@ fn runEtiquetteInstallCommand(
     }
 
     etiquette_install.install(
-        allocator,
+        session_allocator,
         io,
         .{
             .environment = parent_environment,
@@ -271,6 +276,7 @@ fn runEtiquetteInstallCommand(
 const EtiquetteHookAdapter = enum { codex, droid, agy };
 
 fn runEtiquetteHookAdapter(
+    allocator: std.mem.Allocator,
     adapter: EtiquetteHookAdapter,
     kind: ?etiquette_agy.EventKind,
     io: std.Io,
@@ -279,17 +285,17 @@ fn runEtiquetteHookAdapter(
     parent_environment: *const std.process.Environ.Map,
     runtime_inputs: ?RuntimeInputs,
 ) !ExitCode {
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
-    const allocator = arena.allocator();
+    const session_allocator = arena.allocator();
 
     const input = if (runtime_inputs) |inputs|
-        inputs.stdin_bytes orelse try readHookInput(io, allocator, stderr)
+        inputs.stdin_bytes orelse try readHookInput(io, session_allocator, stderr)
     else
-        try readHookInput(io, allocator, stderr);
+        try readHookInput(io, session_allocator, stderr);
 
     var interval_context = HookIntervalContext{
-        .allocator = allocator,
+        .allocator = session_allocator,
         .io = io,
         .stderr = stderr,
         .config_path = if (runtime_inputs) |inputs| inputs.etiquette_config_path else null,
@@ -302,9 +308,9 @@ fn runEtiquetteHookAdapter(
         },
     };
     switch (adapter) {
-        .codex => try etiquette_codex.handle(allocator, io, parent_environment, options, input, stdout, stderr),
-        .droid => try etiquette_droid.handle(allocator, io, parent_environment, options, input, stdout, stderr),
-        .agy => try etiquette_agy.handle(allocator, io, parent_environment, options, kind orelse .unknown, input, stdout, stderr),
+        .codex => try etiquette_codex.handle(session_allocator, io, parent_environment, options, input, stdout, stderr),
+        .droid => try etiquette_droid.handle(session_allocator, io, parent_environment, options, input, stdout, stderr),
+        .agy => try etiquette_agy.handle(session_allocator, io, parent_environment, options, kind orelse .unknown, input, stdout, stderr),
     }
     return .ok;
 }
@@ -363,6 +369,7 @@ fn writeEtiquetteUsage(writer: *std.Io.Writer) !void {
 }
 
 fn runLoopCommand(
+    allocator: std.mem.Allocator,
     io: std.Io,
     args: []const []const u8,
     stdout: *std.Io.Writer,
@@ -371,7 +378,7 @@ fn runLoopCommand(
     parent_environment: *const std.process.Environ.Map,
     runner_override: ?loop_backend.BackendRunner,
 ) !ExitCode {
-    return runLoopCommandWithInputs(io, args, stdout, stderr, store_root, parent_environment, runner_override, null);
+    return runLoopCommandWithInputs(allocator, io, args, stdout, stderr, store_root, parent_environment, runner_override, null);
 }
 
 pub const LoopInputs = struct {
@@ -381,6 +388,7 @@ pub const LoopInputs = struct {
 };
 
 pub fn runLoopCommandWithInputs(
+    allocator: std.mem.Allocator,
     io: std.Io,
     args: []const []const u8,
     stdout: *std.Io.Writer,
@@ -390,7 +398,7 @@ pub fn runLoopCommandWithInputs(
     runner_override: ?loop_backend.BackendRunner,
     inputs: ?LoopInputs,
 ) !ExitCode {
-    const command = switch (loop_options.parseLoopCommand(std.heap.page_allocator, args, true, "")) {
+    const command = switch (loop_options.parseLoopCommand(allocator, args, true, "")) {
         .ok => |parsed| parsed,
         .err => |cli_error| {
             try writeCliError(stderr, cli_error);
@@ -399,12 +407,12 @@ pub fn runLoopCommandWithInputs(
         },
     };
     defer switch (command) {
-        .run => |run_options| loop_options.deinitParsedRun(std.heap.page_allocator, run_options),
-        .@"resume" => |resume_options| loop_options.deinitParsedResume(std.heap.page_allocator, resume_options),
+        .run => |run_options| loop_options.deinitParsedRun(allocator, run_options),
+        .@"resume" => |resume_options| loop_options.deinitParsedResume(allocator, resume_options),
         else => {},
     };
     switch (command) {
-        .config => return runLoopConfig(io, stdout, stderr),
+        .config => return runLoopConfig(allocator, io, stdout, stderr),
         .help => {
             try writeLoopHelp(stdout);
             return .ok;
@@ -412,7 +420,7 @@ pub fn runLoopCommandWithInputs(
         else => {},
     }
 
-    var store = loop_store.Store.init(std.heap.page_allocator, io, store_root) catch |err| {
+    var store = loop_store.Store.init(allocator, io, store_root) catch |err| {
         try stderr.print("Cannot initialize loop store: {s}\n", .{@errorName(err)});
         return .failure;
     };
@@ -420,9 +428,9 @@ pub fn runLoopCommandWithInputs(
 
     switch (command) {
         .run => |run_options| {
-            const user_path = if (inputs == null) try loop_config.configPathAlloc(std.heap.page_allocator) else null;
-            defer if (user_path) |v| std.heap.page_allocator.free(v);
-            var resolved = loop_config.resolve(std.heap.page_allocator, io, run_options, if (inputs) |v| v.user_path else user_path, run_options.config_path orelse (if (inputs) |v| v.project_path else ".matcha.json"), stderr) catch return .failure;
+            const user_path = if (inputs == null) try loop_config.configPathAlloc(allocator) else null;
+            defer if (user_path) |v| allocator.free(v);
+            var resolved = loop_config.resolve(allocator, io, run_options, if (inputs) |v| v.user_path else user_path, run_options.config_path orelse (if (inputs) |v| v.project_path else ".matcha.json"), stderr) catch return .failure;
             defer resolved.deinit();
             var effective_options = resolved.run;
             const a = resolved.arena.allocator();
@@ -449,7 +457,7 @@ pub fn runLoopCommandWithInputs(
             }
             var real_runner: loop_backend.RealBackendRunner = .{};
             const services: loop_runtime.Services = .{
-                .allocator = std.heap.page_allocator,
+                .allocator = allocator,
                 .io = io,
                 .store = &store,
                 .parent_environment = parent_environment,
@@ -465,7 +473,7 @@ pub fn runLoopCommandWithInputs(
         .@"resume" => |resume_options| {
             var id: ?[]const u8 = resume_options.id;
             var owned_id: ?[]const u8 = null;
-            defer if (owned_id) |value| std.heap.page_allocator.free(value);
+            defer if (owned_id) |value| allocator.free(value);
             if (resume_options.last) {
                 owned_id = try store.resolveLatestLoopId();
                 id = owned_id;
@@ -476,7 +484,7 @@ pub fn runLoopCommandWithInputs(
             };
             var real_runner: loop_backend.RealBackendRunner = .{};
             const services: loop_runtime.Services = .{
-                .allocator = std.heap.page_allocator,
+                .allocator = allocator,
                 .io = io,
                 .store = &store,
                 .parent_environment = parent_environment,
@@ -559,12 +567,13 @@ fn realConfigSelector() ConfigSelector {
     return .{ .context = undefined, .selectFn = RealConfigSelector.selectFn };
 }
 
-fn runLoopConfig(io: std.Io, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !ExitCode {
+fn runLoopConfig(allocator: std.mem.Allocator, io: std.Io, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !ExitCode {
     var input = stdinDirectoryAcquirer(io);
-    return runLoopConfigWith(io, stdout, stderr, input.acquirer(), realConfigSelector(), null);
+    return runLoopConfigWith(allocator, io, stdout, stderr, input.acquirer(), realConfigSelector(), null);
 }
 
 fn runLoopConfigWith(
+    allocator: std.mem.Allocator,
     io: std.Io,
     stdout: *std.Io.Writer,
     stderr: *std.Io.Writer,
@@ -572,7 +581,6 @@ fn runLoopConfigWith(
     selector: ConfigSelector,
     config_path: ?[]const u8,
 ) !ExitCode {
-    const allocator = std.heap.page_allocator;
     const effective_path = if (config_path) |p|
         try allocator.dupe(u8, p)
     else
@@ -661,7 +669,7 @@ fn runLoopConfigWith(
     if (selected_choice == custom_model_choice) {
         try stdout.writeAll("Model ID: ");
         try stdout.flush();
-        const model_line = try readConfigLine(acquirer, stderr);
+        const model_line = try readConfigLine(allocator, acquirer, stderr);
         defer allocator.free(model_line);
         const model_value = std.mem.trim(u8, model_line, " \t\r\n");
         if (model_value.len == 0) {
@@ -687,7 +695,7 @@ fn runLoopConfigWith(
     } else {
         try stdout.print("Maximum turns (current: {d}): ", .{config.max_turns orelse 10});
         try stdout.flush();
-        const turns_line = try readConfigLine(acquirer, stderr);
+        const turns_line = try readConfigLine(allocator, acquirer, stderr);
         defer allocator.free(turns_line);
         const turns_value = std.mem.trim(u8, turns_line, " \t\r\n");
         config.max_turns = std.fmt.parseInt(u32, turns_value, 10) catch {
@@ -702,7 +710,7 @@ fn runLoopConfigWith(
 
     try stdout.print("Etiquette reminder interval (every N worker submissions, current: {d}): ", .{config.etiquette_reminder_every});
     try stdout.flush();
-    const etiquette_line = try readConfigLine(acquirer, stderr);
+    const etiquette_line = try readConfigLine(allocator, acquirer, stderr);
     defer allocator.free(etiquette_line);
     const etiquette_value = std.mem.trim(u8, etiquette_line, " \t\r\n");
     config.etiquette_reminder_every = std.fmt.parseInt(u32, etiquette_value, 10) catch {
@@ -812,8 +820,8 @@ fn configMenuColumns() usize {
     return 80;
 }
 
-fn readConfigLine(acquirer: DirectoryAcquirer, stderr: *std.Io.Writer) ![]const u8 {
-    return switch (acquirer.readLine(std.heap.page_allocator)) {
+fn readConfigLine(allocator: std.mem.Allocator, acquirer: DirectoryAcquirer, stderr: *std.Io.Writer) ![]const u8 {
+    return switch (acquirer.readLine(allocator)) {
         .ok => |line| line,
         .err => |err| {
             try stderr.print("Could not read configuration input: {s}\n", .{@tagName(err)});
@@ -1051,6 +1059,7 @@ pub fn writeVersion(writer: *std.Io.Writer) std.Io.Writer.Error!void {
 }
 
 fn runRenderCommand(
+    allocator: std.mem.Allocator,
     target: render_html.RenderTarget,
     io: std.Io,
     args: []const []const u8,
@@ -1073,21 +1082,21 @@ fn runRenderCommand(
         },
     };
 
-    switch (normalizeRenderPaths(std.heap.page_allocator, &options)) {
+    switch (normalizeRenderPaths(allocator, &options)) {
         .ok => {},
         .err => |cli_error| {
             try writeCliError(stderr, cli_error);
             return .usage;
         },
     }
-    defer std.heap.page_allocator.free(options.input);
-    defer std.heap.page_allocator.free(options.output);
+    defer allocator.free(options.input);
+    defer allocator.free(options.output);
 
     if (!prepareOutputDirectory(io, stderr, options.output)) {
         return .failure;
     }
 
-    var document = json_input.readJsonDocument(io, std.heap.page_allocator, options.input) catch |err| {
+    var document = json_input.readJsonDocument(io, allocator, options.input) catch |err| {
         const cli_error: errors.CliError = switch (err) {
             json_input.DocumentParseError.CannotReadInput => .{ .cannot_read_input = options.input },
             json_input.DocumentParseError.InvalidJson => .{ .invalid_json = options.input },
@@ -1107,12 +1116,13 @@ fn runRenderCommand(
 }
 
 fn runPlanReadCommand(
+    allocator: std.mem.Allocator,
     io: std.Io,
     args: []const []const u8,
     stdout: *std.Io.Writer,
     stderr: *std.Io.Writer,
 ) !ExitCode {
-    var document = plan_read.parsePlanReadInput(io, std.heap.page_allocator, args) catch |err| {
+    var document = plan_read.parsePlanReadInput(io, allocator, args) catch |err| {
         switch (err) {
             plan_read.PlanReadError.missing_path, plan_read.PlanReadError.extra_arguments, plan_read.PlanReadError.invalid_argument => {
                 try stderr.print("Usage: matcha plan read <path>\n", .{});
@@ -1142,7 +1152,7 @@ fn runPlanReadCommand(
     };
     defer document.deinit();
 
-    const toon = render_toon.renderPlanToon(std.heap.page_allocator, document.data) catch |err| switch (err) {
+    const toon = render_toon.renderPlanToon(allocator, document.data) catch |err| switch (err) {
         render_toon.RenderError.NotAnObject => {
             try stderr.print("Invalid plan document: expected JSON object\n", .{});
             return .failure;
@@ -1155,13 +1165,14 @@ fn runPlanReadCommand(
             return .failure;
         },
     };
-    defer std.heap.page_allocator.free(toon);
+    defer allocator.free(toon);
 
     try stdout.print("{s}\n", .{toon});
     return .ok;
 }
 
 fn runServeCommand(
+    allocator: std.mem.Allocator,
     io: std.Io,
     args: []const []const u8,
     stdout: *std.Io.Writer,
@@ -1173,21 +1184,22 @@ fn runServeCommand(
     }
 
     var stdin_acquirer = stdinDirectoryAcquirer(io);
-    return runServeCommandAcquired(io, args, stdout, stderr, stdin_acquirer.acquirer(), realServerRunner());
+    return runServeCommandAcquired(allocator, io, args, stdout, stderr, stdin_acquirer.acquirer(), realServerRunner());
 }
 
 pub const ServerRunner = struct {
     context: *anyopaque,
-    runFn: *const fn (context: *anyopaque, io: std.Io, options: serve_options.ServeOptions, stdout: *std.Io.Writer, stderr: *std.Io.Writer) anyerror!ExitCode,
+    runFn: *const fn (context: *anyopaque, allocator: std.mem.Allocator, io: std.Io, options: serve_options.ServeOptions, stdout: *std.Io.Writer, stderr: *std.Io.Writer) anyerror!ExitCode,
 
     pub fn run(
         self: ServerRunner,
+        allocator: std.mem.Allocator,
         io: std.Io,
         options: serve_options.ServeOptions,
         stdout: *std.Io.Writer,
         stderr: *std.Io.Writer,
     ) anyerror!ExitCode {
-        return self.runFn(self.context, io, options, stdout, stderr);
+        return self.runFn(self.context, allocator, io, options, stdout, stderr);
     }
 };
 
@@ -1203,17 +1215,19 @@ fn realServerRunner() ServerRunner {
 const RealServerRunner = struct {
     fn run(
         context: *anyopaque,
+        allocator: std.mem.Allocator,
         io: std.Io,
         options: serve_options.ServeOptions,
         stdout: *std.Io.Writer,
         stderr: *std.Io.Writer,
     ) anyerror!ExitCode {
         _ = context;
-        return serve.run(io, options, stdout, stderr);
+        return serve.run(allocator, io, options, stdout, stderr);
     }
 };
 
 fn runServeCommandAcquired(
+    allocator: std.mem.Allocator,
     io: std.Io,
     args: []const []const u8,
     stdout: *std.Io.Writer,
@@ -1226,7 +1240,7 @@ fn runServeCommandAcquired(
         return .ok;
     }
 
-    var options: serve_options.ServeOptions = switch (serve_options.parseServeOptions(std.heap.page_allocator, args)) {
+    var options: serve_options.ServeOptions = switch (serve_options.parseServeOptions(allocator, args)) {
         .ok => |parsed| parsed,
         .err => |cli_error| {
             try writeCliError(stderr, cli_error);
@@ -1236,10 +1250,10 @@ fn runServeCommandAcquired(
     };
     _ = &options;
     var owns_directory = options.directory_set;
-    defer if (owns_directory) std.heap.page_allocator.free(options.directory);
+    defer if (owns_directory) allocator.free(options.directory);
 
     if (!options.directory_set) {
-        switch (acquireServeDirectory(acquirer, stdout, stderr)) {
+        switch (acquireServeDirectory(allocator, acquirer, stdout, stderr)) {
             .ok => |entered| {
                 options.directory = entered;
                 owns_directory = true;
@@ -1257,7 +1271,7 @@ fn runServeCommandAcquired(
         return .usage;
     }
 
-    return runner.run(io, options, stdout, stderr);
+    return runner.run(allocator, io, options, stdout, stderr);
 }
 
 pub const DirectoryAcquireResult = union(enum) {
@@ -1280,6 +1294,7 @@ pub const DirectoryAcquirer = struct {
 };
 
 pub fn acquireServeDirectory(
+    allocator: std.mem.Allocator,
     acquirer: DirectoryAcquirer,
     stdout: *std.Io.Writer,
     stderr: *std.Io.Writer,
@@ -1291,18 +1306,18 @@ pub fn acquireServeDirectory(
 
     stdout.writeAll("Directory to serve: ") catch return .{ .err = .{ .path_error = "" } };
 
-    const entered = acquirer.readLine(std.heap.page_allocator);
+    const entered = acquirer.readLine(allocator);
     return switch (entered) {
         .ok => |line| blk: {
-            defer std.heap.page_allocator.free(line);
+            defer allocator.free(line);
             const trimmed = std.mem.trim(u8, line, " \t\r\n");
             if (trimmed.len == 0) break :blk .{ .err = .{ .missing_value = "directory" } };
-            const expanded = path.expandHomePath(std.heap.page_allocator, trimmed) catch |err| switch (err) {
+            const expanded = path.expandHomePath(allocator, trimmed) catch |err| switch (err) {
                 error.MissingHome => break :blk .{ .err = .{ .missing_home = "entered directory" } },
                 else => break :blk .{ .err = .{ .path_error = "entered directory" } },
             };
             if (expanded.ptr == trimmed.ptr) {
-                const owned = std.heap.page_allocator.dupe(u8, expanded) catch break :blk .{ .err = .{ .path_error = "entered directory" } };
+                const owned = allocator.dupe(u8, expanded) catch break :blk .{ .err = .{ .path_error = "entered directory" } };
                 break :blk .{ .ok = owned };
             }
             break :blk .{ .ok = expanded };
@@ -1686,7 +1701,7 @@ test "root help aliases print help" {
         var stderr_buffer: [128]u8 = undefined;
         var stdout: std.Io.Writer = .fixed(&stdout_buffer);
         var stderr: std.Io.Writer = .fixed(&stderr_buffer);
-        const code = try runArgs(&.{alias}, std.testing.io, &stdout, &stderr);
+        const code = try runArgs(std.testing.allocator, &.{alias}, std.testing.io, &stdout, &stderr);
         const output = stdout_buffer[0..stdout.end];
 
         try std.testing.expectEqual(ExitCode.ok, code);
@@ -1706,7 +1721,7 @@ test "root version aliases print current CLI version" {
         var stderr_buffer: [128]u8 = undefined;
         var stdout: std.Io.Writer = .fixed(&stdout_buffer);
         var stderr: std.Io.Writer = .fixed(&stderr_buffer);
-        const code = try runArgs(&.{alias}, std.testing.io, &stdout, &stderr);
+        const code = try runArgs(std.testing.allocator, &.{alias}, std.testing.io, &stdout, &stderr);
 
         try std.testing.expectEqual(ExitCode.ok, code);
         try std.testing.expectEqualStrings("matcha 0.1.0\n", stdout_buffer[0..stdout.end]);
@@ -1719,7 +1734,7 @@ test "usage includes embedded plan and map format instructions" {
     var stderr_buffer: [128]u8 = undefined;
     var stdout: std.Io.Writer = .fixed(&stdout_buffer);
     var stderr: std.Io.Writer = .fixed(&stderr_buffer);
-    const code = try runArgs(&.{"usage"}, std.testing.io, &stdout, &stderr);
+    const code = try runArgs(std.testing.allocator, &.{"usage"}, std.testing.io, &stdout, &stderr);
     const output = stdout_buffer[0..stdout.end];
 
     try std.testing.expectEqual(ExitCode.ok, code);
@@ -1799,7 +1814,7 @@ test "plan read accepts raw JSON input path" {
     var stdout: std.Io.Writer = .fixed(&stdout_buffer);
     var stderr: std.Io.Writer = .fixed(&stderr_buffer);
 
-    const code = try runArgs(&.{ "plan", "read", input_path }, std.testing.io, &stdout, &stderr);
+    const code = try runArgs(std.testing.allocator, &.{ "plan", "read", input_path }, std.testing.io, &stdout, &stderr);
     const output = stdout_buffer[0..stdout.end];
 
     try std.testing.expectEqual(ExitCode.ok, code);
@@ -1827,7 +1842,7 @@ test "plan read accepts generated plan HTML input path" {
     var stdout: std.Io.Writer = .fixed(&stdout_buffer);
     var stderr: std.Io.Writer = .fixed(&stderr_buffer);
 
-    const code = try runArgs(&.{ "plan", "read", input_path }, std.testing.io, &stdout, &stderr);
+    const code = try runArgs(std.testing.allocator, &.{ "plan", "read", input_path }, std.testing.io, &stdout, &stderr);
     const output = stdout_buffer[0..stdout.end];
 
     try std.testing.expectEqual(ExitCode.ok, code);
@@ -1842,7 +1857,7 @@ test "plan read rejects missing and extra arguments with usage" {
     var stdout: std.Io.Writer = .fixed(&stdout_buffer);
     var stderr: std.Io.Writer = .fixed(&stderr_buffer);
 
-    const missing_arg_code = try runArgs(&.{ "plan", "read" }, std.testing.io, &stdout, &stderr);
+    const missing_arg_code = try runArgs(std.testing.allocator, &.{ "plan", "read" }, std.testing.io, &stdout, &stderr);
     try std.testing.expectEqual(ExitCode.usage, missing_arg_code);
     try std.testing.expect(std.mem.indexOf(u8, stderr_buffer[0..stderr.end], "Usage: matcha plan read <path>") != null);
 
@@ -1872,7 +1887,7 @@ test "plan read rejects unsupported non-json non-plan-html input" {
     var stdout: std.Io.Writer = .fixed(&stdout_buffer);
     var stderr: std.Io.Writer = .fixed(&stderr_buffer);
 
-    const code = try runArgs(&.{ "plan", "read", input_path }, std.testing.io, &stdout, &stderr);
+    const code = try runArgs(std.testing.allocator, &.{ "plan", "read", input_path }, std.testing.io, &stdout, &stderr);
     try std.testing.expectEqual(ExitCode.failure, code);
     try std.testing.expect(std.mem.indexOf(u8, stderr_buffer[0..stderr.end], "Unsupported input:") != null);
     try std.testing.expectEqual(@as(usize, 0), stdout.end);
@@ -1884,7 +1899,7 @@ test "plan read rejects flag-like arguments" {
     var stdout: std.Io.Writer = .fixed(&stdout_buffer);
     var stderr: std.Io.Writer = .fixed(&stderr_buffer);
 
-    const code = try runArgs(&.{ "plan", "read", "--output", "ignored.md" }, std.testing.io, &stdout, &stderr);
+    const code = try runArgs(std.testing.allocator, &.{ "plan", "read", "--output", "ignored.md" }, std.testing.io, &stdout, &stderr);
 
     try std.testing.expectEqual(ExitCode.usage, code);
     try std.testing.expect(std.mem.indexOf(u8, stderr_buffer[0..stderr.end], "Usage: matcha plan read <path>") != null);
@@ -1939,7 +1954,7 @@ test "plan read fixture output is stable and stdout-only" {
 
     try std.testing.expect(expected_toon.len < stdout_buffer.len);
 
-    const first_code = try runArgs(&.{ "plan", "read", input_path }, std.testing.io, &stdout, &stderr);
+    const first_code = try runArgs(std.testing.allocator, &.{ "plan", "read", input_path }, std.testing.io, &stdout, &stderr);
     const first_output = stdout_buffer[0..stdout.end];
     try std.testing.expectEqual(ExitCode.ok, first_code);
     try std.testing.expectEqual(@as(usize, 0), stderr.end);
@@ -1947,7 +1962,7 @@ test "plan read fixture output is stable and stdout-only" {
 
     stdout.end = 0;
     stderr.end = 0;
-    const second_code = try runArgs(&.{ "plan", "read", input_path }, std.testing.io, &stdout, &stderr);
+    const second_code = try runArgs(std.testing.allocator, &.{ "plan", "read", input_path }, std.testing.io, &stdout, &stderr);
     const second_output = stdout_buffer[0..stdout.end];
     try std.testing.expectEqual(ExitCode.ok, second_code);
     try std.testing.expectEqualStrings(first_output, second_output);
@@ -1980,7 +1995,7 @@ test "runArgs reports render option errors to stderr" {
     var stdout: std.Io.Writer = .fixed(&stdout_buffer);
     var stderr: std.Io.Writer = .fixed(&stderr_buffer);
 
-    const code = try runArgs(&.{ "plan", "--wat" }, std.testing.io, &stdout, &stderr);
+    const code = try runArgs(std.testing.allocator, &.{ "plan", "--wat" }, std.testing.io, &stdout, &stderr);
 
     try std.testing.expectEqual(ExitCode.usage, code);
     try std.testing.expectEqual(@as(usize, 0), stdout.end);
@@ -1993,7 +2008,7 @@ test "render command help aliases print subcommand help" {
     var stdout: std.Io.Writer = .fixed(&stdout_buffer);
     var stderr: std.Io.Writer = .fixed(&stderr_buffer);
 
-    const plan_code = try runArgs(&.{ "plan", "--help" }, std.testing.io, &stdout, &stderr);
+    const plan_code = try runArgs(std.testing.allocator, &.{ "plan", "--help" }, std.testing.io, &stdout, &stderr);
     const plan_output = stdout_buffer[0..stdout.end];
     try std.testing.expectEqual(ExitCode.ok, plan_code);
     try std.testing.expect(std.mem.indexOf(u8, plan_output, "matcha plan") != null);
@@ -2002,7 +2017,7 @@ test "render command help aliases print subcommand help" {
 
     stdout = .fixed(&stdout_buffer);
     stderr = .fixed(&stderr_buffer);
-    const map_code = try runArgs(&.{ "map", "-h" }, std.testing.io, &stdout, &stderr);
+    const map_code = try runArgs(std.testing.allocator, &.{ "map", "-h" }, std.testing.io, &stdout, &stderr);
     const map_output = stdout_buffer[0..stdout.end];
     try std.testing.expectEqual(ExitCode.ok, map_code);
     try std.testing.expect(std.mem.indexOf(u8, map_output, "matcha map") != null);
@@ -2015,7 +2030,7 @@ test "unknown root command prints help then error and exits non-zero" {
     var stdout: std.Io.Writer = .fixed(&stdout_buffer);
     var stderr: std.Io.Writer = .fixed(&stderr_buffer);
 
-    const code = try runArgs(&.{"nope"}, std.testing.io, &stdout, &stderr);
+    const code = try runArgs(std.testing.allocator, &.{"nope"}, std.testing.io, &stdout, &stderr);
     const output = stdout_buffer[0..stdout.end];
     const error_output = stderr_buffer[0..stderr.end];
 
@@ -2043,7 +2058,7 @@ test "runArgs validates input file JSON before writing output" {
     var stdout: std.Io.Writer = .fixed(&stdout_buffer);
     var stderr: std.Io.Writer = .fixed(&stderr_buffer);
 
-    const code = try runArgs(&.{ "plan", "--input", valid_input, "--output", output_path }, std.testing.io, &stdout, &stderr);
+    const code = try runArgs(std.testing.allocator, &.{ "plan", "--input", valid_input, "--output", output_path }, std.testing.io, &stdout, &stderr);
 
     try std.testing.expectEqual(ExitCode.ok, code);
     try std.testing.expect(std.mem.indexOf(u8, stdout_buffer[0..stdout.end], "Wrote " ++ output_path) != null);
@@ -2062,7 +2077,7 @@ test "runArgs reports missing input files as user-facing errors" {
     var stdout: std.Io.Writer = .fixed(&stdout_buffer);
     var stderr: std.Io.Writer = .fixed(&stderr_buffer);
 
-    const code = try runArgs(&.{ "plan", "--input", missing_input, "--output", output_path }, std.testing.io, &stdout, &stderr);
+    const code = try runArgs(std.testing.allocator, &.{ "plan", "--input", missing_input, "--output", output_path }, std.testing.io, &stdout, &stderr);
 
     try std.testing.expectEqual(ExitCode.failure, code);
     try std.testing.expectEqual(@as(usize, 0), stdout.end);
@@ -2088,7 +2103,7 @@ test "runArgs reports invalid JSON as user-facing errors" {
     var stdout: std.Io.Writer = .fixed(&stdout_buffer);
     var stderr: std.Io.Writer = .fixed(&stderr_buffer);
 
-    const code = try runArgs(&.{ "plan", "--input", invalid_input, "--output", output_path }, std.testing.io, &stdout, &stderr);
+    const code = try runArgs(std.testing.allocator, &.{ "plan", "--input", invalid_input, "--output", output_path }, std.testing.io, &stdout, &stderr);
 
     try std.testing.expectEqual(ExitCode.failure, code);
     try std.testing.expectEqual(@as(usize, 0), stdout.end);
@@ -2128,7 +2143,7 @@ test "runArgs uses default plan path contract in temporary working directory" {
     var stdout: std.Io.Writer = .fixed(&stdout_buffer);
     var stderr: std.Io.Writer = .fixed(&stderr_buffer);
 
-    const code = try runArgs(&.{"plan"}, std.testing.io, &stdout, &stderr);
+    const code = try runArgs(std.testing.allocator, &.{"plan"}, std.testing.io, &stdout, &stderr);
     const output = stdout_buffer[0..stdout.end];
 
     try std.testing.expectEqual(ExitCode.ok, code);
@@ -2178,7 +2193,7 @@ test "runArgs uses default map path contract in temporary working directory" {
     var stdout: std.Io.Writer = .fixed(&stdout_buffer);
     var stderr: std.Io.Writer = .fixed(&stderr_buffer);
 
-    const code = try runArgs(&.{"map"}, std.testing.io, &stdout, &stderr);
+    const code = try runArgs(std.testing.allocator, &.{"map"}, std.testing.io, &stdout, &stderr);
     const output = stdout_buffer[0..stdout.end];
 
     try std.testing.expectEqual(ExitCode.ok, code);
@@ -2225,7 +2240,7 @@ test "runArgs explicit input/output paths for plan and map write expected HTML m
     var stdout: std.Io.Writer = .fixed(&stdout_buffer);
     var stderr: std.Io.Writer = .fixed(&stderr_buffer);
 
-    const plan_code = try runArgs(&.{ "plan", "--input", plan_input, "--output", plan_output }, std.testing.io, &stdout, &stderr);
+    const plan_code = try runArgs(std.testing.allocator, &.{ "plan", "--input", plan_input, "--output", plan_output }, std.testing.io, &stdout, &stderr);
     try std.testing.expectEqual(ExitCode.ok, plan_code);
     try std.testing.expect(std.mem.indexOf(u8, stdout_buffer[0..stdout.end], "Wrote " ++ plan_output) != null);
     try std.testing.expectEqual(@as(usize, 0), stderr.end);
@@ -2241,7 +2256,7 @@ test "runArgs explicit input/output paths for plan and map write expected HTML m
 
     stdout = .fixed(&stdout_buffer);
     stderr = .fixed(&stderr_buffer);
-    const map_code = try runArgs(&.{ "map", "--input", map_input, "--output", map_output }, std.testing.io, &stdout, &stderr);
+    const map_code = try runArgs(std.testing.allocator, &.{ "map", "--input", map_input, "--output", map_output }, std.testing.io, &stdout, &stderr);
     try std.testing.expectEqual(ExitCode.ok, map_code);
     try std.testing.expect(std.mem.indexOf(u8, stdout_buffer[0..stdout.end], "Wrote " ++ map_output) != null);
     try std.testing.expectEqual(@as(usize, 0), stderr.end);
@@ -2262,7 +2277,7 @@ test "serve --help prints subcommand help" {
     var stdout: std.Io.Writer = .fixed(&stdout_buffer);
     var stderr: std.Io.Writer = .fixed(&stderr_buffer);
 
-    const code = try runArgs(&.{ "serve", "--help" }, std.testing.io, &stdout, &stderr);
+    const code = try runArgs(std.testing.allocator, &.{ "serve", "--help" }, std.testing.io, &stdout, &stderr);
     const output = stdout_buffer[0..stdout.end];
     try std.testing.expectEqual(ExitCode.ok, code);
     try std.testing.expect(std.mem.indexOf(u8, output, "matcha serve") != null);
@@ -2287,7 +2302,7 @@ test "serve -h alias prints subcommand help" {
     var stdout: std.Io.Writer = .fixed(&stdout_buffer);
     var stderr: std.Io.Writer = .fixed(&stderr_buffer);
 
-    const code = try runArgs(&.{ "serve", "-h" }, std.testing.io, &stdout, &stderr);
+    const code = try runArgs(std.testing.allocator, &.{ "serve", "-h" }, std.testing.io, &stdout, &stderr);
     try std.testing.expectEqual(ExitCode.ok, code);
     try std.testing.expect(std.mem.indexOf(u8, stdout_buffer[0..stdout.end], "matcha serve") != null);
 }
@@ -2303,6 +2318,7 @@ test "serve accepts a real directory and reports validation" {
 
     var runner = FakeServerRunner{};
     const code = try runServeCommandAcquired(
+        std.testing.allocator,
         std.testing.io,
         &.{tmp.dir.path.?},
         &stdout,
@@ -2325,6 +2341,7 @@ test "serve rejects a missing directory with usage in non-interactive mode" {
     var harness = nonInteractiveAcquirer();
     var runner = FakeServerRunner{};
     const code = try runServeCommandAcquired(
+        std.testing.allocator,
         std.testing.io,
         &.{},
         &stdout,
@@ -2350,6 +2367,7 @@ test "serve non-interactive missing directory returns usage without reading inpu
     harness.line = "should-not-be-read";
     var runner = FakeServerRunner{};
     const code = try runServeCommandAcquired(
+        std.testing.allocator,
         std.testing.io,
         &.{},
         &stdout,
@@ -2377,6 +2395,7 @@ test "serve prompts interactively and accepts a valid entered directory" {
 
     var runner = FakeServerRunner{};
     const code = try runServeCommandAcquired(
+        std.testing.allocator,
         std.testing.io,
         &.{},
         &stdout,
@@ -2424,6 +2443,7 @@ test "serve prompted path supports home expansion" {
 
     var runner = FakeServerRunner{};
     const code = try runServeCommandAcquired(
+        std.testing.allocator,
         std.testing.io,
         &.{},
         &stdout,
@@ -2449,6 +2469,7 @@ test "serve interactive empty response fails without re-prompting" {
 
     var runner = FakeServerRunner{};
     const code = try runServeCommandAcquired(
+        std.testing.allocator,
         std.testing.io,
         &.{},
         &stdout,
@@ -2474,6 +2495,7 @@ test "serve interactive end-of-file fails without re-prompting" {
 
     var runner = FakeServerRunner{};
     const code = try runServeCommandAcquired(
+        std.testing.allocator,
         std.testing.io,
         &.{},
         &stdout,
@@ -2499,6 +2521,7 @@ test "serve interactive invalid entered directory fails with not a directory" {
 
     var runner = FakeServerRunner{};
     const code = try runServeCommandAcquired(
+        std.testing.allocator,
         std.testing.io,
         &.{},
         &stdout,
@@ -2523,6 +2546,7 @@ test "serve explicit directory never triggers a prompt" {
     harness.line = "should-not-be-read";
     var runner = FakeServerRunner{};
     const code = try runServeCommandAcquired(
+        std.testing.allocator,
         std.testing.io,
         &.{tmp.dir.path.?},
         &stdout,
@@ -2616,7 +2640,7 @@ test "serve rejects an invalid directory with not a directory error" {
     var stdout: std.Io.Writer = .fixed(&stdout_buffer);
     var stderr: std.Io.Writer = .fixed(&stderr_buffer);
 
-    const code = try runArgs(&.{ "serve", "/tmp/matcha-nonexistent-xyz-12345" }, std.testing.io, &stdout, &stderr);
+    const code = try runArgs(std.testing.allocator, &.{ "serve", "/tmp/matcha-nonexistent-xyz-12345" }, std.testing.io, &stdout, &stderr);
     try std.testing.expectEqual(ExitCode.usage, code);
     try std.testing.expect(std.mem.indexOf(u8, stderr_buffer[0..stderr.end], "Not a directory:") != null);
     try std.testing.expectEqual(@as(usize, 0), stdout.end);
@@ -2631,7 +2655,7 @@ test "serve rejects extra positional arguments" {
     var stdout: std.Io.Writer = .fixed(&stdout_buffer);
     var stderr: std.Io.Writer = .fixed(&stderr_buffer);
 
-    const code = try runArgs(&.{ "serve", tmp.dir.path.?, "/extra" }, std.testing.io, &stdout, &stderr);
+    const code = try runArgs(std.testing.allocator, &.{ "serve", tmp.dir.path.?, "/extra" }, std.testing.io, &stdout, &stderr);
     try std.testing.expectEqual(ExitCode.usage, code);
     try std.testing.expect(std.mem.indexOf(u8, stderr_buffer[0..stderr.end], "Unexpected argument:") != null);
     try std.testing.expect(std.mem.indexOf(u8, stderr_buffer[0..stderr.end], "Usage: matcha serve") != null);
@@ -2646,7 +2670,7 @@ test "serve rejects invalid port" {
     var stdout: std.Io.Writer = .fixed(&stdout_buffer);
     var stderr: std.Io.Writer = .fixed(&stderr_buffer);
 
-    const code = try runArgs(&.{ "serve", "--port", "abc", tmp.dir.path.? }, std.testing.io, &stdout, &stderr);
+    const code = try runArgs(std.testing.allocator, &.{ "serve", "--port", "abc", tmp.dir.path.? }, std.testing.io, &stdout, &stderr);
     try std.testing.expectEqual(ExitCode.usage, code);
     try std.testing.expect(std.mem.indexOf(u8, stderr_buffer[0..stderr.end], "Invalid port:") != null);
     try std.testing.expect(std.mem.indexOf(u8, stderr_buffer[0..stderr.end], "Usage: matcha serve") != null);
@@ -2661,7 +2685,7 @@ test "serve rejects invalid interval" {
     var stdout: std.Io.Writer = .fixed(&stdout_buffer);
     var stderr: std.Io.Writer = .fixed(&stderr_buffer);
 
-    const code = try runArgs(&.{ "serve", "--interval", "0", tmp.dir.path.? }, std.testing.io, &stdout, &stderr);
+    const code = try runArgs(std.testing.allocator, &.{ "serve", "--interval", "0", tmp.dir.path.? }, std.testing.io, &stdout, &stderr);
     try std.testing.expectEqual(ExitCode.usage, code);
     try std.testing.expect(std.mem.indexOf(u8, stderr_buffer[0..stderr.end], "Invalid interval:") != null);
 }
@@ -2675,7 +2699,7 @@ test "serve rejects unknown flag" {
     var stdout: std.Io.Writer = .fixed(&stdout_buffer);
     var stderr: std.Io.Writer = .fixed(&stderr_buffer);
 
-    const code = try runArgs(&.{ "serve", "--theme", "dracula", tmp.dir.path.? }, std.testing.io, &stdout, &stderr);
+    const code = try runArgs(std.testing.allocator, &.{ "serve", "--theme", "dracula", tmp.dir.path.? }, std.testing.io, &stdout, &stderr);
     try std.testing.expectEqual(ExitCode.usage, code);
     try std.testing.expect(std.mem.indexOf(u8, stderr_buffer[0..stderr.end], "Unknown option:") != null);
 }
@@ -2692,7 +2716,7 @@ test "serve rejects a file path as directory" {
     var stdout: std.Io.Writer = .fixed(&stdout_buffer);
     var stderr: std.Io.Writer = .fixed(&stderr_buffer);
 
-    const code = try runArgs(&.{ "serve", file_path }, std.testing.io, &stdout, &stderr);
+    const code = try runArgs(std.testing.allocator, &.{ "serve", file_path }, std.testing.io, &stdout, &stderr);
     try std.testing.expectEqual(ExitCode.usage, code);
     try std.testing.expect(std.mem.indexOf(u8, stderr_buffer[0..stderr.end], "Not a directory:") != null);
 }
@@ -2703,7 +2727,7 @@ test "root help mentions serve command" {
     var stdout: std.Io.Writer = .fixed(&stdout_buffer);
     var stderr: std.Io.Writer = .fixed(&stderr_buffer);
 
-    const code = try runArgs(&.{"help"}, std.testing.io, &stdout, &stderr);
+    const code = try runArgs(std.testing.allocator, &.{"help"}, std.testing.io, &stdout, &stderr);
     const output = stdout_buffer[0..stdout.end];
     try std.testing.expectEqual(ExitCode.ok, code);
     try std.testing.expect(std.mem.indexOf(u8, output, "serve            Serve generated Matcha HTML artifacts on the local network") != null);
@@ -2716,7 +2740,7 @@ test "existing plan and map behavior unchanged by serve addition" {
         var stderr_buffer: [128]u8 = undefined;
         var stdout: std.Io.Writer = .fixed(&stdout_buffer);
         var stderr: std.Io.Writer = .fixed(&stderr_buffer);
-        const code = try runArgs(&.{"version"}, std.testing.io, &stdout, &stderr);
+        const code = try runArgs(std.testing.allocator, &.{"version"}, std.testing.io, &stdout, &stderr);
         try std.testing.expectEqual(ExitCode.ok, code);
         try std.testing.expectEqualStrings("matcha 0.1.0\n", stdout_buffer[0..stdout.end]);
     }
@@ -2726,7 +2750,7 @@ test "existing plan and map behavior unchanged by serve addition" {
         var stderr_buffer: [128]u8 = undefined;
         var stdout: std.Io.Writer = .fixed(&stdout_buffer);
         var stderr: std.Io.Writer = .fixed(&stderr_buffer);
-        const code = try runArgs(&.{ "plan", "--wat" }, std.testing.io, &stdout, &stderr);
+        const code = try runArgs(std.testing.allocator, &.{ "plan", "--wat" }, std.testing.io, &stdout, &stderr);
         try std.testing.expectEqual(ExitCode.usage, code);
         try std.testing.expect(std.mem.indexOf(u8, stderr_buffer[0..stderr.end], "Unknown option: --wat") != null);
     }
@@ -2736,7 +2760,7 @@ test "existing plan and map behavior unchanged by serve addition" {
         var stderr_buffer: [128]u8 = undefined;
         var stdout: std.Io.Writer = .fixed(&stdout_buffer);
         var stderr: std.Io.Writer = .fixed(&stderr_buffer);
-        const code = try runArgs(&.{ "map", "--wat" }, std.testing.io, &stdout, &stderr);
+        const code = try runArgs(std.testing.allocator, &.{ "map", "--wat" }, std.testing.io, &stdout, &stderr);
         try std.testing.expectEqual(ExitCode.usage, code);
         try std.testing.expect(std.mem.indexOf(u8, stderr_buffer[0..stderr.end], "Unknown option: --wat") != null);
     }
@@ -2746,7 +2770,7 @@ test "existing plan and map behavior unchanged by serve addition" {
         var stderr_buffer: [128]u8 = undefined;
         var stdout: std.Io.Writer = .fixed(&stdout_buffer);
         var stderr: std.Io.Writer = .fixed(&stderr_buffer);
-        const code = try runArgs(&.{"nope"}, std.testing.io, &stdout, &stderr);
+        const code = try runArgs(std.testing.allocator, &.{"nope"}, std.testing.io, &stdout, &stderr);
         try std.testing.expectEqual(ExitCode.usage, code);
         try std.testing.expect(std.mem.indexOf(u8, stderr_buffer[0..stderr.end], "Unknown command: nope") != null);
     }
@@ -2812,7 +2836,7 @@ test "loop CLI help, list, show, update, and verify callbacks" {
     var stderr_buffer: [1024]u8 = undefined;
     var stdout: std.Io.Writer = .fixed(&stdout_buffer);
     var stderr: std.Io.Writer = .fixed(&stderr_buffer);
-    var code = try runArgsWithLoopStoreRoot(&.{ "loop", "--help" }, std.testing.io, &stdout, &stderr, store_root);
+    var code = try runArgsWithLoopStoreRoot(std.testing.allocator, &.{ "loop", "--help" }, std.testing.io, &stdout, &stderr, store_root);
     try std.testing.expectEqual(ExitCode.ok, code);
     try std.testing.expect(std.mem.indexOf(u8, stdout_buffer[0..stdout.end], "matcha loop") != null);
     for ([_][]const u8{ "piped stdin", "--prompt-file", "--verifier-arg", "--reasoning-effort", "--env-file", "--path-prepend", "--log-dir", "--sandbox", "--yolo", "current ambient env", "logging failures" }) |fragment| {
@@ -2821,13 +2845,13 @@ test "loop CLI help, list, show, update, and verify callbacks" {
 
     stdout = .fixed(&stdout_buffer);
     stderr = .fixed(&stderr_buffer);
-    code = try runArgsWithLoopStoreRoot(&.{ "loop", "list" }, std.testing.io, &stdout, &stderr, store_root);
+    code = try runArgsWithLoopStoreRoot(std.testing.allocator, &.{ "loop", "list" }, std.testing.io, &stdout, &stderr, store_root);
     try std.testing.expectEqual(ExitCode.ok, code);
     try std.testing.expect(std.mem.indexOf(u8, stdout_buffer[0..stdout.end], "repair the edge case") != null);
 
     stdout = .fixed(&stdout_buffer);
     stderr = .fixed(&stderr_buffer);
-    code = try runArgsWithLoopStoreRoot(&.{ "loop", "show", state.id }, std.testing.io, &stdout, &stderr, store_root);
+    code = try runArgsWithLoopStoreRoot(std.testing.allocator, &.{ "loop", "show", state.id }, std.testing.io, &stdout, &stderr, store_root);
     try std.testing.expectEqual(ExitCode.ok, code);
     try std.testing.expect(std.mem.indexOf(u8, stdout_buffer[0..stdout.end], "implemented core") != null);
 
@@ -2835,7 +2859,7 @@ test "loop CLI help, list, show, update, and verify callbacks" {
     while (strike <= loop_store.max_blocked_strikes) : (strike += 1) {
         stdout = .fixed(&stdout_buffer);
         stderr = .fixed(&stderr_buffer);
-        code = try runArgsWithLoopStoreRoot(&.{ "loop", "update", state.id, "--status", "blocked", "--summary", "blocked step" }, std.testing.io, &stdout, &stderr, store_root);
+        code = try runArgsWithLoopStoreRoot(std.testing.allocator, &.{ "loop", "update", state.id, "--status", "blocked", "--summary", "blocked step" }, std.testing.io, &stdout, &stderr, store_root);
         try std.testing.expectEqual(ExitCode.ok, code);
         var loaded = try store.loadState(state.id);
         defer loaded.deinit();
@@ -2852,7 +2876,7 @@ test "loop CLI help, list, show, update, and verify callbacks" {
     try store.saveState(active);
     stdout = .fixed(&stdout_buffer);
     stderr = .fixed(&stderr_buffer);
-    code = try runArgsWithLoopStoreRoot(&.{ "loop", "update", state.id, "--status", "complete", "--summary", "ready" }, std.testing.io, &stdout, &stderr, store_root);
+    code = try runArgsWithLoopStoreRoot(std.testing.allocator, &.{ "loop", "update", state.id, "--status", "complete", "--summary", "ready" }, std.testing.io, &stdout, &stderr, store_root);
     try std.testing.expectEqual(ExitCode.ok, code);
     var verifying = try store.loadState(state.id);
     defer verifying.deinit();
@@ -2861,7 +2885,7 @@ test "loop CLI help, list, show, update, and verify callbacks" {
 
     stdout = .fixed(&stdout_buffer);
     stderr = .fixed(&stderr_buffer);
-    code = try runArgsWithLoopStoreRoot(&.{ "loop", "verify", state.id, "--fail", "--reason", "missing edge test" }, std.testing.io, &stdout, &stderr, store_root);
+    code = try runArgsWithLoopStoreRoot(std.testing.allocator, &.{ "loop", "verify", state.id, "--fail", "--reason", "missing edge test" }, std.testing.io, &stdout, &stderr, store_root);
     try std.testing.expectEqual(ExitCode.ok, code);
     var rejected = try store.loadState(state.id);
     defer rejected.deinit();
@@ -2939,7 +2963,7 @@ test "loop resume CLI accepts last and injects the changed objective" {
     var stderr_buffer: [4096]u8 = undefined;
     var stdout: std.Io.Writer = .fixed(&stdout_buffer);
     var stderr: std.Io.Writer = .fixed(&stderr_buffer);
-    const code = try runArgsRuntime(&.{ "loop", "resume", "--last", "--objective", "updated objective" }, std.testing.io, &stdout, &stderr, store_root, &env, fake.runner());
+    const code = try runArgsRuntime(std.testing.allocator, &.{ "loop", "resume", "--last", "--objective", "updated objective" }, std.testing.io, &stdout, &stderr, store_root, &env, fake.runner());
     try std.testing.expectEqual(ExitCode.ok, code);
     try std.testing.expect(fake.resumed);
     try std.testing.expect(std.mem.indexOf(u8, fake.prompt.?, "updated objective") != null);
@@ -2980,7 +3004,7 @@ test "loop resume CLI accepts an explicit loop id" {
     var stderr_buffer: [4096]u8 = undefined;
     var stdout: std.Io.Writer = .fixed(&stdout_buffer);
     var stderr: std.Io.Writer = .fixed(&stderr_buffer);
-    const code = try runArgsRuntime(&.{ "loop", "resume", state.id }, std.testing.io, &stdout, &stderr, store_root, &env, fake.runner());
+    const code = try runArgsRuntime(std.testing.allocator, &.{ "loop", "resume", state.id }, std.testing.io, &stdout, &stderr, store_root, &env, fake.runner());
     try std.testing.expectEqual(ExitCode.ok, code);
     try std.testing.expect(fake.resumed);
 }
@@ -4275,6 +4299,7 @@ fn runHookArgs(
     var stderr: std.Io.Writer.Allocating = .init(std.testing.allocator);
     errdefer stderr.deinit();
     const code = try runArgsRuntimeWithInputs(
+        std.testing.allocator,
         argv,
         io,
         &stdout.writer,
@@ -4318,6 +4343,7 @@ fn runInstallArgs(
     var stderr: std.Io.Writer.Allocating = .init(std.testing.allocator);
     errdefer stderr.deinit();
     const code = try runArgsRuntimeWithInputs(
+        std.testing.allocator,
         argv[0 .. 2 + names.len],
         io,
         &stdout.writer,
@@ -4802,7 +4828,7 @@ test "loop resume CLI reports a missing ID without an internal error" {
     var stderr_buffer: [2048]u8 = undefined;
     var stdout: std.Io.Writer = .fixed(&stdout_buffer);
     var stderr: std.Io.Writer = .fixed(&stderr_buffer);
-    const code = try runArgsWithLoopStoreRoot(&.{ "loop", "resume", "6722c1a0-ffff" }, std.testing.io, &stdout, &stderr, store_root);
+    const code = try runArgsWithLoopStoreRoot(std.testing.allocator, &.{ "loop", "resume", "6722c1a0-ffff" }, std.testing.io, &stdout, &stderr, store_root);
     try std.testing.expectEqual(ExitCode.failure, code);
     try std.testing.expect(std.mem.indexOf(u8, stderr_buffer[0..stderr.end], "Loop not found:") != null);
     try std.testing.expect(std.mem.indexOf(u8, stderr_buffer[0..stderr.end], "Internal error:") == null);
@@ -4838,7 +4864,7 @@ test "configured CLI captures winning prompt and saved settings" {
         defer out.deinit();
         var err: std.Io.Writer.Allocating = .init(a);
         defer err.deinit();
-        const code = try runLoopCommandWithInputs(std.testing.io, case.args, &out.writer, &err.writer, root, &env, fake.runner(), .{ .project_path = project, .stdin_bytes = case.stdin });
+        const code = try runLoopCommandWithInputs(std.testing.allocator, std.testing.io, case.args, &out.writer, &err.writer, root, &env, fake.runner(), .{ .project_path = project, .stdin_bytes = case.stdin });
         try std.testing.expectEqual(ExitCode.ok, code);
         const id = (try store.resolveLatestLoopId()).?;
         defer a.free(id);
@@ -4920,7 +4946,7 @@ test "CLI verifier overrides reach separate roles and survive callback writes" {
     defer output.deinit();
     var diagnostic: std.Io.Writer.Allocating = .init(a);
     defer diagnostic.deinit();
-    const result = try runLoopCommandWithInputs(std.testing.io, &.{ "task", "--backend-bin=/worker executable", "--model=worker-model", "--verifier=agy", "--verifier-model=verifier-model", "--verifier-bin=/verifier executable", "--verifier-arg=--verifier-only", "--json", "--", "--worker-only" }, &output.writer, &diagnostic.writer, root, &env, fake.runner(), .{ .project_path = project });
+    const result = try runLoopCommandWithInputs(std.testing.allocator, std.testing.io, &.{ "task", "--backend-bin=/worker executable", "--model=worker-model", "--verifier=agy", "--verifier-model=verifier-model", "--verifier-bin=/verifier executable", "--verifier-arg=--verifier-only", "--json", "--", "--worker-only" }, &output.writer, &diagnostic.writer, root, &env, fake.runner(), .{ .project_path = project });
     try std.testing.expectEqual(ExitCode.ok, result);
     try std.testing.expectEqual(@as(usize, 2), fake.calls);
     const id = (try store.resolveLatestLoopId()).?;
@@ -4955,7 +4981,7 @@ test "unavailable verifier fails real preflight before any worker or durable loo
     defer output.deinit();
     var diagnostic: std.Io.Writer.Allocating = .init(a);
     defer diagnostic.deinit();
-    const result = try runLoopCommandWithInputs(io, &.{ "task", "--backend-bin", worker, "--verifier-bin=/no/such/verifier" }, &output.writer, &diagnostic.writer, root, &env, null, .{ .project_path = project });
+    const result = try runLoopCommandWithInputs(std.testing.allocator, io, &.{ "task", "--backend-bin", worker, "--verifier-bin=/no/such/verifier" }, &output.writer, &diagnostic.writer, root, &env, null, .{ .project_path = project });
     try std.testing.expectEqual(ExitCode.failure, result);
     try std.testing.expect(std.mem.indexOf(u8, diagnostic.written(), "/no/such/verifier") != null);
     var store = try loop_store.Store.init(a, io, root);
@@ -4990,7 +5016,7 @@ test "CLI resume sandbox replaces saved yolo without reloading config" {
     defer out.deinit();
     var diagnostic: std.Io.Writer.Allocating = .init(a);
     defer diagnostic.deinit();
-    const code = try runArgsRuntime(&.{ "loop", "resume", initial.id, "--sandbox=workspace-write" }, io, &out.writer, &diagnostic.writer, root, &env, fake.runner());
+    const code = try runArgsRuntime(std.testing.allocator, &.{ "loop", "resume", initial.id, "--sandbox=workspace-write" }, io, &out.writer, &diagnostic.writer, root, &env, fake.runner());
     try std.testing.expectEqual(ExitCode.ok, code);
     var saved = try store.loadState(initial.id);
     defer saved.deinit();
@@ -5021,7 +5047,7 @@ test "CLI rejects unsupported enabled verifier policy before worker but permits 
         var diagnostic: std.Io.Writer.Allocating = .init(a);
         defer diagnostic.deinit();
         const args: []const []const u8 = if (disabled) &.{ "task", "--sandbox=workspace-write", "--no-verify" } else &.{ "task", "--sandbox=workspace-write" };
-        const code = try runLoopCommandWithInputs(io, args, &out.writer, &diagnostic.writer, root, &env, fake.runner(), .{ .project_path = project });
+        const code = try runLoopCommandWithInputs(std.testing.allocator, io, args, &out.writer, &diagnostic.writer, root, &env, fake.runner(), .{ .project_path = project });
         try std.testing.expectEqual(if (disabled) ExitCode.ok else ExitCode.failure, code);
         try std.testing.expectEqual(disabled, fake.prompt != null);
         if (!disabled) {
@@ -5104,7 +5130,7 @@ test "interactive loop config saves backend model turns and interval" {
     var stderr_buffer: [4096]u8 = undefined;
     var stderr: std.Io.Writer = .fixed(&stderr_buffer);
 
-    const code = try runLoopConfigWith(io, &stdout, &stderr, input.acquirer(), selector.selector(), config_path);
+    const code = try runLoopConfigWith(std.testing.allocator, io, &stdout, &stderr, input.acquirer(), selector.selector(), config_path);
     try std.testing.expectEqual(ExitCode.ok, code);
     try std.testing.expectEqual(@as(usize, 3), selector.calls);
     try std.testing.expect(std.mem.indexOf(u8, stdout_buffer[0..stdout.end], "Saved matcha loop defaults to ") != null);

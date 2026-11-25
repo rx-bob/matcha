@@ -868,7 +868,7 @@ test "concurrent updates against a temp state directory preserve every count" {
 
     const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/state", .{tmp.sub_path});
     defer a.free(root);
-    var store = try StateStore.init(std.heap.page_allocator, io, root);
+    var store = try StateStore.init(a, io, root);
     defer store.deinit();
     try std.testing.expect(try store.activate(harness_codex, "concurrent", "/project", 5));
 

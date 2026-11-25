@@ -42,6 +42,7 @@ fn installShutdownHandler() void {
 }
 
 pub fn run(
+    allocator: std.mem.Allocator,
     io: std.Io,
     options: serve_options.ServeOptions,
     stdout: *std.Io.Writer,
@@ -67,7 +68,7 @@ pub fn run(
 
     var scanner = serve_catalog.Scanner.init(
         io,
-        std.heap.page_allocator,
+        allocator,
         options.directory,
         options.interval_seconds,
         serve_catalog.scan,
@@ -97,7 +98,7 @@ pub fn run(
                 return err;
             },
         };
-        handleConnection(io, stream, &scanner) catch {};
+        handleConnection(allocator, io, stream, &scanner) catch {};
         stream.close(io);
     }
 }
@@ -148,7 +149,7 @@ fn writeStartupReport(
     );
 }
 
-pub fn handleConnection(io: std.Io, stream: net.Stream, scanner: *serve_catalog.Scanner) !void {
+pub fn handleConnection(allocator: std.mem.Allocator, io: std.Io, stream: net.Stream, scanner: *serve_catalog.Scanner) !void {
     var read_buffer: [4096]u8 = undefined;
     var write_buffer: [8192]u8 = undefined;
     var stream_reader = stream.reader(io, &read_buffer);
@@ -197,7 +198,7 @@ pub fn handleConnection(io: std.Io, stream: net.Stream, scanner: *serve_catalog.
     }
 
     if (std.mem.eql(u8, path, "/api/catalog")) {
-        try writeCatalogResponse(writer, scanner);
+        try writeCatalogResponse(allocator, writer, scanner);
         try writer.flush();
         return;
     }
@@ -209,7 +210,7 @@ pub fn handleConnection(io: std.Io, stream: net.Stream, scanner: *serve_catalog.
     }
 
     if (std.mem.startsWith(u8, path, "/artifacts/")) {
-        try writeArtifactResponse(io, writer, scanner, path);
+        try writeArtifactResponse(allocator, io, writer, scanner, path);
         try writer.flush();
         return;
     }
@@ -225,6 +226,7 @@ pub fn handleConnection(io: std.Io, stream: net.Stream, scanner: *serve_catalog.
 }
 
 fn writeCatalogResponse(
+    allocator: std.mem.Allocator,
     writer: *std.Io.Writer,
     scanner: *serve_catalog.Scanner,
 ) !void {
@@ -236,11 +238,11 @@ fn writeCatalogResponse(
         return;
     };
 
-    const json = serve_catalog.catalogJsonAlloc(std.heap.page_allocator, catalog) catch {
+    const json = serve_catalog.catalogJsonAlloc(allocator, catalog) catch {
         try writeStatus(writer, .not_found, "text/plain; charset=utf-8", "catalog unavailable");
         return;
     };
-    defer std.heap.page_allocator.free(json);
+    defer allocator.free(json);
 
     try writer.print(
         "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
@@ -256,12 +258,12 @@ const artifact_extra_headers: []const u8 =
     "Cache-Control: no-cache, no-store, must-revalidate\r\n";
 
 fn writeArtifactResponse(
+    allocator: std.mem.Allocator,
     io: std.Io,
     writer: *std.Io.Writer,
     scanner: *serve_catalog.Scanner,
     request_path: []const u8,
 ) !void {
-    const allocator = std.heap.page_allocator;
     const rel_path = serve_routes.parseArtifactRoute(allocator, request_path) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
@@ -550,7 +552,7 @@ test "run serves embedded index at slash on loopback ephemeral port" {
     const thread = try std.Thread.spawn(.{ .stack_size = 64 * 1024 }, Harness.run, .{&harness});
 
     const stream = try server.accept(io);
-    try handleConnection(io, stream, &scanner_ctx.scanner);
+    try handleConnection(std.testing.allocator, io, stream, &scanner_ctx.scanner);
     stream.close(io);
 
     thread.join();
@@ -607,7 +609,7 @@ test "handleConnection returns 404 for unknown route" {
     const thread = try std.Thread.spawn(.{ .stack_size = 64 * 1024 }, Harness.run, .{&harness});
 
     const stream = try server.accept(io);
-    try handleConnection(io, stream, &scanner_ctx.scanner);
+    try handleConnection(std.testing.allocator, io, stream, &scanner_ctx.scanner);
     stream.close(io);
 
     thread.join();
@@ -664,7 +666,7 @@ test "handleConnection rejects unsupported methods" {
     const thread = try std.Thread.spawn(.{ .stack_size = 64 * 1024 }, Harness.run, .{&harness});
 
     const stream = try server.accept(io);
-    try handleConnection(io, stream, &scanner_ctx.scanner);
+    try handleConnection(std.testing.allocator, io, stream, &scanner_ctx.scanner);
     stream.close(io);
 
     thread.join();
@@ -723,7 +725,7 @@ test "handleConnection rejects oversized request lines" {
     const thread = try std.Thread.spawn(.{ .stack_size = 64 * 1024 }, Harness.run, .{&harness});
 
     const stream = try server.accept(io);
-    try handleConnection(io, stream, &scanner_ctx.scanner);
+    try handleConnection(std.testing.allocator, io, stream, &scanner_ctx.scanner);
     stream.close(io);
 
     thread.join();
@@ -887,7 +889,7 @@ test "handleConnection streams artifact bytes exactly at /artifacts/<rel>" {
     const thread = try std.Thread.spawn(.{ .stack_size = 64 * 1024 }, FullResponseHarness.run, .{&harness});
 
     const stream = try server.accept(io);
-    try handleConnection(io, stream, &scanner_ctx.scanner);
+    try handleConnection(std.testing.allocator, io, stream, &scanner_ctx.scanner);
     stream.close(io);
     thread.join();
 
@@ -932,7 +934,7 @@ test "handleConnection streams nested artifact with spaces and unicode" {
     const thread = try std.Thread.spawn(.{ .stack_size = 64 * 1024 }, FullResponseHarness.run, .{&harness});
 
     const stream = try server.accept(io);
-    try handleConnection(io, stream, &scanner_ctx.scanner);
+    try handleConnection(std.testing.allocator, io, stream, &scanner_ctx.scanner);
     stream.close(io);
     thread.join();
 
@@ -968,7 +970,7 @@ test "handleConnection returns 404 for missing artifact" {
     const thread = try std.Thread.spawn(.{ .stack_size = 64 * 1024 }, FullResponseHarness.run, .{&harness});
 
     const stream = try server.accept(io);
-    try handleConnection(io, stream, &scanner_ctx.scanner);
+    try handleConnection(std.testing.allocator, io, stream, &scanner_ctx.scanner);
     stream.close(io);
     thread.join();
 
@@ -1000,7 +1002,7 @@ test "handleConnection returns 404 for parent traversal in artifact route" {
     const thread = try std.Thread.spawn(.{ .stack_size = 64 * 1024 }, FullResponseHarness.run, .{&harness});
 
     const stream = try server.accept(io);
-    try handleConnection(io, stream, &scanner_ctx.scanner);
+    try handleConnection(std.testing.allocator, io, stream, &scanner_ctx.scanner);
     stream.close(io);
     thread.join();
 
@@ -1029,7 +1031,7 @@ test "handleConnection returns 404 for malformed encoding in artifact route" {
     const thread = try std.Thread.spawn(.{ .stack_size = 64 * 1024 }, FullResponseHarness.run, .{&harness});
 
     const stream = try server.accept(io);
-    try handleConnection(io, stream, &scanner_ctx.scanner);
+    try handleConnection(std.testing.allocator, io, stream, &scanner_ctx.scanner);
     stream.close(io);
     thread.join();
 
@@ -1064,7 +1066,7 @@ test "handleConnection serves empty artifact file with zero content length" {
     const thread = try std.Thread.spawn(.{ .stack_size = 64 * 1024 }, FullResponseHarness.run, .{&harness});
 
     const stream = try server.accept(io);
-    try handleConnection(io, stream, &scanner_ctx.scanner);
+    try handleConnection(std.testing.allocator, io, stream, &scanner_ctx.scanner);
     stream.close(io);
     thread.join();
 
@@ -1108,7 +1110,7 @@ test "handleConnection refuses non-catalog HTML under root" {
     const thread = try std.Thread.spawn(.{ .stack_size = 64 * 1024 }, FullResponseHarness.run, .{&harness});
 
     const stream = try server.accept(io);
-    try handleConnection(io, stream, &scanner_ctx.scanner);
+    try handleConnection(std.testing.allocator, io, stream, &scanner_ctx.scanner);
     stream.close(io);
     thread.join();
 
@@ -1141,7 +1143,7 @@ test "handleConnection refuses non-HTML file under root" {
     const thread = try std.Thread.spawn(.{ .stack_size = 64 * 1024 }, FullResponseHarness.run, .{&harness});
 
     const stream = try server.accept(io);
-    try handleConnection(io, stream, &scanner_ctx.scanner);
+    try handleConnection(std.testing.allocator, io, stream, &scanner_ctx.scanner);
     stream.close(io);
     thread.join();
 
@@ -1174,7 +1176,7 @@ test "handleConnection refuses request for a directory under root" {
     const thread = try std.Thread.spawn(.{ .stack_size = 64 * 1024 }, FullResponseHarness.run, .{&harness});
 
     const stream = try server.accept(io);
-    try handleConnection(io, stream, &scanner_ctx.scanner);
+    try handleConnection(std.testing.allocator, io, stream, &scanner_ctx.scanner);
     stream.close(io);
     thread.join();
 
@@ -1224,7 +1226,7 @@ test "handleConnection refuses artifact replaced by outside-root symlink" {
     const thread = try std.Thread.spawn(.{ .stack_size = 64 * 1024 }, FullResponseHarness.run, .{&harness});
 
     const stream = try server.accept(io);
-    try handleConnection(io, stream, &scanner_ctx.scanner);
+    try handleConnection(std.testing.allocator, io, stream, &scanner_ctx.scanner);
     stream.close(io);
     thread.join();
 
@@ -1265,7 +1267,7 @@ test "handleConnection serves regenerated artifact at same relative path" {
     const thread = try std.Thread.spawn(.{ .stack_size = 64 * 1024 }, FullResponseHarness.run, .{&harness});
 
     const stream = try server.accept(io);
-    try handleConnection(io, stream, &scanner_ctx.scanner);
+    try handleConnection(std.testing.allocator, io, stream, &scanner_ctx.scanner);
     stream.close(io);
     thread.join();
 
@@ -1300,7 +1302,7 @@ test "handleConnection artifact errors omit the absolute root" {
     const thread = try std.Thread.spawn(.{ .stack_size = 64 * 1024 }, FullResponseHarness.run, .{&harness});
 
     const stream = try server.accept(io);
-    try handleConnection(io, stream, &scanner_ctx.scanner);
+    try handleConnection(std.testing.allocator, io, stream, &scanner_ctx.scanner);
     stream.close(io);
     thread.join();
 

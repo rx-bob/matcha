@@ -55,7 +55,7 @@ fn requestStatus(
     const thread = try std.Thread.spawn(.{ .stack_size = 64 * 1024 }, Harness.run, .{&harness});
 
     const stream = try server.accept(io);
-    try matcha.serve.handleConnection(io, stream, scanner);
+    try matcha.serve.handleConnection(std.testing.allocator, io, stream, scanner);
     stream.close(io);
     thread.join();
 

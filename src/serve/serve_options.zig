@@ -175,7 +175,7 @@ test "parseServeOptions accepts directory with defaults" {
         .err => unreachable,
     };
 
-    const home = path.expandHomePath(allocator, "~") catch unreachable;
+    const home = try path.expandHomePath(allocator, "~");
     defer allocator.free(home);
     try std.testing.expectEqualStrings(home ++ "/matcha", options.directory);
     try std.testing.expect(options.directory_set);
@@ -299,7 +299,7 @@ test "parseServeOptions expands home marker in directory" {
         .ok => |options| options,
         .err => unreachable,
     };
-    const home = path.expandHomePath(allocator, "~") catch unreachable;
+    const home = try path.expandHomePath(allocator, "~");
     defer allocator.free(home);
     try std.testing.expectEqualStrings(home ++ "/plans", options.directory);
 }

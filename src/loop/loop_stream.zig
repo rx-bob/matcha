@@ -1507,6 +1507,7 @@ fn renderPresenterForTest(mode: options.OutputMode) ![]u8 {
 const Capture = struct {
     allocator: std.mem.Allocator,
     events: std.ArrayList(CapturedEvent) = .empty,
+    failure: ?anyerror = null,
 
     const CapturedEvent = struct {
         kind: std.meta.Tag(NormalizedEvent),
@@ -1529,20 +1530,30 @@ const Capture = struct {
 
     fn handle(context: ?*anyopaque, event: NormalizedEvent) void {
         const self: *Capture = @ptrCast(@alignCast(context.?));
+        self.capture(event) catch |err| {
+            self.failure = err;
+        };
+    }
+
+    fn capture(self: *Capture, event: NormalizedEvent) !void {
         var captured: CapturedEvent = .{ .kind = std.meta.activeTag(event) };
+        errdefer {
+            if (captured.name) |value| self.allocator.free(value);
+            if (captured.text) |value| self.allocator.free(value);
+        }
         switch (event) {
-            .session_id => |id| captured.text = self.allocator.dupe(u8, id) catch unreachable,
+            .session_id => |id| captured.text = try self.allocator.dupe(u8, id),
             .thinking => {},
             .tool_call => |tool| {
-                captured.name = self.allocator.dupe(u8, tool.name) catch unreachable;
-                captured.text = self.allocator.dupe(u8, tool.detail) catch unreachable;
+                captured.name = try self.allocator.dupe(u8, tool.name);
+                captured.text = try self.allocator.dupe(u8, tool.detail);
             },
-            .assistant_text => |text| captured.text = self.allocator.dupe(u8, text) catch unreachable,
+            .assistant_text => |text| captured.text = try self.allocator.dupe(u8, text),
             .token_usage => |usage| captured.usage = usage,
-            .error_message => |text| captured.text = self.allocator.dupe(u8, text) catch unreachable,
+            .error_message => |text| captured.text = try self.allocator.dupe(u8, text),
             .ignored => {},
         }
-        self.events.append(self.allocator, captured) catch unreachable;
+        try self.events.append(self.allocator, captured);
     }
 
     fn count(self: *const Capture, kind: std.meta.Tag(NormalizedEvent)) usize {
