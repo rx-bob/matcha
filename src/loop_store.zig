@@ -37,6 +37,9 @@ pub const LoopState = struct {
     turns_completed: u32 = 0,
     /// Worker-session etiquette state; inactive for loops started without rules.
     etiquette_active: bool = false,
+    /// Rules have been discovered for this worker conversation. False in
+    /// historical state written before etiquette existed.
+    etiquette_initialized: bool = false,
     etiquette_interval: u32 = etiquette.default_reminder_every,
     etiquette_submissions: u32 = 0,
     tokens_used: u64 = 0,
@@ -292,6 +295,10 @@ test "store creates and round-trips every state field with atomic overwrite" {
         .objective = "line one\nline \"two\" \\ end",
         .worker_session_id = "sess-1",
         .turns_completed = 3,
+        .etiquette_active = true,
+        .etiquette_initialized = true,
+        .etiquette_interval = 2,
+        .etiquette_submissions = 3,
         .tokens_used = 456,
         .max_turns = 12,
         .token_budget = 900,
@@ -330,6 +337,10 @@ test "store creates and round-trips every state field with atomic overwrite" {
     try std.testing.expectEqualStrings(state.objective, loaded.value.objective);
     try std.testing.expectEqualStrings(state.worker_session_id.?, loaded.value.worker_session_id.?);
     try std.testing.expectEqual(state.turns_completed, loaded.value.turns_completed);
+    try std.testing.expectEqual(state.etiquette_active, loaded.value.etiquette_active);
+    try std.testing.expectEqual(state.etiquette_initialized, loaded.value.etiquette_initialized);
+    try std.testing.expectEqual(state.etiquette_interval, loaded.value.etiquette_interval);
+    try std.testing.expectEqual(state.etiquette_submissions, loaded.value.etiquette_submissions);
     try std.testing.expectEqual(state.tokens_used, loaded.value.tokens_used);
     try std.testing.expectEqual(state.max_turns, loaded.value.max_turns);
     try std.testing.expectEqual(state.token_budget, loaded.value.token_budget);
@@ -378,6 +389,10 @@ test "store reads legacy version one snapshots with historical shared execution 
     try std.testing.expect(legacy.value.verify_enabled);
     try std.testing.expect(!legacy.value.separate_verifier_settings);
     try std.testing.expectEqual(@as(u32, 0), legacy.value.turns_completed);
+    try std.testing.expect(!legacy.value.etiquette_active);
+    try std.testing.expect(!legacy.value.etiquette_initialized);
+    try std.testing.expectEqual(etiquette.default_reminder_every, legacy.value.etiquette_interval);
+    try std.testing.expectEqual(@as(u32, 0), legacy.value.etiquette_submissions);
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = "legacy-0001/state.json",
         .data = "{\"schema_version\":99,\"id\":\"legacy-0001\",\"backend\":\"codex\",\"cwd\":\"/\",\"objective\":\"x\",\"started_at_ms\":1,\"updated_at_ms\":2}",
