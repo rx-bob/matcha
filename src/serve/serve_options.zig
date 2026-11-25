@@ -1,7 +1,7 @@
 const std = @import("std");
 
-const errors = @import("errors.zig");
-const path = @import("path.zig");
+const errors = @import("../errors.zig");
+const path = @import("../path.zig");
 
 pub const default_host: []const u8 = "0.0.0.0";
 pub const default_port: u16 = 27004;
@@ -146,8 +146,6 @@ pub fn parseServeOptions(
         } };
     }
 
-    // No directory provided: return options without a resolved directory. The
-    // caller decides whether to prompt interactively or emit a usage error.
     return .{ .ok = .{
         .directory = "",
         .directory_set = false,

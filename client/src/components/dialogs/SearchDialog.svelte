@@ -72,13 +72,11 @@
     if (event.target === dialog) close()
   }
 
-  // Close before the delegated router handler navigates, so focus lands on the target.
   function onResultsClick(event: MouseEvent): void {
     if ((event.target as HTMLElement | null)?.closest(".search-result")) close()
   }
 </script>
 
-<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
 <dialog
   class="search-dialog"
   id="search-dialog"
@@ -100,7 +98,6 @@
     />
     <button id="close-search" aria-label="Close search" on:click={close}>esc</button>
   </div>
-  <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
   <div class="search-results" id="search-results" bind:this={results} on:click={onResultsClick}>
     {#if shown.length}
       {#each shown as item (item.kind + item.id)}

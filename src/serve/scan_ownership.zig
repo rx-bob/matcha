@@ -5,8 +5,6 @@ pub const ScanWarning = struct {
     reason: []const u8,
 };
 
-/// Move two ArrayLists into owned slices. If moving the second list fails,
-/// release the first slice that has already left its list.
 pub fn takeTwoSlices(
     allocator: std.mem.Allocator,
     first: anytype,
@@ -20,7 +18,6 @@ pub fn takeTwoSlices(
     return .{ .first = first_slice, .second = second_slice };
 }
 
-/// Duplicate a warning slice, rolling back the complete allocation on failure.
 pub fn duplicateWarnings(allocator: std.mem.Allocator, warnings: []const ScanWarning) ![]ScanWarning {
     const owned = try allocator.alloc(ScanWarning, warnings.len);
     var count: usize = 0;

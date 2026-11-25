@@ -55,7 +55,6 @@ pub const PreflightRequest = struct {
     diagnostics: ?*std.Io.Writer = null,
 };
 
-/// Injectable backend runner, matching the callback shape used by CLI runners.
 pub const BackendRunner = struct {
     context: *anyopaque,
     runTurnFn: *const fn (context: *anyopaque, request: TurnRequest) anyerror!TurnExecutionResult,
@@ -91,7 +90,6 @@ pub const RealBackendRunner = struct {
     }
 };
 
-/// Validate each enabled role before starting work; spawning still validates again.
 fn checkExecutable(request: PreflightRequest) !void {
     const command = request.config.backend_bin orelse @tagName(request.config.backend);
     if (command.len == 0 or std.mem.indexOfScalar(u8, command, 0) != null) return error.InvalidExecutable;
@@ -122,8 +120,6 @@ fn checkCandidate(request: PreflightRequest, candidate: []const u8) !void {
     try std.Io.Dir.cwd().access(request.io, resolved, .{ .execute = true });
 }
 
-/// Zig's spawn searches the parent PATH even with an explicit child environment.
-/// Try literal path candidates so the actual child PATH determines selection.
 fn spawnSelected(request: TurnRequest) !std.process.Child {
     const command = request.argv[0];
     if (std.mem.indexOfScalar(u8, command, '/') != null) return spawnCandidate(request, request.argv);
@@ -166,7 +162,6 @@ fn stopChild(id: std.process.Child.Id) void {
     _ = kill(@intCast(id), @intCast(@backingInt(std.posix.SIG.KILL)));
 }
 
-/// Spawn a backend, stream its stdout events, drain stderr concurrently, and return after wait.
 pub fn executeTurn(request: TurnRequest) anyerror!TurnExecutionResult {
     try writePromptFile(request);
 
@@ -198,8 +193,6 @@ pub fn executeTurn(request: TurnRequest) anyerror!TurnExecutionResult {
     var stderr_thread = try std.Thread.spawn(.{}, StderrDrain.run, .{&stderr_drain});
     var stdin_write = StdinWrite.init(request.io, stdin_file, request.prompt);
     var stdin_thread = std.Thread.spawn(.{}, StdinWrite.run, .{&stdin_write}) catch |err| {
-        // The stderr worker may be blocked on the child pipe. Kill the child
-        // before joining it so a failed second spawn cannot leak the thread.
         child.kill(request.io);
         stderr_thread.join();
         return err;
@@ -220,8 +213,6 @@ pub fn executeTurn(request: TurnRequest) anyerror!TurnExecutionResult {
 
     stdin_thread.join();
     stderr_thread.join();
-    // The worker threads closed these pipe handles, so prevent Child.wait from closing
-    // the same descriptors a second time during child cleanup.
     child.stdin = null;
     child.stderr = null;
     const term = try child.wait(request.io);
@@ -409,7 +400,6 @@ const StderrDrain = struct {
     }
 };
 
-/// Owns all strings in `items`; callers own the returned value and must deinit it.
 pub const Argv = struct {
     allocator: std.mem.Allocator,
     items: [][]const u8,
@@ -421,7 +411,6 @@ pub const Argv = struct {
     }
 };
 
-/// Owns a cloned environment map. Deinitializing it leaves the parent map intact.
 pub const ChildEnvironment = struct {
     map: std.process.Environ.Map,
 
@@ -442,8 +431,6 @@ pub const BackendOptions = struct {
     extra_args: []const []const u8 = &.{},
 };
 
-/// Capability evidence and callback restriction: LOOP_SANDBOX_CAPABILITIES.md.
-/// No vendor discovery runs during execution.
 pub fn validatePolicy(config: BackendOptions, diagnostic: ?*std.Io.Writer) !void {
     if (config.model) |model| {
         if (std.mem.indexOfScalar(u8, model, 0) != null) return error.InvalidModel;
@@ -532,8 +519,6 @@ fn conflictingNativePolicy(kind: BackendKind, args: []const []const u8) ?[]const
     return null;
 }
 
-/// Build argv for one backend invocation. A null session ID starts a fresh session.
-/// `prompt_file` is used by Droid; Codex and Agy consume the prompt through stdin.
 pub fn buildArgv(
     allocator: std.mem.Allocator,
     config: BackendOptions,
@@ -635,9 +620,6 @@ fn buildDroid(builder: *ArgvBuilder, config: BackendOptions, session_id: ?[]cons
 
 fn buildAgy(builder: *ArgvBuilder, config: BackendOptions, loop_dir: []const u8, session_id: ?[]const u8) !void {
     try builder.add(config.backend_bin orelse "agy");
-    // The prompt arrives on stdin, which selects print mode. Passing `-p`
-    // without an attached value makes 1.5.17 consume the next flag as its
-    // prompt, so the loop relies on piped stdin instead.
     if (config.yolo) {
         try builder.add("--dangerously-skip-permissions");
     } else if (config.sandbox == null) {
@@ -665,7 +647,6 @@ fn buildAgy(builder: *ArgvBuilder, config: BackendOptions, loop_dir: []const u8,
     try builder.add("stream-json");
 }
 
-/// Clone the parent environment and inject the loop ID and current binary directory in PATH.
 pub fn buildChildEnvironment(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -731,7 +712,6 @@ fn buildChildEnvironmentWithSettings(
     return .{ .map = map };
 }
 
-/// Human-readable attach command for a native interactive backend session.
 pub fn formatNativeResumeCommand(allocator: std.mem.Allocator, backend: BackendKind, backend_bin: ?[]const u8, session_id: []const u8) ![]u8 {
     const command = try quoteShellWord(allocator, backend_bin orelse @tagName(backend));
     defer allocator.free(command);
@@ -1217,7 +1197,6 @@ test "custom wrapper launches literally through effective child PATH and reports
         try std.testing.expect(std.mem.startsWith(u8, recorded, binary));
         try std.testing.expect(std.mem.indexOf(u8, recorded, "\nexec\n") != null);
     }
-    // Resolve relative child PATH entries after changing to the saved worker cwd.
     try tmp.dir.createDir(io, "saved-cwd", .default_dir);
     const saved_cwd = try std.fs.path.join(a, &.{ dir, "saved-cwd" });
     defer a.free(saved_cwd);
@@ -1234,7 +1213,6 @@ test "custom wrapper launches literally through effective child PATH and reports
     defer a.free(relative_prefix);
     try std.testing.expect(std.mem.startsWith(u8, relative_record, relative_prefix));
     try std.testing.expect(std.mem.indexOf(u8, relative_record, "\nresume\n--json\nsaved-session\n") != null);
-    // A changed PATH must be consulted on the next invocation, with no cached fallback.
     try env.put("PATH", "/bin:/usr/bin");
     try std.testing.expectError(error.BackendNotFound, executeTurn(relative_request));
     try tmp.dir.writeFile(io, .{ .sub_path = "not executable", .data = "#!/bin/sh\nexit 0\n" });
@@ -1243,7 +1221,6 @@ test "custom wrapper launches literally through effective child PATH and reports
     const denied_argv = [_][]const u8{denied};
     try std.testing.expectError(error.AccessDenied, executeTurn(.{ .allocator = a, .io = io, .backend = .codex, .argv = &denied_argv, .environ_map = &env, .loop_id = "fixture", .loop_dir = dir, .prompt = "prompt", .diagnostics = &diag.writer }));
     try std.testing.expect(std.mem.indexOf(u8, diag.written(), denied) != null);
-    // Parent PATH contains sh, but child PATH deliberately does not. Never fall back.
     try env.put("PATH", dir);
     const missing_argv = [_][]const u8{"sh"};
     try std.testing.expectError(error.BackendNotFound, executeTurn(.{ .allocator = a, .io = io, .backend = .codex, .argv = &missing_argv, .environ_map = &env, .loop_id = "fixture", .loop_dir = dir, .prompt = "prompt", .diagnostics = &diag.writer }));

@@ -1,5 +1,5 @@
 const std = @import("std");
-const assets = @import("assets.zig");
+const assets = @import("../render/assets.zig");
 
 pub const PromptContext = struct {
     objective: []const u8,
@@ -14,7 +14,6 @@ pub const PromptContext = struct {
     last_blocker_summary: ?[]const u8 = null,
     last_verifier_feedback: ?[]const u8 = null,
     worker_completion_summary: ?[]const u8 = null,
-    /// Literal project etiquette block appended after the rendered prompt.
     etiquette: ?[]const u8 = null,
 };
 
@@ -131,7 +130,6 @@ pub fn renderPrompt(allocator: std.mem.Allocator, kind: PromptKind, context: Pro
     try collectTemplateSegments(template, active_replacements, &segments, &segment_count, &output_len);
     if (context.etiquette) |etiquette_text| {
         if (etiquette_text.len > 0) {
-            // Appended as literal text after the single-pass template render.
             try appendSegment(&segments, &segment_count, &output_len, "\n");
             try appendSegment(&segments, &segment_count, &output_len, etiquette_text);
         }

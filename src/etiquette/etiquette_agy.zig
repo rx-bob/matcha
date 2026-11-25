@@ -3,19 +3,15 @@ const std = @import("std");
 const etiquette = @import("etiquette.zig");
 const etiquette_hooks = @import("etiquette_hooks.zig");
 
-/// Maximum hook event bytes read from stdin.
 pub const max_event_bytes: usize = etiquette_hooks.max_event_bytes;
 
 pub const StartupInterval = etiquette_hooks.StartupInterval;
 pub const HandleOptions = etiquette_hooks.HandleOptions;
 
-/// Maximum transcript bytes inspected by a single scan.
 pub const max_scan_bytes: usize = 1024 * 1024;
 
-/// Maximum length of one transcript JSONL record.
 pub const max_line_bytes: usize = 1024 * 1024;
 
-/// Evidence recorded against Antigravity CLI 1.5.17 (`agy --version`).
 pub const observed_cli_version = "1.5.17";
 
 pub const EventKind = enum {
@@ -28,7 +24,6 @@ pub const EventKind = enum {
     unknown,
 };
 
-/// Hook payload fields observed on stdin. Antigravity CLI uses camelCase.
 pub const Event = struct {
     conversationId: ?[]const u8 = null,
     hookEventName: ?[]const u8 = null,
@@ -65,17 +60,12 @@ pub fn kindFromName(name: ?[]const u8) EventKind {
     return .unknown;
 }
 
-/// Map the subcommand registered in `~/.gemini/config/hooks.json` to an event
-/// kind. The registered command identifies the event when a payload omits
-/// `hookEventName`; it also lets one executable serve several events.
 pub fn kindFromCommandName(name: []const u8) ?EventKind {
     if (std.mem.eql(u8, name, "session-start")) return .session_start;
     if (std.mem.eql(u8, name, "pre-invocation")) return .pre_invocation;
     return null;
 }
 
-/// Documented Antigravity CLI injection envelope. Only `systemMessage` steps
-/// are emitted; `ephemeralMessage` is deprecated upstream.
 pub const SystemMessage = struct {
     systemMessage: []const u8,
 };
@@ -88,15 +78,12 @@ pub const InjectOutput = struct {
     injectSteps: []const InjectStep,
 };
 
-/// Serialize literal instruction text as the documented `injectSteps` object.
 pub fn injectStepsAlloc(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
     return std.json.Stringify.valueAlloc(allocator, InjectOutput{
         .injectSteps = &.{.{ .systemMessage = .{ .systemMessage = text } }},
     }, .{});
 }
 
-/// Neutral response. Antigravity CLI expects an object, so this is `{}` rather
-/// than empty stdout.
 pub fn neutralAlloc(allocator: std.mem.Allocator) ![]u8 {
     return allocator.dupe(u8, "{}");
 }
@@ -116,12 +103,6 @@ pub fn parseEvent(allocator: std.mem.Allocator, bytes: []const u8) EventParseErr
     return parsed;
 }
 
-/// Cursor persisted per conversation. `offset` is the byte position directly
-/// after the last fully parsed transcript line; `records` counts complete
-/// records this cursor has scanned and is only a fallback for records without
-/// `step_index`; `user_inputs` counts `USER_EXPLICIT`/`USER_INPUT` records
-/// consumed so far. `discarding_long_line` skips the remainder of an oversized
-/// record without buffering it.
 pub const Cursor = struct {
     offset: u64 = 0,
     records: u64 = 0,
@@ -148,14 +129,6 @@ pub const TranscriptUpdate = struct {
     }
 };
 
-/// Scan only bytes appended past `cursor.offset`. Incomplete final lines are
-/// left for the next scan. `first_relevant_record` is the zero-based transcript
-/// record index where the current user turn starts, normally
-/// `initialNumSteps - 1`. Older records are counted for bookkeeping but never
-/// reported as a new submission, so a fresh cursor on a resumed conversation
-/// does not replay its history. A truncation or rotation resets the cursor and
-/// re-baselines without reporting a new submission. Oversized records are
-/// discarded up to their newline so turn detection recovers.
 pub fn scanTranscript(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -188,7 +161,6 @@ pub fn scanTranscript(
     var active = cursor;
     var truncated = false;
     if (stat.size < active.offset) {
-        // Rotation or truncation: reconcile from the beginning of the new file.
         active = .{};
         truncated = true;
     }
@@ -232,8 +204,6 @@ pub fn scanTranscript(
         const newline = std.mem.indexOfScalarPos(u8, bytes, consumed, '\n') orelse {
             const partial_len = bytes.len - consumed;
             if (partial_len >= max_line_bytes) {
-                // The record already exceeds the maximum accepted line size.
-                // Drop what is buffered and keep skipping to its newline.
                 report(diagnostics, "agy etiquette: transcript record exceeds {d} bytes at {s}:{d}\n", .{
                     max_line_bytes,
                     transcript_path,
@@ -263,7 +233,6 @@ pub fn scanTranscript(
     active.offset +|= consumed;
     active.records +|= records_added;
     if (truncated) {
-        // Recount only what the new file currently contains.
         active.user_inputs = total_users;
         turn_users = 0;
     } else {
@@ -282,9 +251,6 @@ const RecordInfo = struct {
     is_user_input: bool = false,
 };
 
-/// Parse the fields that identify a user turn. Returns null for a malformed
-/// line after reporting it. `step_index` is authoritative; the positional
-/// fallback only covers records that omit it.
 fn readRecord(allocator: std.mem.Allocator, line: []const u8, diagnostics: ?*std.Io.Writer) std.mem.Allocator.Error!?RecordInfo {
     const Record = struct {
         step_index: ?u64 = null,
@@ -329,15 +295,6 @@ pub const CwdResolution = union(enum) {
     }
 };
 
-/// Resolve the agent's launch cwd from the hook payload.
-///
-/// Observed on 1.5.17: `cwd` is the active workspace, `workspacePaths` is
-/// sorted, and the hook process itself runs from the directory containing
-/// `hooks.json` (for example `<project>/.agents`). With two or more mounts the
-/// payload carries no verified launch-directory signal, so it is declined
-/// rather than combining rules from unrelated workspaces. A duplicated single
-/// mount resolves as one; aliased paths (for example `/tmp` and
-/// `/private/tmp`) compare through the filesystem when possible.
 pub fn resolveAgentCwd(io: std.Io, event: Event) CwdResolution {
     const workspaces = event.workspacePathList();
     if (workspaces.len == 0)
@@ -400,9 +357,6 @@ pub const Observation = struct {
     }
 };
 
-/// Observe one parsed hook event. Only `PreInvocation` advances the transcript
-/// cursor; startup and other lifecycle events carry no submission decision.
-/// The returned slices borrow from `event`, so it must outlive the observation.
 pub fn observeEvent(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -413,9 +367,6 @@ pub fn observeEvent(
     return observeEventKind(allocator, io, event, event.kind(), cursor, diagnostics);
 }
 
-/// Like `observeEvent`, but with the event kind supplied by the registered hook
-/// command. Antigravity CLI includes `hookEventName` in 1.5.17; this keeps the
-/// adapter usable if a supported version omits it.
 pub fn observeEventKind(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -445,12 +396,6 @@ pub fn observeEventKind(
     };
 }
 
-/// Decode one Antigravity CLI event and write its documented JSON response.
-///
-/// `kind` comes from the registered hook command and is authoritative when
-/// known; the payload's `hookEventName` is the fallback. Managed Matcha
-/// children and lifecycle events other than startup and pre-invocation emit
-/// `{}` immediately. Diagnostics go to stderr, never into the response.
 pub fn handle(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -585,7 +530,6 @@ fn handlePreInvocation(
             return;
         },
     } orelse {
-        // The session never opted in, or startup declined its workspace.
         try writeNeutral(allocator, stdout);
         return;
     };
@@ -1084,7 +1028,7 @@ const CaseState = struct {
 test "replays the sanitized 1.5.17 agy hook and transcript fixture" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
-    const fixture = try std.Io.Dir.cwd().readFileAlloc(io, "tests/fixtures/etiquette/agy.jsonl", allocator, .limited(2 * 1024 * 1024));
+    const fixture = try std.Io.Dir.cwd().readFileAlloc(io, "test/etiquette/agy.jsonl", allocator, .limited(2 * 1024 * 1024));
     defer allocator.free(fixture);
 
     var tmp = std.testing.tmpDir(.{});
@@ -1277,7 +1221,6 @@ test "managed child and unrelated lifecycle events stay neutral" {
     var stderr: std.Io.Writer.Allocating = .init(a);
     defer stderr.deinit();
 
-    // The managed child yields before parsing, so even malformed input is neutral.
     try handle(a, io, &managed, options, .session_start, "{", &stdout.writer, &stderr.writer);
     try std.testing.expectEqualStrings("{}\n", stdout.written());
     try std.testing.expectEqual(@as(usize, 0), stderr.written().len);
@@ -1344,7 +1287,6 @@ test "agy startup and pre-invocation deliver through the handler" {
     try std.testing.expect(std.mem.indexOf(u8, stdout.written(), "\"injectSteps\"") != null);
     try std.testing.expectEqual(@as(usize, 0), stderr.written().len);
 
-    // A repeated startup keeps a single activation and emits nothing.
     const before_repeat = stdout.written().len;
     try handle(a, io, &environment, options, .session_start, startup, &stdout.writer, &stderr.writer);
     try std.testing.expectEqualStrings("{}\n", stdout.written()[before_repeat..]);
@@ -1365,7 +1307,6 @@ test "agy startup and pre-invocation deliver through the handler" {
     try handle(a, io, &environment, options, .pre_invocation, first_turn, &stdout.writer, &stderr.writer);
     try std.testing.expectEqualStrings("{}\n", stdout.written()[before_first..]);
 
-    // A tool-only invocation in the same user turn stays neutral.
     try tmp.dir.writeFile(io, .{
         .sub_path = "project/transcript.jsonl",
         .data =
@@ -1382,7 +1323,6 @@ test "agy startup and pre-invocation deliver through the handler" {
     try handle(a, io, &environment, options, .pre_invocation, tool_turn, &stdout.writer, &stderr.writer);
     try std.testing.expectEqualStrings("{}\n", stdout.written()[before_tool..]);
 
-    // Submissions two and three at interval two: only the third carries a reminder.
     const second_turn = try std.fmt.allocPrint(a,
         \\{{"conversationId":"conversation-delivery","hookEventName":"PreInvocation","cwd":"{s}","workspacePaths":["{s}"],"transcriptPath":"{s}","invocationNum":2,"initialNumSteps":3}}
     , .{ project, project, transcript });
@@ -1422,7 +1362,6 @@ test "agy startup and pre-invocation deliver through the handler" {
     try std.testing.expect(std.mem.indexOf(u8, third_output, etiquette.reminder_sentence) != null);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, third_output, etiquette.reminder_sentence));
 
-    // Replaying the same invocation never emits twice.
     const before_replay = stdout.written().len;
     try handle(a, io, &environment, options, .pre_invocation, third_turn, &stdout.writer, &stderr.writer);
     try std.testing.expectEqualStrings("{}\n", stdout.written()[before_replay..]);

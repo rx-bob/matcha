@@ -9,16 +9,13 @@ const SPOTLIGHT_MS = 1900
 export interface RouterHost {
   plan: Plan
   getView(): string
-  /** Switches the visible workspace view and resolves once the DOM reflects it. */
   setView(view: ViewId): Promise<void>
-  /** Closes transient chrome (mobile navigation drawer, export menu) before navigating. */
   dismissChrome(): void
 }
 
 export interface Router {
   route(hash?: string, focus?: boolean): Promise<void>
   go(hash: string): void
-  /** Resets a story hash back to the current view after the user dismissed the dialog. */
   onStoryDismissed(): void
   start(): () => void
 }

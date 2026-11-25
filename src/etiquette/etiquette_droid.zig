@@ -3,7 +3,6 @@ const std = @import("std");
 const etiquette = @import("etiquette.zig");
 const etiquette_hooks = @import("etiquette_hooks.zig");
 
-/// Maximum hook event bytes read from stdin.
 pub const max_event_bytes = etiquette_hooks.max_event_bytes;
 
 pub const StartupInterval = etiquette_hooks.StartupInterval;
@@ -17,7 +16,6 @@ pub const EventKind = enum {
     unknown,
 };
 
-/// Droid hook payload fields. Droid uses snake_case names.
 pub const Event = struct {
     session_id: ?[]const u8 = null,
     transcript_path: ?[]const u8 = null,
@@ -66,8 +64,6 @@ fn sourceFromName(name: []const u8) ?Source {
     return null;
 }
 
-/// Decode one Droid event and write only the Droid JSON response on stdout.
-/// Diagnostics go to stderr; neutral events produce no stdout at all.
 pub fn handle(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -153,8 +149,6 @@ fn turnIdAlloc(
         return try allocator.dupe(u8, message_id);
     }
 
-    // Droid may omit message_id. Every submit callback is then a distinct
-    // turn, including consecutive callbacks with identical prompt text.
     var random_bytes: [8]u8 = undefined;
     io.random(&random_bytes);
     const random_value = std.mem.readInt(u64, &random_bytes, .big);
@@ -245,19 +239,14 @@ fn handleSessionStart(
                 try emitExistingBlock(allocator, io, cwd, stdout, stderr);
                 return;
             }
-            // A concurrent activation may have won after the first check.
             if (present_after) return;
             try startAndEmit(allocator, io, environment, options, session_id, cwd, stdout, stderr);
         },
         .resumed => {
-            // Resume keeps the existing conversation position and does not
-            // duplicate rules that are already in context.
             if (present_before or inherited or present_after) return;
             try startAndEmit(allocator, io, environment, options, session_id, cwd, stdout, stderr);
         },
         .compact => {
-            // Compaction replaces detailed context, so attach the rules again
-            // while preserving the pinned interval and submission position.
             if (present_after) {
                 try emitExistingBlock(allocator, io, cwd, stdout, stderr);
                 return;
@@ -622,13 +611,13 @@ test "Droid replacement and child identities keep independent counters" {
 test "parses versioned Droid UserPromptSubmit fixtures with and without message_id" {
     const a = std.testing.allocator;
 
-    var with_id = try parseEvent(a, @embedFile("../tests/fixtures/etiquette/droid_user_prompt_submit_v1.json"));
+    var with_id = try parseEvent(a, @embedFile("../../test/etiquette/droid_user_prompt_submit_v1.json"));
     defer with_id.deinit();
     try std.testing.expectEqual(EventKind.user_prompt_submit, with_id.value.kind());
     try std.testing.expectEqualStrings("message-6", with_id.value.message_id.?);
     try std.testing.expectEqualStrings("repeat this prompt", with_id.value.prompt.?);
 
-    var without_id = try parseEvent(a, @embedFile("../tests/fixtures/etiquette/droid_user_prompt_submit_no_id_v1.json"));
+    var without_id = try parseEvent(a, @embedFile("../../test/etiquette/droid_user_prompt_submit_no_id_v1.json"));
     defer without_id.deinit();
     try std.testing.expectEqual(EventKind.user_prompt_submit, without_id.value.kind());
     try std.testing.expect(without_id.value.message_id == null);

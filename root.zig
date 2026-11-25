@@ -30,14 +30,14 @@ pub const loop_stream = root.loop_stream;
 pub const version = root.version;
 
 test "loop runtime declarations are included" {
-    std.testing.refAllDecls(@import("src/loop.zig"));
+    std.testing.refAllDecls(@import("src/loop/loop.zig"));
 }
 
 test "native etiquette hooks are included" {
-    std.testing.refAllDecls(@import("src/etiquette_hooks.zig"));
-    std.testing.refAllDecls(@import("src/etiquette_codex.zig"));
-    std.testing.refAllDecls(@import("src/etiquette_droid.zig"));
-    std.testing.refAllDecls(@import("src/etiquette_install.zig"));
+    std.testing.refAllDecls(@import("src/etiquette/etiquette_hooks.zig"));
+    std.testing.refAllDecls(@import("src/etiquette/etiquette_codex.zig"));
+    std.testing.refAllDecls(@import("src/etiquette/etiquette_droid.zig"));
+    std.testing.refAllDecls(@import("src/etiquette/etiquette_install.zig"));
 }
 
 test "CLI loop declarations are included when enabled" {

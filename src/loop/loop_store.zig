@@ -1,6 +1,6 @@
 const std = @import("std");
-const etiquette = @import("etiquette.zig");
-const path = @import("path.zig");
+const etiquette = @import("../etiquette/etiquette.zig");
+const path = @import("../path.zig");
 const options = @import("loop_options.zig");
 
 pub const LoopStatus = enum { active, verifying, complete, paused, blocked, budget_limited };
@@ -8,8 +8,6 @@ pub const LoopStatus = enum { active, verifying, complete, paused, blocked, budg
 pub const max_blocked_strikes: u8 = 50;
 
 pub const LoopState = struct {
-    // Version 1 is the original persisted shape. New loops write version 2;
-    // optional fields retain defaults so historical state remains readable.
     schema_version: u32 = 1,
     id: []const u8,
     status: LoopStatus = .active,
@@ -18,7 +16,6 @@ pub const LoopState = struct {
     verifier_backend: ?options.BackendKind = null,
     verifier_override_present: bool = false,
     verifier_options: options.VerifierOptions = .{},
-    // Missing in old state: retain historical shared model and arguments.
     separate_verifier_settings: bool = false,
     verify_enabled: bool = true,
     model: ?[]const u8 = null,
@@ -35,10 +32,7 @@ pub const LoopState = struct {
     objective: []const u8,
     worker_session_id: ?[]const u8 = null,
     turns_completed: u32 = 0,
-    /// Worker-session etiquette state; inactive for loops started without rules.
     etiquette_active: bool = false,
-    /// Rules have been discovered for this worker conversation. False in
-    /// historical state written before etiquette existed.
     etiquette_initialized: bool = false,
     etiquette_interval: u32 = etiquette.default_reminder_every,
     etiquette_submissions: u32 = 0,
@@ -496,7 +490,6 @@ test "failed candidate saves leave durable snapshot readable and release allocat
         if (succeeded and !failing.has_induced_failure) break;
     }
     try std.testing.expect(succeeded);
-    // Force failure opening the candidate file after reading the durable state.
     try tmp.dir.createDir(std.testing.io, "durable-0001/state.json.tmp", .default_dir);
     if (store.saveState(candidate)) |_| return error.ExpectedCandidateSaveFailure else |_| {}
     var durable = try store.loadState(initial.id);

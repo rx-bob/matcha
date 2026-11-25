@@ -704,7 +704,6 @@ pub const Presenter = struct {
                 }
             }
         }
-        // Status symbols such as » and ∞ occupy one column despite their UTF-8 length.
         var shown_bytes: usize = 0;
         var shown_columns: usize = 0;
         while (shown_bytes < line.len and shown_columns < columns) : (shown_columns += 1) {
@@ -809,7 +808,6 @@ fn historyRows(allocator: std.mem.Allocator, text: []const u8, width: usize) !st
     var lines = std.mem.splitScalar(u8, text, '\n');
     var consumed: usize = 0;
     while (lines.next()) |line| {
-        // A trailing newline ends the last row; it does not add a blank row.
         if (line.len == 0 and consumed == text.len) break;
         consumed += line.len + 1;
         if (line.len == 0) try rows.append(allocator, line);
@@ -863,7 +861,6 @@ fn isCommand(name: []const u8) bool {
     return false;
 }
 
-/// Strips a shell launcher such as `/bin/zsh -lc "cmd"` so only `cmd` is displayed.
 fn stripShellWrapper(text: []const u8) []const u8 {
     const trimmed = std.mem.trim(u8, text, " \t\r\n");
     const space = std.mem.indexOfScalar(u8, trimmed, ' ') orelse return trimmed;
@@ -934,9 +931,6 @@ fn utf8Columns(text: []const u8) usize {
     return count;
 }
 
-/// Consumes JSONL one line at a time. Callback string slices are valid only until
-/// the callback returns; copy them if they must outlive this event. Accumulator
-/// strings are owned by `allocator` and remain valid until `deinit`.
 pub fn readStream(
     allocator: std.mem.Allocator,
     reader: *std.Io.Reader,
@@ -1692,7 +1686,6 @@ test "command groups retain only three executions and preserve older groups" {
     for ([_][]const u8{ "cmd-a", "cmd-b", "cmd-c", "cmd-d" }) |command| {
         try presenter.handleEvent(.{ .tool_call = .{ .name = "command_execution", .detail = command, .id = command } });
     }
-    // A completion notification for the same command must not consume another slot.
     try presenter.handleEvent(.{ .tool_call = .{ .name = "command_execution", .detail = "cmd-d", .id = "cmd-d" } });
     try std.testing.expectEqual(@as(usize, 3), presenter.command_count);
     try std.testing.expectEqual(TextStyle.command_old, presenter.style_spans.items[presenter.command_spans[0]].style);

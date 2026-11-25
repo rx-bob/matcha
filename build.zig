@@ -105,7 +105,7 @@ pub fn build(b: *std.Build) void {
 
     const serve_http_tests = b.addTest(.{
         .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/serve_http_test.zig"),
+            .root_source_file = b.path("test/serve/serve_http_test.zig"),
             .target = target,
             .optimize = optimize,
             .link_libc = true,
@@ -125,7 +125,7 @@ pub fn build(b: *std.Build) void {
 
     const ownership_tests = b.addTest(.{
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/scan_ownership.zig"),
+            .root_source_file = b.path("src/serve/scan_ownership.zig"),
             .target = target,
             .optimize = optimize,
             .link_libc = true,
@@ -135,7 +135,7 @@ pub fn build(b: *std.Build) void {
 
     const toon_tests = b.addTest(.{
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/render_toon.zig"),
+            .root_source_file = b.path("src/render/render_toon.zig"),
             .target = target,
             .optimize = optimize,
             .link_libc = true,
@@ -145,7 +145,7 @@ pub fn build(b: *std.Build) void {
 
     const workflow_tests = b.addTest(.{
         .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/cli_workflow_test.zig"),
+            .root_source_file = b.path("test/loop/cli_workflow_test.zig"),
             .target = target,
             .optimize = optimize,
             .link_libc = true,
@@ -167,53 +167,20 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_toon_tests.step);
     test_step.dependOn(&run_workflow_tests.step);
 
-    const leak_sensitive_test_roots = .{
-        "src/loop_backend.zig",
-        "src/loop_log.zig",
-        "src/loop_stream.zig",
-        "src/loop_store.zig",
-        "src/loop_options.zig",
-        "src/loop_config.zig",
-        "src/loop_models.zig",
-        "src/loop_summary.zig",
-        "src/path.zig",
-        "src/serve_routes.zig",
-    };
-    inline for (leak_sensitive_test_roots) |source| {
-        const module_tests_for_source = b.addTest(.{
-            .root_module = b.createModule(.{
-                .root_source_file = b.path(source),
-                .target = target,
-                .optimize = optimize,
-                .link_libc = true,
-            }),
-        });
-        const run_module_tests_for_source = b.addRunArtifact(module_tests_for_source);
-        test_step.dependOn(&run_module_tests_for_source.step);
-    }
-
-    // The agy adapter and the installer carry their own fixture, handler and
-    // merge tests. Compile each root directly so `zig build test` runs them.
-    const etiquette_test_roots = .{
-        "src/etiquette_agy.zig",
-        "src/etiquette_install.zig",
-    };
-    inline for (etiquette_test_roots) |source| {
-        const etiquette_tests = b.addTest(.{
-            .root_module = b.createModule(.{
-                .root_source_file = b.path(source),
-                .target = target,
-                .optimize = optimize,
-                .link_libc = true,
-            }),
-        });
-        const run_etiquette_tests = b.addRunArtifact(etiquette_tests);
-        test_step.dependOn(&run_etiquette_tests.step);
-    }
+    const grouped_module_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/test_roots.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    const run_grouped_module_tests = b.addRunArtifact(grouped_module_tests);
+    test_step.dependOn(&run_grouped_module_tests.step);
 
     const leak_audit_tests = b.addTest(.{
         .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/leak_audit_test.zig"),
+            .root_source_file = b.path("test/leak_audit_test.zig"),
             .target = target,
             .optimize = optimize,
             .link_libc = true,

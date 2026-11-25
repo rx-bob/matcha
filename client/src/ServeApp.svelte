@@ -26,11 +26,9 @@
   let lastRefreshed: Date | null = null
   let refreshError = false
 
-  // Search + filter state, preserved across refreshes.
   let searchInput = ""
   let typeFilter: TypeFilter = "all"
 
-  // Polling control.
   let pollTimer: ReturnType<typeof setTimeout> | null = null
   let inFlight = false
   let destroyed = false
@@ -63,15 +61,12 @@
           state = "error"
           errorMessage = `Server returned ${response.status} ${response.statusText}`.trim()
         } else {
-          // Recoverable: keep previous catalog, surface restrained error.
           refreshError = true
         }
         return
       }
       const json: unknown = await response.json()
       const newCatalog = parseCatalog(json)
-      // Replace the displayed model only after a successful response, and
-      // avoid rerender churn when the payload is unchanged.
       if (lastCatalog === null || !catalogsEqual(lastCatalog, newCatalog)) {
         projects = toProjectDisplays(newCatalog)
         warningCount = newCatalog.warnings.length
@@ -99,7 +94,6 @@
     if (document.hidden) {
       clearPollTimer()
     } else {
-      // Refresh immediately on returning to the tab, then resume polling.
       void refreshCatalog()
     }
   }

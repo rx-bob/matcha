@@ -109,7 +109,6 @@
       download(`${filenameBase}-plan.json`, JSON.stringify(plan, null, 2), "application/json")
     } else if (type === "html") {
       const clone = document.documentElement.cloneNode(true) as HTMLElement
-      // Remount from the embedded payload so exported pages start with clean UI state.
       clone.querySelector("#plan-root")?.replaceChildren()
       const cloneBody = clone.querySelector("body")
       if (cloneBody) {
@@ -264,7 +263,6 @@
 
 <SvgSprite />
 
-<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <aside
   class="sidebar"
   id="sidebar"

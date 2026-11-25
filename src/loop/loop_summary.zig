@@ -1,8 +1,6 @@
 const std = @import("std");
 const store = @import("loop_store.zig");
 
-/// Use the worker's cumulative report; verifier-only replies often describe checks
-/// without describing the implementation. Never treat an error diagnostic as work.
 pub fn render(allocator: std.mem.Allocator, state: store.LoopState, history: []const u8) ![]u8 {
     var selected: ?[]u8 = null;
     defer if (selected) |value| allocator.free(value);
@@ -31,7 +29,6 @@ fn brief(allocator: std.mem.Allocator, report: []const u8) ![]u8 {
             break;
         }
         if (count > 0) try output.append(allocator, ' ');
-        // Keep terminal escape/control bytes out of the final report.
         for (word) |byte| try output.append(allocator, if (byte < 32 or byte == 127) ' ' else byte);
         count += 1;
     }

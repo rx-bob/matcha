@@ -1,6 +1,6 @@
 const std = @import("std");
-const errors = @import("errors.zig");
-const etiquette = @import("etiquette.zig");
+const errors = @import("../errors.zig");
+const etiquette = @import("../etiquette/etiquette.zig");
 
 pub const BackendKind = enum { codex, droid, agy };
 pub const SandboxPolicy = enum { @"read-only", @"workspace-write", @"danger-full-access", @"backend-default" };
@@ -47,11 +47,9 @@ pub const RunOptions = struct {
     config_path: ?[]const u8 = null,
     log_dir: ?[]const u8 = null,
     extra_backend_args: []const []const u8 = &.{},
-    /// Sampled from user-level etiquette.reminder_every when a session activates.
     etiquette_reminder_every: u32 = etiquette.default_reminder_every,
 };
 
-/// Only for a successful parser result; runtime/resolved options have other owners.
 pub fn deinitParsedRun(allocator: std.mem.Allocator, run: RunOptions) void {
     allocator.free(run.prompt);
     allocator.free(run.verifier_options.args);

@@ -3,7 +3,6 @@ const std = @import("std");
 const etiquette = @import("etiquette.zig");
 const etiquette_hooks = @import("etiquette_hooks.zig");
 
-/// Maximum hook event bytes read from stdin.
 pub const max_event_bytes = etiquette_hooks.max_event_bytes;
 
 pub const StartupInterval = etiquette_hooks.StartupInterval;
@@ -17,7 +16,6 @@ pub const EventKind = enum {
     unknown,
 };
 
-/// Codex hook payload fields. Codex uses snake_case names.
 pub const Event = struct {
     session_id: ?[]const u8 = null,
     transcript_path: ?[]const u8 = null,
@@ -58,9 +56,6 @@ pub fn contextAlloc(allocator: std.mem.Allocator, block: []const u8) ![]u8 {
     return contextAllocFor(allocator, "SessionStart", block);
 }
 
-/// Decode one Codex event, activate startup context once, count distinct user
-/// prompts, and write only the Codex JSON response on stdout. Diagnostics go
-/// to stderr; neutral events produce no stdout at all.
 pub fn handle(
     allocator: std.mem.Allocator,
     io: std.Io,

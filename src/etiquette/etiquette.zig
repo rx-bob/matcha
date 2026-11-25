@@ -2,19 +2,12 @@ const std = @import("std");
 
 pub const directory_name = "etiquette";
 
-/// Default number of user submissions between reminders.
 pub const default_reminder_every: u32 = 5;
 
-/// One-line reminder appended to a worker continuation.
 pub const reminder_sentence = "Continue following all project rules in etiquette/ for this session.";
 
-/// Which etiquette text, if any, belongs on the incoming submission.
 pub const Delivery = enum { startup, reminder, none };
 
-/// Decide delivery from the number of submissions already admitted in the
-/// session. Zero is the first submission and receives the startup block. After
-/// that, a reminder is due on submissions whose prior count is a multiple of
-/// the interval: N, 2N, and so on.
 pub fn deliveryFor(prior_submissions: u32, reminder_every: u32) Delivery {
     if (prior_submissions == 0) return .startup;
     const every = if (reminder_every == 0) default_reminder_every else reminder_every;
@@ -22,13 +15,10 @@ pub fn deliveryFor(prior_submissions: u32, reminder_every: u32) Delivery {
     return .none;
 }
 
-/// Maximum number of Markdown files inlined into a single prompt.
 pub const max_inline_files: usize = 64;
 
-/// Maximum total size of Markdown inlined into a single prompt.
 pub const max_inline_bytes: u64 = 64 * 1024;
 
-/// Bound on directory entries inspected by one load.
 const max_scanned_entries: usize = 4096;
 
 const startup_sentence = "Follow all project etiquette below throughout this session.";
@@ -40,12 +30,6 @@ const Candidate = struct {
     unreadable: bool = false,
 };
 
-/// Read the project etiquette rules for an explicit agent working directory.
-///
-/// Returns an owned block of literal prompt text, or null when the directory is
-/// absent or holds no eligible Markdown. Only the immediate `etiquette/`
-/// directory is read, in bytewise filename order. Read failures are reported to
-/// `diagnostics` by path and never include rule text.
 pub fn loadBlock(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -86,7 +70,6 @@ pub fn loadBlock(
         if (!std.mem.endsWith(u8, entry.name, ".md")) continue;
 
         const stat = dir.statFile(io, entry.name, .{}) catch |err| switch (err) {
-            // Entry removed or a dangling symlink: no longer an eligible file.
             error.FileNotFound => continue,
             else => {
                 const name = try a.dupe(u8, entry.name);
@@ -96,7 +79,6 @@ pub fn loadBlock(
                 continue;
             },
         };
-        // Subdirectories, sockets and other non-regular entries are skipped.
         if (stat.kind != .file) continue;
         if (candidates.items.len >= max_inline_files) {
             too_many = true;
@@ -119,7 +101,6 @@ pub fn loadBlock(
         const bytes = dir.readFileAlloc(io, candidate.name, a, .limited(candidate.size + 1)) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             if (err == error.StreamTooLong) {
-                // The file grew after it was inspected; do not inline a partial rule set.
                 oversized = true;
                 continue;
             }

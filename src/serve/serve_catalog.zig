@@ -3,20 +3,10 @@ const std = @import("std");
 const serve_routes = @import("serve_routes.zig");
 const scan_ownership = @import("scan_ownership.zig");
 
-/// Maximum number of bytes read from an artifact while classifying it. The
-/// markers are often located well into historical artifacts, so this window is
-/// intentionally large enough to avoid false negatives while staying bounded.
 pub const classify_prefix_bytes: usize = 64 * 1024;
 
-/// Maximum number of bytes of the embedded JSON metadata block that the
-/// scanner will decode. A single oversized or malformed HTML file cannot
-/// dominate a scan because metadata beyond this limit is rejected with a
-/// warning and the rest of the scan continues.
 pub const metadata_max_bytes: usize = 1024 * 1024;
 
-/// Legacy exact marker strings emitted by current renderers for plan/map artifacts.
-/// Matching now uses tolerant script-tag parsing, but these constants remain for
-/// compatibility with callers that import them directly.
 pub const plan_marker: []const u8 = "type=\"application/json\" id=\"plan-data\"";
 pub const map_marker: []const u8 = "type=\"application/json\" id=\"map-data\"";
 
@@ -25,32 +15,21 @@ pub const ArtifactKind = enum {
     map,
 };
 
-/// Optional metadata extracted from the embedded JSON block. Each field is
-/// null when absent from the document. The catalog never retains the artifact
-/// body, only these concise metadata fields plus path, kind, size, and time.
 pub const ArtifactMetadata = struct {
     title: ?[]const u8 = null,
     project: ?[]const u8 = null,
     status: ?[]const u8 = null,
     generated_at: ?[]const u8 = null,
-    /// Only present for map artifacts when the document carries `diagramKind`.
     diagram_kind: ?[]const u8 = null,
 };
 
-/// Metadata for a discovered Matcha artifact. The catalog never retains the
-/// artifact body, only normalized path, kind, size, modification time, and the
-/// concise metadata extracted from the embedded JSON block.
 pub const CatalogEntry = struct {
-    /// Normalized relative path from the serving root using forward slashes.
     rel_path: []const u8,
     kind: ArtifactKind,
     size: u64,
     mtime: std.Io.Timestamp,
     metadata: ArtifactMetadata = .{},
 
-    /// Group used to display this artifact. Determined from non-empty embedded
-    /// `project`, otherwise the first directory relative to the root, otherwise
-    /// `Ungrouped`. Computed lazily from `rel_path` and `metadata.project`.
     pub fn group(self: CatalogEntry) []const u8 {
         if (self.metadata.project) |project| {
             if (project.len > 0) return project;
@@ -62,14 +41,8 @@ pub const CatalogEntry = struct {
     }
 };
 
-/// A concise per-file warning recorded while scanning a malformed or oversized
-/// Matcha artifact. The scan continues after recording a warning so a single
-/// bad file cannot abort discovery.
 pub const ScanWarning = scan_ownership.ScanWarning;
 
-/// Result of a scan: the discovered catalog entries and any per-file warnings.
-/// Both slices are owned by the caller and must be released with
-/// `freeScanResult`.
 pub const ScanResult = struct {
     entries: []CatalogEntry,
     warnings: []ScanWarning,
@@ -82,16 +55,6 @@ pub const ScanError = error{
     Unexpected,
 };
 
-/// Recursively scan `root` for Matcha-generated plan and map HTML artifacts.
-///
-/// Only regular `.html` files (case-insensitive extension) are considered.
-/// Classification is based on the embedded `script` element markers, not the
-/// filename. Hidden directories, symlinks (both file and directory), and
-/// non-regular files are skipped so traversal cannot escape the configured
-/// root through `..`, absolute paths, or symlinks. The returned entries hold
-/// normalized relative paths and file metadata only; artifact bodies are not
-/// retained. Per-file warnings are recorded for malformed or oversized
-/// artifacts without aborting the scan.
 pub fn scan(
     io: std.Io,
     allocator: std.mem.Allocator,
@@ -136,10 +99,8 @@ pub fn scan(
             else => continue,
         } orelse break;
 
-        // Skip hidden and administrative entries.
         if (isHidden(walker_entry.basename)) continue;
 
-        // Skip symlinks of any kind so traversal cannot escape the root.
         if (walker_entry.kind == .sym_link) continue;
 
         if (walker_entry.kind == .directory) {
@@ -155,8 +116,6 @@ pub fn scan(
             .follow_symlinks = false,
         }) catch continue;
 
-        // Only regular files qualify; a symlink reported as a file is skipped
-        // defensively here even though iteration already filtered sym_link.
         if (stat.kind != .file) continue;
 
         var prefix_buffer: [classify_prefix_bytes]u8 = undefined;
@@ -172,9 +131,6 @@ pub fn scan(
             .mtime = stat.mtime,
         };
 
-        // Extract bounded metadata from the embedded JSON block. The block
-        // is decoded without executing or interpreting HTML and any malformed
-        // or oversized metadata is reported as a warning without aborting.
         extractMetadata(io, allocator, walker_entry.dir, walker_entry.basename, kind, &entry, &warnings, rel_path) catch |err| switch (err) {
             error.OutOfMemory => {
                 freeEntryMetadata(allocator, entry);
@@ -197,8 +153,6 @@ pub fn scan(
     };
 }
 
-/// Append a warning, copying `rel_path` and `reason` into owned allocations.
-/// Failure to allocate is non-fatal: the warning is dropped silently.
 fn appendWarning(
     allocator: std.mem.Allocator,
     warnings: *std.ArrayList(ScanWarning),
@@ -222,13 +176,6 @@ fn appendWarning(
     };
 }
 
-/// Extract bounded metadata from the embedded JSON block of an artifact. The
-/// block is located between the matched marker and the closing `</script>`
-/// tag. The script-safe JSON representation emitted by Matcha (which escapes
-/// `<` as `\u003c`) is decoded before parsing. Only the top-level object keys
-/// needed for catalog metadata are read; nested values are skipped. Malformed
-/// or oversized metadata is reported through `warnings` and the entry keeps
-/// whatever metadata was decoded before the failure.
 fn extractMetadata(
     io: std.Io,
     allocator: std.mem.Allocator,
@@ -239,10 +186,6 @@ fn extractMetadata(
     warnings: *std.ArrayList(ScanWarning),
     rel_path: []const u8,
 ) !void {
-    // Read the whole file into a bounded buffer so we can locate the closing
-    // </script> tag. The metadata block itself is bounded by
-    // `metadata_max_bytes` during decoding; files larger than the read limit
-    // are still classified but metadata extraction reports a warning.
     const file_bytes = dir.readFileAlloc(io, basename, allocator, .limited(metadata_max_bytes)) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
@@ -252,17 +195,14 @@ fn extractMetadata(
     };
     defer allocator.free(file_bytes);
 
-    // Locate the matching embedded data script within the file bytes.
     const script_tag = findArtifactScriptTag(file_bytes, kind) orelse {
         try appendWarning(allocator, warnings, rel_path, "embedded marker not found");
         return;
     };
 
-    // The JSON body starts after the opening <script ...> tag.
     const tag_close = script_tag.tag_close;
     const json_start = tag_close + 1;
 
-    // The JSON body ends at the closing </script> tag.
     const script_close = std.mem.indexOfPos(u8, file_bytes, json_start, "</script>") orelse {
         try appendWarning(allocator, warnings, rel_path, "missing closing script tag");
         return;
@@ -274,10 +214,6 @@ fn extractMetadata(
         return;
     }
 
-    // Decode the script-safe JSON representation emitted by Matcha. The
-    // renderer escapes `<` as `\u003c` so the JSON can live inside a script
-    // element; we reverse that escape (and the standard `\u003e` form) before
-    // parsing. The decoded text is allocated and freed here.
     const json_decoded = decodeScriptSafeJson(allocator, json_raw) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
     };
@@ -289,11 +225,6 @@ fn extractMetadata(
     };
 }
 
-/// Decode the script-safe JSON representation emitted by Matcha. The renderer
-/// escapes `<` as the six-character sequence `\u003c` (and `>` as `\u003e`) so
-/// JSON containing `</script>` does not break the embedding. This reverses
-/// those escapes so a standard JSON parser can read the payload. No other
-/// interpretation of HTML is performed.
 fn decodeScriptSafeJson(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
@@ -323,11 +254,6 @@ fn decodeScriptSafeJson(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
     return out.toOwnedSlice(allocator);
 }
 
-/// Parse the decoded JSON metadata and populate `entry.metadata`. Only the
-/// top-level object keys needed for the catalog are read; nested values are
-/// skipped with `Scanner.skipValue`. Strings are owned by the caller and must
-/// be freed via `freeEntryMetadata`. Malformed JSON records a warning and
-/// leaves the entry with whatever metadata was decoded before the failure.
 fn parseMetadata(
     allocator: std.mem.Allocator,
     json: []const u8,
@@ -363,8 +289,6 @@ fn parseMetadata(
             .object_end => break,
             .end_of_document => break,
             .string => |key_slice| {
-                // `alloc_if_needed` may return a slice borrowed from the input;
-                // copy the ones we keep so they outlive the scanner.
                 try handleMetadataKey(allocator, key_slice, kind, entry, &scanner, warnings, rel_path);
             },
             .allocated_string => |key_owned| {
@@ -372,7 +296,6 @@ fn parseMetadata(
                 try handleMetadataKey(allocator, key_owned, kind, entry, &scanner, warnings, rel_path);
             },
             else => {
-                // Unexpected token in key position; skip the value and continue.
                 scanner.skipValue() catch {
                     try appendWarning(allocator, warnings, rel_path, "malformed json metadata");
                     return;
@@ -381,7 +304,6 @@ fn parseMetadata(
         }
     }
 
-    // Apply the filename title fallback when no title was present.
     if (entry.metadata.title == null or entry.metadata.title.?.len == 0) {
         const basename = std.fs.path.basename(rel_path);
         const stem = basename[0 .. basename.len - std.fs.path.extension(basename).len];
@@ -389,9 +311,6 @@ fn parseMetadata(
     }
 }
 
-/// Inspect a single top-level metadata key and, if recognized, decode its
-/// string value into `entry.metadata`. Unrecognized keys skip their value.
-/// Kept strings are duplicated so they outlive the scanner's input slice.
 fn handleMetadataKey(
     allocator: std.mem.Allocator,
     key: []const u8,
@@ -433,7 +352,6 @@ fn handleMetadataKey(
         else => null,
     };
     if (value_slice == null) {
-        // Non-string value: ignore but do not warn; the field is simply absent.
         return;
     }
     const value = value_slice.?;
@@ -460,9 +378,6 @@ fn handleMetadataKey(
     }
 }
 
-/// Classify an HTML prefix by its embedded plan/map data marker. Returns null
-/// for unrelated HTML, non-HTML, or false marker-like text that is not inside
-/// the expected embedded-data script element.
 const ScriptTag = struct {
     kind: ArtifactKind,
     tag_close: usize,
@@ -589,9 +504,6 @@ fn findArtifactScriptTag(input: []const u8, target_kind: ?ArtifactKind) ?ScriptT
     return null;
 }
 
-/// Classify an HTML prefix by its embedded plan/map data marker. Returns null
-/// for unrelated HTML, non-HTML, or false marker-like text that is not inside
-/// the expected embedded-data script element.
 pub fn classify(prefix: []const u8) ?ArtifactKind {
     return (findArtifactScriptTag(prefix, null) orelse return null).kind;
 }
@@ -600,8 +512,6 @@ fn isHidden(name: []const u8) bool {
     return name.len > 0 and name[0] == '.';
 }
 
-/// Free a slice of catalog entries returned by `scan`, including each entry's
-/// owned relative path and any owned metadata strings.
 pub fn freeEntries(allocator: std.mem.Allocator, entries: []CatalogEntry) void {
     for (entries) |entry| {
         freeEntryMetadata(allocator, entry);
@@ -610,8 +520,6 @@ pub fn freeEntries(allocator: std.mem.Allocator, entries: []CatalogEntry) void {
     allocator.free(entries);
 }
 
-/// Free a `ScanResult` returned by `scan`, including entries, warnings, and
-/// all owned strings within them.
 pub fn freeScanResult(allocator: std.mem.Allocator, result: ScanResult) void {
     freeEntries(allocator, result.entries);
     for (result.warnings) |warning| {
@@ -621,8 +529,6 @@ pub fn freeScanResult(allocator: std.mem.Allocator, result: ScanResult) void {
     allocator.free(result.warnings);
 }
 
-/// Free the owned metadata strings attached to a single entry. The entry's
-/// `rel_path` is freed separately by the caller.
 fn freeEntryMetadata(allocator: std.mem.Allocator, entry: CatalogEntry) void {
     if (entry.metadata.title) |s| allocator.free(s);
     if (entry.metadata.project) |s| allocator.free(s);
@@ -631,21 +537,10 @@ fn freeEntryMetadata(allocator: std.mem.Allocator, entry: CatalogEntry) void {
     if (entry.metadata.diagram_kind) |s| allocator.free(s);
 }
 
-// ---------------------------------------------------------------------------
-// Catalog lifecycle: immutable snapshots, deterministic JSON, and a background
-// scanner that refreshes the catalog on a configured interval.
-// ---------------------------------------------------------------------------
-
-/// An immutable, sorted catalog snapshot published by the scanner. Both
-/// `entries` and `warnings` are owned by the snapshot and released with
-/// `freeCatalog`. Entries are sorted by `(group, kind, rel_path)` and warnings
-/// by `(rel_path, reason)` so serialized output is stable and client rendering
-/// is inexpensive. Snapshots never retain artifact bodies or absolute paths.
 pub const Catalog = struct {
     entries: []CatalogEntry,
     warnings: []ScanWarning,
 
-    /// Free the snapshot and all owned strings within it.
     pub fn deinit(self: *Catalog, allocator: std.mem.Allocator) void {
         freeEntries(allocator, self.entries);
         for (self.warnings) |warning| {
@@ -656,16 +551,7 @@ pub const Catalog = struct {
         allocator.destroy(self);
     }
 
-    /// Look up the catalog entry whose normalized relative path equals
-    /// `rel_path`. Returns null when the path is not a currently recognized
-    /// catalog artifact. Used at request time to re-check that an artifact
-    /// request targets a live catalog entry rather than an arbitrary file
-    /// under the root, so the server cannot be used as a general-purpose
-    /// file browser.
     pub fn findEntry(self: *const Catalog, rel_path: []const u8) ?CatalogEntry {
-        // Entries are sorted by (group, kind, rel_path); the rel_path is not
-        // the primary key, so a binary search would be unsound. Catalog size
-        // is small and the scan is bounded, so a linear scan is fine.
         for (self.entries) |entry| {
             if (std.mem.eql(u8, entry.rel_path, rel_path)) return entry;
         }
@@ -673,7 +559,6 @@ pub const Catalog = struct {
     }
 };
 
-/// Ordering for entries: group, then kind (plan before map), then rel_path.
 fn entryLessThan(_: void, a: CatalogEntry, b: CatalogEntry) bool {
     const ga = a.group();
     const gb = b.group();
@@ -686,7 +571,6 @@ fn entryLessThan(_: void, a: CatalogEntry, b: CatalogEntry) bool {
     return std.mem.lessThan(u8, a.rel_path, b.rel_path);
 }
 
-/// Ordering for warnings: rel_path, then reason.
 fn warningLessThan(_: void, a: ScanWarning, b: ScanWarning) bool {
     switch (std.mem.order(u8, a.rel_path, b.rel_path)) {
         .lt => return true,
@@ -696,10 +580,6 @@ fn warningLessThan(_: void, a: ScanWarning, b: ScanWarning) bool {
     return std.mem.lessThan(u8, a.reason, b.reason);
 }
 
-/// Build an immutable sorted catalog snapshot from a `ScanResult`. The scan
-/// result's owned entries and warnings are moved into the snapshot; on error
-/// the scan result is still consumed via `freeScanResult`. The returned
-/// `*Catalog` is heap-allocated and must be released with `Catalog.deinit`.
 pub fn buildCatalog(
     allocator: std.mem.Allocator,
     result: ScanResult,
@@ -718,11 +598,6 @@ pub fn buildCatalog(
     return catalog;
 }
 
-/// Serialize a catalog snapshot as deterministic JSON to `writer`. The payload
-/// is grouped by project with sorted artifacts and sorted warnings, uses
-/// `application/json`-compatible syntax, and contains no absolute filesystem
-/// paths. Optional metadata fields are omitted when absent so clients can
-/// detect missing values without sentinel strings.
 pub fn writeCatalogJson(
     writer: *std.Io.Writer,
     catalog: *const Catalog,
@@ -789,8 +664,6 @@ pub fn writeCatalogJson(
         try writer.writeAll("]}");
     }
     if (first_project) {
-        // Empty catalog: emit a single Ungrouped project with no artifacts so
-        // clients always receive a valid projects array shape.
         try writer.writeAll("{\"name\":\"Ungrouped\",\"artifacts\":[]}");
     }
 
@@ -806,8 +679,6 @@ pub fn writeCatalogJson(
     try writer.writeAll("]}");
 }
 
-/// Write a JSON-escaped string directly to a writer. Used by `writeCatalogJson`
-/// to avoid intermediate allocation when serializing to the response stream.
 fn appendJsonStringJson(writer: *std.Io.Writer, s: []const u8) std.Io.Writer.Error!void {
     try writer.writeByte('"');
     for (s) |byte| switch (byte) {
@@ -828,9 +699,6 @@ fn appendJsonStringJson(writer: *std.Io.Writer, s: []const u8) std.Io.Writer.Err
     try writer.writeByte('"');
 }
 
-/// Allocate a JSON document for `catalog` using `allocator`. The caller owns
-/// the returned slice. Useful for tests and for buffering a response before
-/// writing it to the network.
 pub fn catalogJsonAlloc(
     allocator: std.mem.Allocator,
     catalog: *const Catalog,
@@ -845,24 +713,12 @@ pub fn catalogJsonAlloc(
         error.WriteFailed => return error.OutOfMemory,
     };
     var out = allocating.toArrayList();
-    // `toArrayList` transfers ownership out of the allocating writer. If the
-    // final resize/copy fails, the writer no longer owns the buffer, so its
-    // existing errdefer cannot release it; keep the ArrayList cleanup active
-    // until ownership is successfully transferred to the caller.
     errdefer out.deinit(allocator);
     return out.toOwnedSlice(allocator) catch return error.OutOfMemory;
 }
 
-/// Injectable scan function signature. Defaults to `scan` so production uses
-/// the real filesystem walker while tests can substitute a controlled hook.
 pub const ScanFn = *const fn (io: std.Io, allocator: std.mem.Allocator, root: []const u8) ScanError!ScanResult;
 
-/// Background scanner that refreshes an immutable catalog snapshot on a
-/// configured interval, independently of incoming HTTP requests. The scanner
-/// runs a single worker so scans never overlap or accumulate queued jobs. The
-/// current snapshot is published atomically under a mutex; requests always
-/// observe a complete prior or complete new snapshot. Shutdown joins the
-/// worker safely.
 pub const Scanner = struct {
     io: std.Io,
     allocator: std.mem.Allocator,
@@ -877,25 +733,10 @@ pub const Scanner = struct {
     last_scan_failed: bool = false,
     thread: ?std.Thread = null,
 
-    /// Optional operator diagnostic sink. When set, scan warnings and scan
-    /// failure/recovery transitions are reported here with relative paths and
-    /// concise reasons. Null keeps the scanner silent (preserving the
-    /// behavior of unit tests that do not assert on diagnostics).
     stderr: ?*std.Io.Writer = null,
-    /// Warnings emitted by the previous successful scan, owned by the
-    /// scanner and used to deduplicate unchanged warnings across scans so a
-    /// persistent malformed file does not flood output every interval. Freed
-    /// and replaced after each successful scan; reset to empty on scan
-    /// failure so a warning that disappeared and later reappears is reported
-    /// again.
     prev_warnings: []ScanWarning = &.{},
-    /// Previous scan-failure state, used to report only the
-    /// success-to-failure and failure-to-success transitions instead of
-    /// repeating the same diagnostic every interval.
     prev_scan_failed: bool = false,
 
-    /// Initialize a scanner. The caller must call `start` to spawn the worker
-    /// and `stop` to join it and release the current snapshot.
     pub fn init(
         io: std.Io,
         allocator: std.mem.Allocator,
@@ -912,28 +753,18 @@ pub const Scanner = struct {
         };
     }
 
-    /// Enable operator diagnostics on the given writer. Scan warnings and
-    /// failure/recovery transitions are written here. Must be called before
-    /// `initialScan` to capture the initial scan's diagnostics.
     pub fn enableDiagnostics(self: *Scanner, stderr: *std.Io.Writer) void {
         self.stderr = stderr;
     }
 
-    /// Perform the initial scan synchronously so the catalog is available
-    /// before the server reports readiness. On scan failure the server still
-    /// starts with an empty catalog; the worker will retry on the interval.
     pub fn initialScan(self: *Scanner) void {
         self.runScan();
     }
 
-    /// Spawn the background worker. Must be called after `initialScan`.
     pub fn start(self: *Scanner) !void {
         self.thread = try std.Thread.spawn(.{}, worker, .{self});
     }
 
-    /// Signal shutdown, wake the worker, and join it. Releases the current
-    /// snapshot and any dedup state. Safe to call once; idempotent on the
-    /// thread handle.
     pub fn stop(self: *Scanner) void {
         self.shutdown.store(true, .release);
         self.wake_event.set(self.io);
@@ -953,12 +784,6 @@ pub const Scanner = struct {
         self.prev_warnings = &.{};
     }
 
-    /// Run a single scan, build a snapshot, and swap it in under the mutex. The
-    /// previous snapshot is freed after the swap. Scan failures leave the prior
-    /// catalog available and record `last_scan_failed`. When diagnostics are
-    /// enabled, scan warnings, failure, and recovery are reported to the
-    /// operator with relative paths and concise reasons; unchanged warnings
-    /// are deduplicated against the previous scan so output does not flood.
     pub fn runScan(self: *Scanner) void {
         const result = self.scan_fn(self.io, self.allocator, self.root) catch |err| {
             self.mutex.lockUncancelable(self.io);
@@ -986,10 +811,6 @@ pub const Scanner = struct {
         self.reportScanSuccess(new_catalog);
     }
 
-    /// Report a scan failure transition to the operator. Only the first
-    /// failure in a run of failures is reported; subsequent failures stay
-    /// silent until the scanner recovers. Dedup state is reset so warnings
-    /// that reappear after recovery are reported fresh.
     fn reportScanFailure(self: *Scanner, err: anyerror) void {
         if (self.prev_scan_failed) return;
         self.prev_scan_failed = true;
@@ -999,11 +820,6 @@ pub const Scanner = struct {
         }
     }
 
-    /// Report scan recovery and any new or changed warnings to the operator.
-    /// Warnings unchanged from the previous successful scan are suppressed.
-    /// Disappeared warnings are simply no longer reported (no "resolved" line)
-    /// to keep output concise; the dedup state is updated so a warning that
-    /// disappears and later reappears is reported again.
     fn reportScanSuccess(self: *Scanner, catalog: *const Catalog) void {
         if (self.prev_scan_failed) {
             if (self.stderr) |w| {
@@ -1020,7 +836,6 @@ pub const Scanner = struct {
             }
         }
 
-        // Update dedup state with the current warnings.
         self.freePrevWarnings();
         if (catalog.warnings.len == 0) {
             self.prev_warnings = &.{};
@@ -1029,9 +844,6 @@ pub const Scanner = struct {
         self.prev_warnings = scan_ownership.duplicateWarnings(self.allocator, catalog.warnings) catch &.{};
     }
 
-    /// Acquire the current snapshot for reading. The caller MUST hold the
-    /// returned guard for the entire duration of reading the catalog; the
-    /// scanner cannot swap or free the snapshot while the guard is held.
     pub fn snapshotLock(self: *Scanner) SnapshotGuard {
         self.mutex.lockUncancelable(self.io);
         return .{ .scanner = self, .catalog = self.current };
@@ -1052,9 +864,6 @@ pub const Scanner = struct {
     }
 };
 
-/// True when `warning` (rel_path + reason) is present in `prev`. Both slices
-/// are sorted by (rel_path, reason) so a linear scan is sufficient for the
-/// small warning counts produced by a single scan.
 fn warningPresent(prev: []const ScanWarning, warning: ScanWarning) bool {
     for (prev) |p| {
         if (std.mem.eql(u8, p.rel_path, warning.rel_path) and
@@ -1066,18 +875,14 @@ fn warningPresent(prev: []const ScanWarning, warning: ScanWarning) bool {
     return false;
 }
 
-/// RAII guard for reading the current scanner snapshot. The mutex is held
-/// while the guard is live; call `release` (or let `deinit` run) to unlock.
 pub const SnapshotGuard = struct {
     scanner: *Scanner,
     catalog: ?*Catalog,
 
-    /// The current snapshot, or null if no successful scan has completed yet.
     pub fn get(self: SnapshotGuard) ?*Catalog {
         return self.catalog;
     }
 
-    /// Release the mutex. Must be called exactly once when reading is done.
     pub fn release(self: *SnapshotGuard) void {
         self.scanner.mutex.unlock(self.scanner.io);
     }
@@ -1304,7 +1109,6 @@ test "scan skips symlinks that point outside the root" {
     const target = try std.fmt.allocPrint(allocator, "{s}/outside.html", .{outside.dir.path.?});
     defer allocator.free(target);
 
-    // Symlink support is platform-dependent; skip the test if it is unavailable.
     tmp.dir.symLink(target, "link.html", .{}) catch return;
     tmp.dir.symLink(outside.dir.path.?, "linkdir", .{}) catch return;
 
@@ -1340,12 +1144,6 @@ test "scan does not retain artifact bodies in the catalog" {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Metadata pipeline: bounded index extraction and project determination.
-// ---------------------------------------------------------------------------
-
-/// Helper that writes a plan HTML fixture with the given embedded JSON payload
-/// using the exact script-safe escaping the Matcha renderer emits.
 fn writePlanFixture(dir: std.Io.Dir, name: []const u8, json_payload: []const u8) !void {
     const html = "<html><head><title>x</title></head><body>" ++
         "<script type=\"application/json\" id=\"plan-data\">\n" ++
@@ -1412,8 +1210,6 @@ test "scan does not read diagramKind from plan artifacts" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    // A plan document would not normally carry diagramKind, but the scanner
-    // must ignore it even if present.
     const payload =
         \\{"title":"Plan","diagramKind":"class"}
     ;
@@ -1469,15 +1265,12 @@ test "group follows embedded project before directory before ungrouped" {
 
     try tmp.dir.makePath("nested/dir");
 
-    // Embedded project wins.
     try writePlanFixture(tmp.dir, "nested/dir/a.html",
         \\{"title":"A","project":"embedded-project"}
     );
-    // No embedded project: first directory wins.
     try writePlanFixture(tmp.dir, "nested/dir/b.html",
         \\{"title":"B"}
     );
-    // No project and top-level file: Ungrouped.
     try writePlanFixture(tmp.dir, "c.html",
         \\{"title":"C"}
     );
@@ -1531,7 +1324,6 @@ test "scan records a warning for malformed json metadata and keeps the entry" {
     defer freeScanResult(allocator, result);
 
     try std.testing.expectEqual(@as(usize, 2), result.entries.len);
-    // The malformed file produces a warning but both files are cataloged.
     try std.testing.expect(result.warnings.len >= 1);
     var saw_bad_warning = false;
     for (result.warnings) |warning| {
@@ -1548,7 +1340,6 @@ test "scan records a warning for missing closing script tag" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    // Marker present but no closing </script>.
     const html = "<html><script type=\"application/json\" id=\"plan-data\">{\"title\":\"X\"";
     try tmp.dir.writeFile("unclosed.html", html);
 
@@ -1564,7 +1355,6 @@ test "scan decodes script-safe escaped less-than characters" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    // The renderer escapes `<` as \u003c inside the JSON payload.
     const payload = "{\"title\":\"has \\u003cscript\\u003e tag\",\"project\":\"p\"}";
     try writePlanFixture(tmp.dir, "escaped.html", payload);
 
@@ -1582,8 +1372,6 @@ test "scan ignores deceptive duplicate markers outside the metadata block" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    // The first marker is inside the real script tag; a second marker-like
-    // string appears later in the body text but must not confuse extraction.
     const payload = "{\"title\":\"Real Title\"}";
     const html = "<html><body>" ++
         "<script type=\"application/json\" id=\"plan-data\">\n" ++ payload ++ "\n</script>" ++
@@ -1603,9 +1391,6 @@ test "scan rejects oversized embedded metadata with a warning" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    // Build a JSON metadata block larger than metadata_max_bytes by repeating
-    // a key/value pair. The scan should classify the file (marker is in the
-    // prefix) but record a warning instead of decoding the whole block.
     var huge_payload: std.ArrayList(u8) = .empty;
     defer huge_payload.deinit(allocator);
     try huge_payload.appendSlice(allocator, "{\"title\":\"Big\",\"junk\":\"");
@@ -1622,7 +1407,6 @@ test "scan rejects oversized embedded metadata with a warning" {
     const result = try scan(std.testing.io, allocator, tmp.dir.path.?);
     defer freeScanResult(allocator, result);
 
-    // The file is classified but metadata extraction fails with a warning.
     try std.testing.expectEqual(@as(usize, 1), result.entries.len);
     try std.testing.expect(result.warnings.len >= 1);
 }
@@ -1635,7 +1419,7 @@ test "scan extracts metadata against renderer-produced plan fixture" {
     const output_path = try std.fmt.allocPrint(allocator, "{s}/rendered-plan.html", .{tmp.dir.path.?});
     defer allocator.free(output_path);
 
-    const render_html = @import("render_html.zig");
+    const render_html = @import("../render/render_html.zig");
     try render_html.writePlanHtml(
         std.testing.io,
         output_path,
@@ -1663,7 +1447,7 @@ test "scan extracts metadata against renderer-produced map fixture" {
     const output_path = try std.fmt.allocPrint(allocator, "{s}/rendered-map.html", .{tmp.dir.path.?});
     defer allocator.free(output_path);
 
-    const render_html = @import("render_html.zig");
+    const render_html = @import("../render/render_html.zig");
     try render_html.writeMapHtml(
         std.testing.io,
         output_path,
@@ -1689,8 +1473,6 @@ test "scan skips nested arrays and objects while reading top-level keys" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    // A large nested structure under an unrelated key must not dominate the
-    // scan; the scanner skips it and still reads the catalog fields.
     var payload: std.ArrayList(u8) = .empty;
     defer payload.deinit(allocator);
     try payload.appendSlice(allocator,
@@ -1732,26 +1514,13 @@ test "decodeScriptSafeJson passes through non-escaped content" {
     try std.testing.expectEqualStrings(input, decoded);
 }
 
-// ---------------------------------------------------------------------------
-// Lifecycle tests: snapshot refresh, catalog JSON, and scanner behavior.
-// ---------------------------------------------------------------------------
-
-/// Test scan hook that returns canned `ScanResult`s so scanner behavior can be
-/// exercised without touching the filesystem or waiting on real intervals.
 const FakeScanSource = struct {
     io: std.Io,
     allocator: std.mem.Allocator,
-    /// Index of the next canned result to return.
     next: usize = 0,
-    /// Owned canned results, returned in order. Each result's entries/warnings
-    /// are owned by the result and freed via `freeScanResult` after the scanner
-    /// consumes them into a catalog.
     results: std.ArrayList(ScanResult) = .empty,
-    /// Set when a scan is running so tests can assert non-overlap.
     in_progress: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    /// Count of scans executed.
     scan_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
-    /// Set true to make the next scan block until `release` is called.
     block_until_release: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     released: std.Io.Condition = .init,
 
@@ -1762,22 +1531,17 @@ const FakeScanSource = struct {
 
     fn scanFn(io: std.Io, allocator: std.mem.Allocator, root: []const u8) ScanError!ScanResult {
         _ = root;
-        // The context is recovered via a module-level pointer since the scan
-        // function signature does not carry user data.
         const self = fake_scan_state orelse return error.Unexpected;
         _ = io;
         _ = allocator;
 
-        // Detect overlapping scans: in_progress must be false when we start.
         const prev = self.in_progress.swap(true, .acq_rel);
         if (prev) {
-            // Overlap detected; this is a test failure condition.
             std.debug.panic("overlapping scan detected", .{});
         }
         _ = self.scan_count.fetchAdd(1, .monotonic);
 
         if (self.block_until_release.load(.acquire)) {
-            // Wait until the test releases us; this simulates a slow scan.
             self.released.waitUncancelable(self.io, &overlap_mutex);
         }
 
@@ -1787,18 +1551,13 @@ const FakeScanSource = struct {
         self.next += 1;
         if (idx >= self.results.items.len) return error.Unexpected;
         const canned = self.results.items[idx];
-        // Hand back a duplicate-owned copy so the scanner can consume/free it.
         return dupeScanResult(self.allocator, canned) catch return error.OutOfMemory;
     }
 };
 
-/// Module-level pointer used by `FakeScanSource.scanFn` to recover the test
-/// context, since the `ScanFn` signature carries no user data.
 var fake_scan_state: ?*FakeScanSource = null;
 var overlap_mutex: std.Io.Mutex = .init;
 
-/// Duplicate a `ScanResult` into independently-owned entries and warnings so
-/// each scan returns fresh allocations the scanner can free.
 fn dupeScanResult(allocator: std.mem.Allocator, result: ScanResult) !ScanResult {
     var entries: std.ArrayList(CatalogEntry) = .empty;
     errdefer {
@@ -1847,7 +1606,6 @@ fn dupeScanResult(allocator: std.mem.Allocator, result: ScanResult) !ScanResult 
     return .{ .entries = owned.first, .warnings = owned.second };
 }
 
-/// Build a canned `ScanResult` with the given entries (no warnings).
 fn cannedResult(allocator: std.mem.Allocator, entries: []const CatalogEntry) !ScanResult {
     var owned: std.ArrayList(CatalogEntry) = .empty;
     errdefer {
@@ -1882,8 +1640,6 @@ fn freeCannedResult(allocator: std.mem.Allocator, result: ScanResult) void {
     freeScanResult(allocator, result);
 }
 
-/// Build a canned `ScanResult` with the given entries and warnings. Both
-/// entries and warnings are duplicated into owned allocations.
 fn cannedResultWithWarnings(
     allocator: std.mem.Allocator,
     entries: []const CatalogEntry,
@@ -1912,7 +1668,6 @@ fn cannedResultWithWarnings(
 
 test "buildCatalog sorts entries by group, kind, then rel_path" {
     const allocator = std.testing.allocator;
-    // Deliberately unsorted input.
     const result = try cannedResult(allocator, &.{
         .{ .rel_path = "z/top.html", .kind = .plan, .size = 1, .mtime = .zero },
         .{ .rel_path = "a/sub/plan.html", .kind = .plan, .size = 1, .mtime = .zero, .metadata = .{ .project = "alpha" } },
@@ -1922,7 +1677,6 @@ test "buildCatalog sorts entries by group, kind, then rel_path" {
     const catalog = try buildCatalog(allocator, result);
     defer catalog.deinit(allocator);
 
-    // Expected: alpha/plan, alpha/map, a/plan, Ungrouped/z.
     try std.testing.expectEqualStrings("alpha", catalog.entries[0].group());
     try std.testing.expectEqual(ArtifactKind.plan, catalog.entries[0].kind);
     try std.testing.expectEqualStrings("a/sub/plan.html", catalog.entries[0].rel_path);
@@ -1950,16 +1704,13 @@ test "writeCatalogJson produces sorted JSON with no absolute paths" {
     const json = try catalogJsonAlloc(allocator, catalog);
     defer allocator.free(json);
 
-    // No absolute filesystem paths appear (the temp root never leaks).
     try std.testing.expect(std.mem.indexOf(u8, json, "/tmp/") == null);
     try std.testing.expect(std.mem.indexOf(u8, json, "/Users/") == null);
 
-    // Deterministic ordering: plan before map within the project.
     const plan_pos = std.mem.indexOf(u8, json, "plan.html").?;
     const map_pos = std.mem.indexOf(u8, json, "map.html").?;
     try std.testing.expect(plan_pos < map_pos);
 
-    // Required fields present.
     try std.testing.expect(std.mem.indexOf(u8, json, "\"projects\":[") != null);
     try std.testing.expect(std.mem.indexOf(u8, json, "\"name\":\"proj\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, json, "\"kind\":\"plan\"") != null);
@@ -1967,7 +1718,6 @@ test "writeCatalogJson produces sorted JSON with no absolute paths" {
     try std.testing.expect(std.mem.indexOf(u8, json, "\"diagramKind\":\"class\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, json, "\"generatedAt\":\"2026-07-24T00:00:00Z\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, json, "\"warnings\":[]") != null);
-    // Stable catalog-safe URL is emitted for each artifact.
     try std.testing.expect(std.mem.indexOf(u8, json, "\"url\":\"/artifacts/proj/plan.html\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, json, "\"url\":\"/artifacts/proj/map.html\"") != null);
 }
@@ -1994,7 +1744,6 @@ test "writeCatalogJson omits absent optional metadata" {
 
     const json = try catalogJsonAlloc(allocator, catalog);
     defer allocator.free(json);
-    // title falls back to filename stem, but project/status/generatedAt/diagramKind absent.
     try std.testing.expect(std.mem.indexOf(u8, json, "\"title\":\"plan\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, json, "\"project\"") == null);
     try std.testing.expect(std.mem.indexOf(u8, json, "\"status\"") == null);
@@ -2015,7 +1764,6 @@ test "Catalog.findEntry locates recognized artifacts and rejects others" {
     try std.testing.expect(catalog.findEntry("proj/plan.html") != null);
     try std.testing.expect(catalog.findEntry("proj/map.html") != null);
     try std.testing.expect(catalog.findEntry("other/x.html") != null);
-    // Non-catalog paths return null even if they look plausible.
     try std.testing.expect(catalog.findEntry("plain.html") == null);
     try std.testing.expect(catalog.findEntry("proj/missing.html") == null);
     try std.testing.expect(catalog.findEntry("") == null);
@@ -2052,18 +1800,15 @@ test "scanner reflects added, changed, and deleted artifacts across scans" {
     fake_scan_state = &source;
     defer fake_scan_state = null;
 
-    // Initial: one plan.
     const r0 = try cannedResult(allocator, &.{
         .{ .rel_path = "p/a.html", .kind = .plan, .size = 10, .mtime = .zero, .metadata = .{ .title = "A" } },
     });
     try source.results.append(allocator, r0);
-    // After first refresh: add a map, keep the plan (changed size).
     const r1 = try cannedResult(allocator, &.{
         .{ .rel_path = "p/a.html", .kind = .plan, .size = 99, .mtime = .zero, .metadata = .{ .title = "A" } },
         .{ .rel_path = "p/b.html", .kind = .map, .size = 20, .mtime = .zero, .metadata = .{ .title = "B" } },
     });
     try source.results.append(allocator, r1);
-    // After second refresh: delete the plan, keep the map.
     const r2 = try cannedResult(allocator, &.{
         .{ .rel_path = "p/b.html", .kind = .map, .size = 20, .mtime = .zero, .metadata = .{ .title = "B" } },
     });
@@ -2073,7 +1818,6 @@ test "scanner reflects added, changed, and deleted artifacts across scans" {
     scanner.initialScan();
     defer scanner.stop();
 
-    // Initial: one entry.
     {
         var guard = scanner.snapshotLock();
         defer guard.release();
@@ -2082,20 +1826,17 @@ test "scanner reflects added, changed, and deleted artifacts across scans" {
         try std.testing.expectEqual(@as(u64, 10), catalog.entries[0].size);
     }
 
-    // After first manual refresh: two entries, plan size updated, map added.
     scanner.runScan();
     {
         var guard = scanner.snapshotLock();
         defer guard.release();
         const catalog = guard.get().?;
         try std.testing.expectEqual(@as(usize, 2), catalog.entries.len);
-        // plan before map within same group.
         try std.testing.expectEqual(ArtifactKind.plan, catalog.entries[0].kind);
         try std.testing.expectEqual(@as(u64, 99), catalog.entries[0].size);
         try std.testing.expectEqual(ArtifactKind.map, catalog.entries[1].kind);
     }
 
-    // After second manual refresh: plan deleted, only map remains.
     scanner.runScan();
     {
         var guard = scanner.snapshotLock();
@@ -2117,16 +1858,13 @@ test "scanner keeps prior catalog when a scan fails" {
         .{ .rel_path = "p/a.html", .kind = .plan, .size = 1, .mtime = .zero },
     });
     try source.results.append(allocator, r0);
-    // The next scan will run past the canned results and return error.Unexpected.
     var scanner = Scanner.init(std.testing.io, allocator, "/tmp/test", 1, FakeScanSource.scanFn);
     scanner.initialScan();
     defer scanner.stop();
 
-    // Force a failing scan by running past the canned list.
     scanner.runScan();
     try std.testing.expect(scanner.last_scan_failed);
 
-    // Prior catalog still available.
     var guard = scanner.snapshotLock();
     defer guard.release();
     const catalog = guard.get().?;
@@ -2144,7 +1882,6 @@ test "scanner does not overlap slow scans" {
         .{ .rel_path = "p/a.html", .kind = .plan, .size = 1, .mtime = .zero },
     });
     try source.results.append(allocator, r0);
-    // Provide a second result for the worker to consume after release.
     const r1 = try cannedResult(allocator, &.{
         .{ .rel_path = "p/a.html", .kind = .plan, .size = 2, .mtime = .zero },
     });
@@ -2154,25 +1891,19 @@ test "scanner does not overlap slow scans" {
     scanner.initialScan();
     defer scanner.stop();
 
-    // Block the next scan so it appears "slow" and in-progress.
     source.block_until_release.store(true, .release);
 
-    // Start the worker. It will sleep a short interval then enter a blocked scan.
     try scanner.start();
 
-    // Wait until the slow scan is in progress (scan_count >= 2 means worker ran).
-    // Use a bounded spin so the test does not hang forever.
     var waited: usize = 0;
     while (source.scan_count.load(.monotonic) < 2 and waited < 1000) : (waited += 1) {
         std.Thread.yield() catch {};
     }
     try std.testing.expect(source.in_progress.load(.acquire));
 
-    // Releasing the blocked scan lets the worker finish without overlap.
     source.released.broadcast(std.testing.io);
     scanner.stop();
 
-    // If overlap had occurred, the scan hook would have panicked above.
     try std.testing.expect(source.scan_count.load(.monotonic) >= 2);
 }
 
@@ -2193,17 +1924,10 @@ test "scanner stop joins the worker and releases the snapshot" {
     try scanner.start();
     scanner.stop();
 
-    // After stop, current is null and the thread handle is cleared.
     try std.testing.expect(scanner.current == null);
     try std.testing.expect(scanner.thread == null);
 }
 
-// ---------------------------------------------------------------------------
-// Diagnostics: warning dedup, failure, and recovery.
-// ---------------------------------------------------------------------------
-
-/// Test harness capturing scanner diagnostics into a fixed buffer so tests
-/// can assert on the exact stderr output without touching real streams.
 const DiagCapture = struct {
     buffer: [4096]u8 = undefined,
     writer: std.Io.Writer = .{ .context = undefined },
@@ -2250,14 +1974,12 @@ test "scanner deduplicates unchanged warnings across scans" {
     fake_scan_state = &source;
     defer fake_scan_state = null;
 
-    // First scan: one warning.
     const r0 = try cannedResultWithWarnings(allocator, &.{
         .{ .rel_path = "p/a.html", .kind = .plan, .size = 1, .mtime = .zero },
     }, &.{
         .{ .rel_path = "bad.html", .reason = "malformed json metadata" },
     });
     try source.results.append(allocator, r0);
-    // Second scan: same warning (unchanged).
     const r1 = try cannedResultWithWarnings(allocator, &.{
         .{ .rel_path = "p/a.html", .kind = .plan, .size = 1, .mtime = .zero },
     }, &.{
@@ -2275,7 +1997,6 @@ test "scanner deduplicates unchanged warnings across scans" {
     scanner.runScan();
     const after_second = cap.writer.end;
 
-    // The second scan must not re-emit the same warning.
     const second_output = cap.buffer[after_first..after_second];
     try std.testing.expectEqual(@as(usize, 0), second_output.len);
 }
@@ -2319,19 +2040,16 @@ test "scanner reports a warning that reappears after disappearing" {
     fake_scan_state = &source;
     defer fake_scan_state = null;
 
-    // Scan 0: warning present.
     const r0 = try cannedResultWithWarnings(allocator, &.{
         .{ .rel_path = "p/a.html", .kind = .plan, .size = 1, .mtime = .zero },
     }, &.{
         .{ .rel_path = "bad.html", .reason = "malformed json metadata" },
     });
     try source.results.append(allocator, r0);
-    // Scan 1: warning gone.
     const r1 = try cannedResultWithWarnings(allocator, &.{
         .{ .rel_path = "p/a.html", .kind = .plan, .size = 1, .mtime = .zero },
     }, &.{});
     try source.results.append(allocator, r1);
-    // Scan 2: warning reappears.
     const r2 = try cannedResultWithWarnings(allocator, &.{
         .{ .rel_path = "p/a.html", .kind = .plan, .size = 1, .mtime = .zero },
     }, &.{
@@ -2346,12 +2064,11 @@ test "scanner reports a warning that reappears after disappearing" {
     defer scanner.stop();
 
     const after_first = cap.writer.end;
-    scanner.runScan(); // warning disappears
+    scanner.runScan();
     const after_second = cap.writer.end;
-    scanner.runScan(); // warning reappears
+    scanner.runScan();
     const after_third = cap.writer.end;
 
-    // The disappearing scan emits nothing; the reappearing scan re-emits.
     try std.testing.expectEqual(@as(usize, 0), cap.buffer[after_first..after_second].len);
     const third = cap.buffer[after_second..after_third];
     try std.testing.expect(std.mem.indexOf(u8, third, "warning: bad.html: malformed json metadata") != null);
@@ -2364,13 +2081,10 @@ test "scanner reports scan failure once and recovery once" {
     fake_scan_state = &source;
     defer fake_scan_state = null;
 
-    // Scan 0: success.
     const r0 = try cannedResult(allocator, &.{
         .{ .rel_path = "p/a.html", .kind = .plan, .size = 1, .mtime = .zero },
     });
     try source.results.append(allocator, r0);
-    // Scans 1 and 2: failure (run past canned list returns error.Unexpected).
-    // Scan 3: success (we add one more canned result).
     const r3 = try cannedResult(allocator, &.{
         .{ .rel_path = "p/a.html", .kind = .plan, .size = 2, .mtime = .zero },
     });
@@ -2383,19 +2097,16 @@ test "scanner reports scan failure once and recovery once" {
     defer scanner.stop();
 
     const after_initial = cap.writer.end;
-    scanner.runScan(); // first failure
+    scanner.runScan();
     const after_first_failure = cap.writer.end;
-    scanner.runScan(); // second failure (no new output)
+    scanner.runScan();
     const after_second_failure = cap.writer.end;
-    scanner.runScan(); // recovery
+    scanner.runScan();
     const after_recovery = cap.writer.end;
 
-    // First failure is reported.
     const failure_out = cap.buffer[after_initial..after_first_failure];
     try std.testing.expect(std.mem.indexOf(u8, failure_out, "matcha serve: scan failed") != null);
-    // Second failure is silent (dedup).
     try std.testing.expectEqual(@as(usize, 0), cap.buffer[after_first_failure..after_second_failure].len);
-    // Recovery is reported.
     const recovery_out = cap.buffer[after_second_failure..after_recovery];
     try std.testing.expect(std.mem.indexOf(u8, recovery_out, "matcha serve: scan recovered") != null);
 }
@@ -2411,7 +2122,6 @@ test "scanner keeps prior catalog on scan failure and recovers automatically" {
         .{ .rel_path = "p/a.html", .kind = .plan, .size = 1, .mtime = .zero },
     });
     try source.results.append(allocator, r0);
-    // Recovery scan with a new size.
     const r1 = try cannedResult(allocator, &.{
         .{ .rel_path = "p/a.html", .kind = .plan, .size = 42, .mtime = .zero },
     });
@@ -2423,11 +2133,9 @@ test "scanner keeps prior catalog on scan failure and recovers automatically" {
     scanner.initialScan();
     defer scanner.stop();
 
-    // Force a failing scan by running past the canned list.
     scanner.runScan();
     try std.testing.expect(scanner.last_scan_failed);
 
-    // Prior catalog still available.
     {
         var guard = scanner.snapshotLock();
         defer guard.release();
@@ -2435,7 +2143,6 @@ test "scanner keeps prior catalog on scan failure and recovers automatically" {
         try std.testing.expectEqual(@as(usize, 1), catalog.entries.len);
     }
 
-    // Recovery scan replaces the catalog.
     scanner.runScan();
     try std.testing.expect(!scanner.last_scan_failed);
     {
@@ -2453,7 +2160,6 @@ test "scanner diagnostics never print embedded document contents" {
     fake_scan_state = &source;
     defer fake_scan_state = null;
 
-    // Warning reason is a short diagnostic string, never the file contents.
     const r0 = try cannedResultWithWarnings(allocator, &.{
         .{ .rel_path = "p/a.html", .kind = .plan, .size = 1, .mtime = .zero },
     }, &.{
@@ -2468,8 +2174,6 @@ test "scanner diagnostics never print embedded document contents" {
     defer scanner.stop();
 
     const out = cap.written();
-    // Diagnostic must not contain the absolute root.
     try std.testing.expect(std.mem.indexOf(u8, out, "/tmp/test") == null);
-    // Diagnostic must not contain a JSON object body from an embedded doc.
     try std.testing.expect(std.mem.indexOf(u8, out, "{\"title\"") == null);
 }

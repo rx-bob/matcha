@@ -1,6 +1,6 @@
 const std = @import("std");
 
-const cli = @import("cli.zig");
+const cli = @import("../cli.zig");
 const serve = @import("serve.zig");
 const serve_catalog = @import("serve_catalog.zig");
 const serve_routes = @import("serve_routes.zig");
@@ -30,8 +30,6 @@ test "serve integration workflow: catalog, artifacts, and refresh without fixed-
         \\</body></html>
     ;
 
-    // Initial artifacts: one explicit-project plan, one fallback-directory map,
-    // and one fallback-to-filename title plan.
     try tmp.dir.makePath("nested");
     try tmp.dir.makePath("project-one");
     try tmp.dir.writeFile("project-one/plan.html", plan_alpha);
@@ -87,8 +85,6 @@ test "serve integration workflow: catalog, artifacts, and refresh without fixed-
     try std.testing.expect(std.mem.indexOf(u8, alpha_response, "Content-Type: text/html; charset=utf-8") != null);
     try std.testing.expectEqualStrings(plan_alpha, alpha_body);
 
-    // Add a new nested map artifact and refresh the live snapshot without waiting
-    // for background intervals.
     const map_delta =
         \\<!DOCTYPE html><html><head><title>Added Map</title></head><body>
         \\<script type="application/json" id="map-data">{"title":"Delta","project":"Project One","diagramKind":"class"}</script>
@@ -107,7 +103,6 @@ test "serve integration workflow: catalog, artifacts, and refresh without fixed-
     const added_body = bodyFromResponse(added_response);
     try std.testing.expectEqualStrings(map_delta, added_body);
 
-    // Remove one previously discovered artifact and refresh again.
     try tmp.dir.deleteFile("nested/beta-map.html");
     scanner.runScan();
 

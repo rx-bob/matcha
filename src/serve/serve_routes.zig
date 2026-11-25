@@ -1,22 +1,11 @@
 const std = @import("std");
 
-/// Errors raised while parsing or validating a catalog-safe artifact URL.
 pub const RouteError = error{
-    /// Malformed percent-encoding (missing or non-hex digits after `%`), an
-    /// empty artifact identifier, or a request path that does not match the
-    /// `/artifacts/` route prefix.
     MalformedEncoding,
-    /// A NUL byte appeared either literally in the request or as the decoded
-    /// result of a `%00` sequence.
     NulByte,
-    /// The decoded path begins with `/` and would address an absolute location.
     AbsolutePath,
-    /// A path segment equals `..` and would traverse above the serving root.
     ParentTraversal,
-    /// A backslash appeared in the decoded path. Forward slashes are the only
-    /// accepted separator so platform-specific variants cannot bypass policy.
     PlatformSeparator,
-    /// An empty path segment (`//`) appeared in the decoded path.
     EmptySegment,
     OutOfMemory,
 };
@@ -24,7 +13,6 @@ pub const RouteError = error{
 const route_prefix: []const u8 = "/artifacts/";
 const hex_digits: []const u8 = "0123456789ABCDEF";
 
-/// RFC 3986 unreserved characters that are safe to emit verbatim in a URL.
 fn isUnreserved(byte: u8) bool {
     return switch (byte) {
         'A'...'Z', 'a'...'z', '0'...'9', '-', '_', '.', '~' => true,
@@ -32,8 +20,6 @@ fn isUnreserved(byte: u8) bool {
     };
 }
 
-/// Return the numeric value of a single hex digit, or `null` when the byte is
-/// not a hex digit.
 fn hexValue(byte: u8) ?u8 {
     return switch (byte) {
         '0'...'9' => byte - '0',
@@ -43,10 +29,6 @@ fn hexValue(byte: u8) ?u8 {
     };
 }
 
-/// Percent-encode a normalized relative path into the path component of a
-/// catalog-safe artifact URL. Forward slashes are preserved as separators;
-/// every other byte outside the unreserved set is encoded as uppercase `%XX`.
-/// The returned slice is owned by the caller.
 pub fn encodeArtifactPath(
     allocator: std.mem.Allocator,
     rel_path: []const u8,
@@ -69,11 +51,6 @@ fn hexDigitsNibble(nibble: u8) u8 {
     return hex_digits[nibble & 0x0f];
 }
 
-/// Write a full catalog URL (`/artifacts/<encoded>`) for `rel_path` directly to
-/// `writer` without allocating. The output is deterministic for a given
-/// relative path so bookmarks survive rescans as long as the relative file
-/// path is unchanged. The encoded form never contains JSON-special characters
-/// (`"`, `\`, control bytes) so it can be embedded in a JSON string verbatim.
 pub fn writeArtifactUrl(
     writer: *std.Io.Writer,
     rel_path: []const u8,
@@ -90,11 +67,6 @@ pub fn writeArtifactUrl(
     }
 }
 
-/// Strictly percent-decode `encoded` exactly once. `%` must be followed by two
-/// hex digits; anything else is `MalformedEncoding`. Literal NUL bytes in the
-/// input and `%00` sequences are rejected as `NulByte`. The caller must
-/// separately validate the decoded result for path safety with
-/// `validateRelativePath`.
 fn percentDecode(
     allocator: std.mem.Allocator,
     encoded: []const u8,
@@ -120,9 +92,6 @@ fn percentDecode(
     return out.toOwnedSlice(allocator);
 }
 
-/// Validate a decoded relative path for catalog safety. Rejects empty paths,
-/// NUL bytes, backslashes, leading slashes (absolute paths), empty segments
-/// (`//`), and parent-traversal (`..`) segments.
 pub fn validateRelativePath(decoded: []const u8) RouteError!void {
     if (decoded.len == 0) return error.MalformedEncoding;
     if (decoded[0] == '/') return error.AbsolutePath;
@@ -135,11 +104,6 @@ pub fn validateRelativePath(decoded: []const u8) RouteError!void {
     }
 }
 
-/// Parse an HTTP request path matching `/artifacts/<encoded-relative-path>`
-/// into a validated, catalog-safe relative path. The route prefix is stripped,
-/// the remainder is decoded exactly once, and the result is validated. Returns
-/// an owned slice on success or a `RouteError` describing why the request was
-/// rejected. The caller owns the returned slice.
 pub fn parseArtifactRoute(
     allocator: std.mem.Allocator,
     request_path: []const u8,
@@ -153,9 +117,6 @@ pub fn parseArtifactRoute(
     return decoded;
 }
 
-/// Build the full catalog URL (`/artifacts/<encoded>`) for a relative path.
-/// The result is owned by the caller and is deterministic for a given
-/// relative path, so bookmarks survive rescans.
 pub fn artifactUrl(
     allocator: std.mem.Allocator,
     rel_path: []const u8,
@@ -185,7 +146,6 @@ test "encodeArtifactPath encodes spaces and special characters" {
 
 test "encodeArtifactPath encodes unicode as utf8 percent bytes" {
     const allocator = std.testing.allocator;
-    // "café" → bytes 63 61 66 c3 a9 → "caf%c3%a9"
     const encoded = try encodeArtifactPath(allocator, "café/map.html");
     defer allocator.free(encoded);
     try std.testing.expectEqualStrings("caf%C3%A9/map.html", encoded);
@@ -230,7 +190,6 @@ test "percentDecode rejects encoded nul bytes" {
 
 test "percentDecode decodes exactly once (no double decode)" {
     const allocator = std.testing.allocator;
-    // "%252e" decodes once to "%2e" (literal), not to ".".
     const decoded = try percentDecode(allocator, "%252e");
     defer allocator.free(decoded);
     try std.testing.expectEqualStrings("%2e", decoded);
@@ -308,8 +267,6 @@ test "parseArtifactRoute rejects parent traversal" {
 
 test "parseArtifactRoute rejects double-encoded traversal" {
     const allocator = std.testing.allocator;
-    // "%252e%252e" decodes once to "%2e%2e" which is not "..", so it passes
-    // validation and demonstrates single-decode safety.
     const parsed = try parseArtifactRoute(allocator, "/artifacts/%252e%252e/x.html");
     defer allocator.free(parsed);
     try std.testing.expectEqualStrings("%2e%2e/x.html", parsed);
@@ -359,7 +316,6 @@ test "artifactUrl unchanged across identical relative paths" {
     const rel_path = "proj/plan.html";
     const url1 = try artifactUrl(allocator, rel_path);
     defer allocator.free(url1);
-    // Simulate a rescan producing the same rel_path: the URL must match.
     const url2 = try artifactUrl(allocator, rel_path);
     defer allocator.free(url2);
     try std.testing.expectEqualStrings(url1, url2);

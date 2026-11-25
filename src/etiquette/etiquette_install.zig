@@ -1,20 +1,15 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
-const path = @import("path.zig");
+const path = @import("../path.zig");
 
-/// Bound native configuration and global ignore files so a malformed file
-/// cannot make installation allocate without limit.
 pub const max_file_bytes: usize = 256 * 1024;
 pub const ignore_pattern = "etiquette/";
 pub const codex_session_start = "SessionStart";
 pub const codex_user_prompt_submit = "UserPromptSubmit";
-/// Antigravity CLI user-level hooks use named groups keyed by event name.
 pub const agy_session_start = "SessionStart";
 pub const agy_pre_invocation = "PreInvocation";
 pub const agy_group_name = "matcha-etiquette";
-/// Separately identifiable commands let one executable serve both events and
-/// let the adapter recover the kind when a payload omits `hookEventName`.
 pub const agy_session_start_command = "session-start";
 pub const agy_pre_invocation_command = "pre-invocation";
 
@@ -35,7 +30,6 @@ pub fn targetFromName(name: []const u8) ?Target {
     return null;
 }
 
-/// The two agy hook commands installed for one event each.
 pub const AgyCommands = struct {
     session_start: []const u8,
     pre_invocation: []const u8,
@@ -43,12 +37,8 @@ pub const AgyCommands = struct {
 
 pub const InstallInputs = struct {
     environment: *const std.process.Environ.Map,
-    /// Tests and launchers can pin the Matcha executable that native hooks call.
     matcha_exe_path: ?[]const u8 = null,
-    /// Relative paths are resolved against this directory. Git also resolves a
-    /// relative core.excludesFile against it.
     cwd: ?[]const u8 = null,
-    /// Tests can replace the Git program without changing the process PATH.
     git_program: []const u8 = "git",
 };
 
@@ -81,9 +71,6 @@ const PreparedAgy = struct {
     desired: []const u8,
 };
 
-/// Install the supported direct-session target(s). All names are validated by
-/// the caller before this function is entered, and every target file is read
-/// and validated before the first write.
 pub fn install(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -314,10 +301,6 @@ fn stateLabel(state: FileState) []const u8 {
     };
 }
 
-/// Resolve installed, supported harnesses. Codex is considered installed when
-/// CODEX_HOME is explicit, ~/.codex exists, or a codex executable is on PATH.
-/// Droid is considered installed when ~/.factory exists or droid is on PATH.
-/// agy is considered installed when ~/.gemini exists or agy is on PATH.
 pub fn installedTargetsAlloc(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -435,7 +418,6 @@ pub fn hookCommandAlloc(
     return std.fmt.allocPrint(allocator, "{s} etiquette hook {s}", .{ quoted, target.name() });
 }
 
-/// Build one agy hook command with a distinct subcommand per event.
 pub fn agyHookCommandAlloc(
     allocator: std.mem.Allocator,
     matcha_exe: []const u8,
@@ -461,8 +443,6 @@ fn shellQuoteAlloc(allocator: std.mem.Allocator, value: []const u8) ![]u8 {
     return out.toOwnedSlice(allocator);
 }
 
-/// Append the directory-only ignore rule once. Existing bytes, comments,
-/// custom paths and the final newline style are preserved.
 pub fn appendIgnorePatternAlloc(allocator: std.mem.Allocator, existing: []const u8) ![]u8 {
     if (hasIgnorePattern(existing)) return allocator.dupe(u8, existing);
 
@@ -563,13 +543,6 @@ pub fn mergeCodexHooksAlloc(
     return std.json.Stringify.valueAlloc(allocator, document.value, .{});
 }
 
-/// Merge the two Matcha registrations into the user-level agy file, which maps
-/// named hook groups to event arrays. agy stores `SessionStart` and
-/// `PreInvocation` handlers flat; only `PreToolUse`/`PostToolUse` use the
-/// `matcher` + `hooks` wrapper. Unrelated groups, their `enabled` flags,
-/// matchers and handlers are preserved. Stale Matcha agy commands are removed
-/// from every group first, so reinstalling leaves one effective command per
-/// event and produces identical bytes.
 pub fn mergeAgyHooksAlloc(
     allocator: std.mem.Allocator,
     existing: []const u8,
@@ -601,8 +574,6 @@ pub fn mergeAgyHooksAlloc(
     return std.json.Stringify.valueAlloc(allocator, document.value, .{});
 }
 
-/// Event names documented for agy. Only these keys are treated as arrays; a
-/// group may also carry metadata such as `enabled`.
 const agy_event_names = [_][]const u8{
     "SessionStart",
     "PreToolUse",
@@ -632,8 +603,6 @@ fn removeMatchaAgyHandlers(
                 return error.InvalidHooksShape;
             }
 
-            // Flat events list handler objects directly. Tool events wrap them
-            // in a matcher group whose `hooks` array holds the handlers.
             if (entry.object.getPtr("hooks")) |handlers| {
                 if (handlers.* != .array) {
                     try stderr.print("Invalid agy hooks file {s}: {s}.{s}[].hooks must be an array\n", .{ hooks_path, group_name, event_name });
@@ -649,8 +618,6 @@ fn removeMatchaAgyHandlers(
                     handler_index += 1;
                 }
                 if (handlers.array.items.len == 0) {
-                    // A matcher group whose only handler was a stale Matcha
-                    // command is dropped so reinstalling converges.
                     _ = event.array.orderedRemove(group_index);
                     continue;
                 }
@@ -684,16 +651,12 @@ fn appendAgyHandler(
         return error.InvalidHooksShape;
     }
 
-    // SessionStart and PreInvocation are flat handler lists in agy, so the
-    // handler object is appended directly rather than wrapped in `hooks`.
     var handler: std.json.ObjectMap = .empty;
     try handler.put(allocator, "type", .{ .string = "command" });
     try handler.put(allocator, "command", .{ .string = hook_command });
     try event.array.append(.{ .object = handler });
 }
 
-/// Match a command produced by any Matcha agy registration, including the
-/// bare `etiquette hook agy` form and the two supported subcommands.
 fn isMatchaAgyHook(command: ?std.json.Value) bool {
     const value = command orelse return false;
     if (value != .string) return false;
@@ -813,8 +776,6 @@ fn isMatchaHook(command: ?std.json.Value, target: Target) bool {
     const value = command orelse return false;
     if (value != .string) return false;
     const trimmed = std.mem.trim(u8, value.string, " \t\r\n");
-    // agy registrations are matched by `isMatchaAgyHook`, which understands
-    // the per-event subcommands.
     const suffix = switch (target) {
         .codex => "etiquette hook codex",
         .droid => "etiquette hook droid",
@@ -1094,8 +1055,6 @@ fn codexHooksPathAlloc(
     return makeAbsoluteAlloc(allocator, cwd, default_path);
 }
 
-/// Antigravity CLI loads user-level hooks from a fixed location. There is no
-/// documented environment override, and its settings.json hooks are ignored.
 fn agyHooksPathAlloc(
     allocator: std.mem.Allocator,
     environment: *const std.process.Environ.Map,

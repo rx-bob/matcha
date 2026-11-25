@@ -84,9 +84,6 @@ test "handleConnection drains request headers" {
     var scanner = matcha.serve_catalog.Scanner.init(io, std.testing.allocator, "/", 5, matcha.serve_catalog.scan);
     defer scanner.stop();
 
-    // The header line exceeds the handler's 4096 byte read buffer. It is only
-    // seen at all once the handler consumes the request line's delimiter and
-    // drains every header line.
     const prefix = "GET / HTTP/1.1\r\nHost: localhost\r\nX-Long: ";
     const suffix = "\r\n\r\n";
     var request_buffer: [prefix.len + 5000 + suffix.len]u8 = undefined;

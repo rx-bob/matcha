@@ -1,7 +1,7 @@
 const std = @import("std");
-const etiquette = @import("etiquette.zig");
+const etiquette = @import("../etiquette/etiquette.zig");
 const options = @import("loop_options.zig");
-const path = @import("path.zig");
+const path = @import("../path.zig");
 
 pub const Config = struct {
     schema_version: u32 = 1,
@@ -23,11 +23,9 @@ pub const Config = struct {
     output_mode: options.OutputMode = .live,
     log_dir: ?[]const u8 = null,
     extra_backend_args: []const []const u8 = &.{},
-    /// User-level only. Never merged from a project loop config.
     etiquette_reminder_every: u32 = etiquette.default_reminder_every,
 };
 
-/// Owned resolution; all merged strings and arrays live until deinit.
 pub const Resolved = struct {
     arena: *std.heap.ArenaAllocator,
     run: options.RunOptions,
@@ -337,7 +335,6 @@ fn applyVerifier(a: std.mem.Allocator, settings: *Config, value: std.json.Value,
     }
 }
 
-/// Bare names remain late-bound to the invocation PATH. Paths capture their source base.
 pub fn resolveExecutablePath(a: std.mem.Allocator, io: std.Io, base: []const u8, value: []const u8) ![]const u8 {
     if (value.len == 0 or std.mem.indexOfScalar(u8, value, 0) != null) return error.InvalidExecutable;
     const path_bearing = std.mem.indexOfScalar(u8, value, '/') != null or
@@ -430,9 +427,6 @@ pub fn loadWithDiagnostic(allocator: std.mem.Allocator, io: std.Io, diagnostic: 
     return loadAtPathWithDiagnostic(allocator, io, config_path, diagnostic);
 }
 
-/// Read only the user-level etiquette interval. Native adapters use this so a
-/// project loop config cannot change the global schedule. A missing file or key
-/// yields the default.
 pub fn loadEtiquetteReminderEvery(allocator: std.mem.Allocator, io: std.Io, diagnostic: *std.Io.Writer) !u32 {
     const config_path = try configPathAlloc(allocator);
     defer allocator.free(config_path);
@@ -483,8 +477,6 @@ pub fn saveAtPath(allocator: std.mem.Allocator, io: std.Io, config_path: []const
 
     const temp_path = try std.fmt.allocPrint(allocator, "{s}.tmp", .{config_path});
     defer allocator.free(temp_path);
-    // Interactive editing changes only its four controls. Preserve key presence
-    // as well as values for settings it does not edit.
     const original = std.Io.Dir.cwd().readFileAlloc(io, config_path, allocator, .limited(64 * 1024)) catch |err| switch (err) {
         error.FileNotFound => try allocator.dupe(u8, "{}"),
         else => return err,

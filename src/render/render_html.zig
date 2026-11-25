@@ -29,10 +29,10 @@ fn faviconDataUrl(comptime png: []const u8) []const u8 {
     };
 }
 
-const coral_favicon_url = faviconDataUrl(@embedFile("../assets/favicon-coral.png"));
-const chonk_favicon_url = faviconDataUrl(@embedFile("../assets/favicon-chonk.png"));
-const uji_favicon_url = faviconDataUrl(@embedFile("../assets/favicon-uji.png"));
-const eva_favicon_url = faviconDataUrl(@embedFile("../assets/favicon-eva-01.png"));
+const coral_favicon_url = faviconDataUrl(@embedFile("../../assets/favicon-coral.png"));
+const chonk_favicon_url = faviconDataUrl(@embedFile("../../assets/favicon-chonk.png"));
+const uji_favicon_url = faviconDataUrl(@embedFile("../../assets/favicon-uji.png"));
+const eva_favicon_url = faviconDataUrl(@embedFile("../../assets/favicon-eva-01.png"));
 
 const plan_boot_script =
     \\<script>
@@ -69,9 +69,6 @@ pub fn writePlanHtml(io: std.Io, output_path: []const u8, title: []const u8, pay
     try file.writeStreamingAll(io, "</title>\n");
     try file.writeStreamingAll(io, "  <meta charset=\"UTF-8\">\n");
     try file.writeStreamingAll(io, "  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n");
-    // Critical for serve_catalog.zig prefix classification:
-    // Emit plan-data before the embedded favicon images and plan.css stylesheet
-    // so id="plan-data" always falls well within classify_prefix_bytes (64 KB).
     try file.writeStreamingAll(io, "  <script type=\"application/json\" id=\"plan-data\">\n");
     try writeEmbeddedJson(io, file, payload);
     try file.writeStreamingAll(io, "\n  </script>\n");
@@ -256,13 +253,11 @@ test "plan HTML render emits required markers and title" {
     try std.testing.expect(std.mem.indexOf(u8, html, "matcha-eva-theme") != null);
     try std.testing.expect(std.mem.indexOf(u8, html, "\"extra_field\":\"kept\"") != null);
 
-    // Plan HTML must not inline flat theme stylesheets or legacy plan theme key
     try std.testing.expect(std.mem.indexOf(u8, html, "matcha-plan-theme") == null);
     for (assets.themes) |theme| {
         try std.testing.expect(std.mem.indexOf(u8, html, theme.name) == null);
     }
 
-    // id="plan-data" must be placed before <style> and reside within the first 4 KB
     const plan_data_pos = std.mem.indexOf(u8, html, "id=\"plan-data\"").?;
     try std.testing.expect(plan_data_pos < 4096);
     const style_pos = std.mem.indexOf(u8, html, "<style>").?;
@@ -322,7 +317,6 @@ test "map HTML render emits required markers and title" {
     try std.testing.expect(std.mem.indexOf(u8, html, "id=\"map-data\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, html, "window.MAP_DATA") != null);
     try std.testing.expect(std.mem.indexOf(u8, html, "matcha-map-theme") != null);
-    // Maps continue to inline assets.themes
     try std.testing.expect(std.mem.indexOf(u8, html, assets.themes[0].name) != null);
 }
 

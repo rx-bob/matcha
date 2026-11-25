@@ -43,7 +43,6 @@ export function computeChildPath(
   return `${parentPath}/${childName}`
 }
 
-/** Assigns stable sequential ids (`file-0`, `file-1`, ...) to file rows in tree order, keyed by path. */
 export function buildFileIdMap(trees: FileTree[]): Map<string, string> {
   const ids = new Map<string, string>()
   let index = 0

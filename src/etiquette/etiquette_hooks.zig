@@ -1,22 +1,17 @@
 const std = @import("std");
 
 const etiquette = @import("etiquette.zig");
-const path = @import("path.zig");
+const path = @import("../path.zig");
 
-/// Maximum hook event bytes read from stdin.
 pub const max_event_bytes: usize = 1024 * 1024;
 
-/// Maximum opaque session identifier bytes accepted before encoding.
 pub const max_session_id_bytes: usize = 96;
-/// Maximum opaque host event identity bytes accepted for deduplication.
 pub const max_turn_id_bytes: usize = 96;
 
 pub const harness_codex = "codex";
 pub const harness_droid = "droid";
 pub const harness_agy = "agy";
 
-/// Supplies the user's reminder interval only when a session activates.
-/// Prompt turns read the interval already pinned in the session record.
 pub const StartupInterval = struct {
     context: *anyopaque,
     getFn: *const fn (*anyopaque) anyerror!u32,
@@ -54,31 +49,21 @@ pub const StateError = std.mem.Allocator.Error || error{
     MissingHome,
 };
 
-/// Shared per-session activation record for native hook adapters.
-///
-/// Only activation and the worker submission count live here. Raw prompts,
-/// rule text and transcripts never enter this file.
 pub const SessionState = struct {
     schema_version: u32 = 1,
     harness: []const u8,
     session_id: []const u8,
     cwd: []const u8,
     active: bool = true,
-    /// Pinned from the global user setting when this session activates.
     interval: u32 = etiquette.default_reminder_every,
     submissions: u32 = 0,
-    /// Stable host event identity used to deduplicate repeated hook calls.
     last_turn_id: ?[]const u8 = null,
-    /// Transcript cursor for hosts that expose user turns through a JSONL
-    /// transcript. Only positions are stored; transcript content never enters
-    /// this record. The defaults keep pre-agy records readable.
     transcript_offset: u64 = 0,
     transcript_records: u64 = 0,
     transcript_user_inputs: u64 = 0,
     transcript_discarding_long_line: bool = false,
 };
 
-/// Position-only view of the agy transcript cursor.
 pub const CursorSnapshot = struct {
     offset: u64 = 0,
     records: u64 = 0,
@@ -91,18 +76,12 @@ pub const SessionSnapshot = struct {
     cursor: CursorSnapshot,
 };
 
-/// One observation of a host transcript, reported by the adapter.
 pub const AgyObservation = struct {
     cursor: CursorSnapshot,
-    /// The scan reset its cursor because the transcript rotated or truncated.
     truncated: bool = false,
-    /// Identity of the single user submission seen in this scan. Null when the
-    /// scan observed no new boundary or the host exposes no boundary at all.
     turn_id: ?[]const u8 = null,
 };
 
-/// Stores one small activation record per harness and opaque session ID.
-/// The default root is outside any project at `~/.matcha/etiquette`.
 pub const StateStore = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -120,7 +99,6 @@ pub const StateStore = struct {
         self.allocator.free(self.root);
     }
 
-    /// Check for an existing activation without reading rules or creating state.
     pub fn hasSession(self: *const StateStore, harness: []const u8, session_id: []const u8) !bool {
         const file_path = try statePathAlloc(self.allocator, self.root, harness, session_id);
         defer self.allocator.free(file_path);
@@ -135,10 +113,6 @@ pub const StateStore = struct {
         return true;
     }
 
-    /// Claim the first activation for a session.
-    ///
-    /// The exclusive create is the idempotence boundary: a repeated startup or
-    /// resume sees the existing record and returns false without rewriting it.
     pub fn activate(
         self: *const StateStore,
         harness: []const u8,
@@ -178,11 +152,6 @@ pub const StateStore = struct {
         return true;
     }
 
-    /// Carry an existing conversation into a replacement session identifier.
-    ///
-    /// The previous record is read under its submission lock. The replacement
-    /// is claimed exclusively and keeps the pinned interval, submission count
-    /// and replay identity. The previous record is never rewritten.
     pub fn carryOver(
         self: *const StateStore,
         harness: []const u8,
@@ -240,9 +209,6 @@ pub const StateStore = struct {
         return if (carried) .carried else .already_present;
     }
 
-    /// Record one distinct host submission and report whether a reminder is
-    /// due. The lock covers the read, decision and atomic replacement so
-    /// overlapping hook processes cannot lose or duplicate a count.
     pub fn submit(
         self: *const StateStore,
         harness: []const u8,
@@ -298,9 +264,6 @@ pub const StateStore = struct {
         };
     }
 
-    /// Read the activation record and its transcript cursor without locking.
-    /// Records are replaced atomically, so a reader sees a complete record.
-    /// Returns null when the session never activated.
     pub fn cursorSnapshot(
         self: *const StateStore,
         harness: []const u8,
@@ -330,14 +293,6 @@ pub const StateStore = struct {
         };
     }
 
-    /// Commit one transcript scan and, when it revealed a new user submission,
-    /// advance the shared reminder schedule. The cursor and the submission are
-    /// written under one lock and one atomic replacement.
-    ///
-    /// A repeated submission identity is neutral and does not advance the
-    /// count. A cursor that moved backwards without a truncation signal is
-    /// treated as stale and is not written. Returns `.neutral` when no session
-    /// record exists, the session is inactive, or nothing was recorded.
     pub fn recordAgyObservation(
         self: *const StateStore,
         harness: []const u8,
@@ -448,20 +403,14 @@ fn replaceStateAtomically(
 }
 
 pub const SubmitResult = enum {
-    /// No activation record, inactive session, or a replay of the same turn.
     neutral,
-    /// The turn was recorded but no reminder is due.
     none,
-    /// The turn was recorded and the caller should emit one reminder.
     reminder,
 };
 
 pub const CarryResult = enum {
-    /// No usable previous record, or the identifiers were the same.
     none,
-    /// The replacement record was created with the previous counters.
     carried,
-    /// The replacement record already existed and was left untouched.
     already_present,
 };
 
@@ -469,10 +418,6 @@ fn normalizedInterval(interval: u32) u32 {
     return if (interval == 0) etiquette.default_reminder_every else interval;
 }
 
-/// Load the ordered startup block and claim a session exactly once.
-///
-/// Returns null for a managed Matcha child, an absent or empty rule set, or an
-/// already claimed session. The caller owns a returned block.
 pub fn startSession(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -497,8 +442,6 @@ pub fn startSession(
     return block;
 }
 
-/// Matcha-managed loop children carry this marker and must never touch native
-/// adapter state or receive a second copy of the rules.
 pub fn isManagedChild(environment: *const std.process.Environ.Map) bool {
     return environment.get("MATCHA_LOOP_ID") != null;
 }
@@ -511,7 +454,6 @@ pub fn validTurnId(turn_id: []const u8) bool {
     return turn_id.len > 0 and turn_id.len <= max_turn_id_bytes;
 }
 
-/// Build the filesystem-safe record path without creating anything.
 pub fn statePathAlloc(
     allocator: std.mem.Allocator,
     root: []const u8,
@@ -777,14 +719,12 @@ test "agy observation stores the cursor and deduplicates one user turn" {
     };
     try std.testing.expectEqual(SubmitResult.none, try store.recordAgyObservation(harness_agy, "conversation", first));
 
-    // A later invocation in the same user turn never submits again.
     const replay = AgyObservation{
         .cursor = .{ .offset = 160, .records = 3, .user_inputs = 1 },
         .turn_id = "user-1",
     };
     try std.testing.expectEqual(SubmitResult.neutral, try store.recordAgyObservation(harness_agy, "conversation", replay));
 
-    // The second user turn submits, but a stale cursor scan is ignored.
     const second = AgyObservation{
         .cursor = .{ .offset = 220, .records = 5, .user_inputs = 2 },
         .turn_id = "user-2",
@@ -825,7 +765,6 @@ test "agy observation reminds on the third and fifth turns at interval two" {
         try std.testing.expectEqual(expected, try store.recordAgyObservation(harness_agy, "conversation", observation));
     }
 
-    // Ending after the fifth turn produces no sixth submission.
     try std.testing.expectEqual(SubmitResult.neutral, try store.recordAgyObservation(harness_agy, "conversation", .{
         .cursor = .{ .offset = 600, .records = 7, .user_inputs = 5 },
     }));

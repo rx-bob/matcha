@@ -68,7 +68,6 @@ describe("mtimeToMillis", () => {
     expect(mtimeToMillis(Number.POSITIVE_INFINITY)).toBeNull()
   })
   it("handles large nanosecond values safely via BigInt path", () => {
-    // 2026-07 in ns ≈ 1.78e18, exceeds MAX_SAFE_INTEGER
     const ns = 1_753_440_000_000_000_000
     const ms = mtimeToMillis(ns)
     expect(ms).not.toBeNull()
@@ -82,7 +81,6 @@ describe("formatMtime", () => {
     const formatted = formatMtime(1_753_440_000_000_000_000)
     expect(formatted).not.toBe("")
     expect(formatted.length).toBeGreaterThan(0)
-    // Should contain a 4-digit year.
     expect(/\d{4}/.test(formatted)).toBe(true)
   })
   it("returns an empty string for invalid values", () => {
@@ -137,7 +135,6 @@ describe("toArtifactDisplay", () => {
     expect(display.status).toBe("")
     expect(display.generatedAt).toBe("")
     expect(display.diagramKind).toBe("")
-    // No broken labels.
     expect(display.title).not.toContain("undefined")
     expect(display.status).not.toContain("null")
   })

@@ -13,72 +13,72 @@ pub const ThemeAsset = struct {
 
 pub const plan_js: TextAsset = .{
     .name = "plan.js",
-    .contents = @embedFile("../assets/client/plan.js"),
+    .contents = @embedFile("../../assets/client/plan.js"),
 };
 
 pub const plan_css: TextAsset = .{
     .name = "plan.css",
-    .contents = @embedFile("../assets/plan.css"),
+    .contents = @embedFile("../../assets/plan.css"),
 };
 
 pub const plan_components_css: TextAsset = .{
     .name = "plan-components.css",
-    .contents = @embedFile("../assets/client/plan-components.css"),
+    .contents = @embedFile("../../assets/client/plan-components.css"),
 };
 
 pub const map_js: TextAsset = .{
     .name = "map.js",
-    .contents = @embedFile("../assets/client/map.js"),
+    .contents = @embedFile("../../assets/client/map.js"),
 };
 
 pub const map_css: TextAsset = .{
     .name = "map.css",
-    .contents = @embedFile("../assets/client/map.css"),
+    .contents = @embedFile("../../assets/client/map.css"),
 };
 
 pub const serve_js: TextAsset = .{
     .name = "serve.js",
-    .contents = @embedFile("../assets/client/serve.js"),
+    .contents = @embedFile("../../assets/client/serve.js"),
 };
 
 pub const serve_css: TextAsset = .{
     .name = "serve.css",
-    .contents = @embedFile("../assets/client/serve.css"),
+    .contents = @embedFile("../../assets/client/serve.css"),
 };
 
 pub const llm_output_format: TextAsset = .{
     .name = "llm_output_format.txt",
-    .contents = @embedFile("../schemas/llm_output_format.txt"),
+    .contents = @embedFile("../../schemas/llm_output_format.txt"),
 };
 
 pub const llm_uml_output_format: TextAsset = .{
     .name = "llm_uml_output_format.txt",
-    .contents = @embedFile("../schemas/llm_uml_output_format.txt"),
+    .contents = @embedFile("../../schemas/llm_uml_output_format.txt"),
 };
 
 pub const loop_initial: TextAsset = .{
     .name = "loop_initial.md",
-    .contents = @embedFile("../prompts/loop_initial.md"),
+    .contents = @embedFile("../../prompts/loop_initial.md"),
 };
 
 pub const loop_continuation: TextAsset = .{
     .name = "loop_continuation.md",
-    .contents = @embedFile("../prompts/loop_continuation.md"),
+    .contents = @embedFile("../../prompts/loop_continuation.md"),
 };
 
 pub const loop_verifier: TextAsset = .{
     .name = "loop_verifier.md",
-    .contents = @embedFile("../prompts/loop_verifier.md"),
+    .contents = @embedFile("../../prompts/loop_verifier.md"),
 };
 
 pub const loop_objective_updated: TextAsset = .{
     .name = "loop_objective_updated.md",
-    .contents = @embedFile("../prompts/loop_objective_updated.md"),
+    .contents = @embedFile("../../prompts/loop_objective_updated.md"),
 };
 
 pub const loop_budget_limit: TextAsset = .{
     .name = "loop_budget_limit.md",
-    .contents = @embedFile("../prompts/loop_budget_limit.md"),
+    .contents = @embedFile("../../prompts/loop_budget_limit.md"),
 };
 
 pub const required_assets = [_]TextAsset{
@@ -192,7 +192,7 @@ fn theme(comptime name: []const u8) ThemeAsset {
     return .{
         .name = name,
         .path = "themes/" ++ name ++ ".css",
-        .css = @embedFile("../themes/" ++ name ++ ".css"),
+        .css = @embedFile("../../themes/" ++ name ++ ".css"),
     };
 }
 

@@ -592,8 +592,6 @@ fn writeCanonicalFloat(writer: *ToonWriter, value: f64) RenderError!void {
         return;
     }
 
-    // The upper bound is exclusive: `i64::MAX as f64` rounds up to 2^63,
-    // which is one past the last representable i64.
     if (@trunc(value) == value and value >= -9223372036854775808.0 and value < 9223372036854775808.0) {
         const integer: i64 = @intFromFloat(value);
         try writer.out.print(writer.allocator, "{d}", .{integer});

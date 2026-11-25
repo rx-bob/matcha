@@ -1,27 +1,27 @@
 const std = @import("std");
 const c = std.c;
 
-const assets = @import("assets.zig");
+const assets = @import("render/assets.zig");
 const errors = @import("errors.zig");
 const path = @import("path.zig");
 const json_input = @import("json_input.zig");
-const render_html = @import("render_html.zig");
-const render_toon = @import("render_toon.zig");
+const render_html = @import("render/render_html.zig");
+const render_toon = @import("render/render_toon.zig");
 const plan_read = @import("plan_read.zig");
-const serve_options = @import("serve_options.zig");
-const serve = @import("serve.zig");
-const loop_options = @import("loop_options.zig");
-const loop_config = @import("loop_config.zig");
-const loop_models = @import("loop_models.zig");
-const loop_store = @import("loop_store.zig");
-const loop_runtime = @import("loop.zig");
-const loop_backend = @import("loop_backend.zig");
-const etiquette = @import("etiquette.zig");
-const etiquette_agy = @import("etiquette_agy.zig");
-const etiquette_codex = @import("etiquette_codex.zig");
-const etiquette_droid = @import("etiquette_droid.zig");
-const etiquette_hooks = @import("etiquette_hooks.zig");
-const etiquette_install = @import("etiquette_install.zig");
+const serve_options = @import("serve/serve_options.zig");
+const serve = @import("serve/serve.zig");
+const loop_options = @import("loop/loop_options.zig");
+const loop_config = @import("loop/loop_config.zig");
+const loop_models = @import("loop/loop_models.zig");
+const loop_store = @import("loop/loop_store.zig");
+const loop_runtime = @import("loop/loop.zig");
+const loop_backend = @import("loop/loop_backend.zig");
+const etiquette = @import("etiquette/etiquette.zig");
+const etiquette_agy = @import("etiquette/etiquette_agy.zig");
+const etiquette_codex = @import("etiquette/etiquette_codex.zig");
+const etiquette_droid = @import("etiquette/etiquette_droid.zig");
+const etiquette_hooks = @import("etiquette/etiquette_hooks.zig");
+const etiquette_install = @import("etiquette/etiquette_install.zig");
 
 pub const version = "0.1.0";
 
@@ -588,8 +588,6 @@ fn runLoopConfigWith(
     if (parsed) |*value| {
         config = value.value;
         if (config.model) |model| {
-            // Clear the borrowed JSON slice before transferring ownership so
-            // an allocation failure cannot make the outer cleanup free it.
             config.model = null;
             config.model = try allocator.dupe(u8, model);
         }
@@ -1178,8 +1176,6 @@ fn runServeCommand(
     return runServeCommandAcquired(io, args, stdout, stderr, stdin_acquirer.acquirer(), realServerRunner());
 }
 
-/// Injectable server runner so command dispatch can be exercised without
-/// starting a real blocking listener.
 pub const ServerRunner = struct {
     context: *anyopaque,
     runFn: *const fn (context: *anyopaque, io: std.Io, options: serve_options.ServeOptions, stdout: *std.Io.Writer, stderr: *std.Io.Writer) anyerror!ExitCode,
@@ -1264,13 +1260,11 @@ fn runServeCommandAcquired(
     return runner.run(io, options, stdout, stderr);
 }
 
-/// Outcome of acquiring a serve directory interactively or from arguments.
 pub const DirectoryAcquireResult = union(enum) {
     ok: []const u8,
     err: errors.CliError,
 };
 
-/// Injectable source for interactive directory acquisition.
 pub const DirectoryAcquirer = struct {
     context: *anyopaque,
     isInteractiveFn: *const fn (context: *anyopaque) bool,
@@ -1285,12 +1279,6 @@ pub const DirectoryAcquirer = struct {
     }
 };
 
-/// Acquire a serve directory when one was not supplied on the command line.
-///
-/// Non-interactive invocations return a `missing_value` error immediately so the
-/// caller can print usage and exit without blocking on stdin. Interactive
-/// invocations prompt once, accept home-relative paths, and treat an empty
-/// response or end-of-file as a clear failure rather than re-prompting.
 pub fn acquireServeDirectory(
     acquirer: DirectoryAcquirer,
     stdout: *std.Io.Writer,
@@ -1323,12 +1311,6 @@ pub fn acquireServeDirectory(
     };
 }
 
-/// Read one interactive line and consume its delimiter.
-///
-/// `takeDelimiterExclusive` leaves the newline in the reader, so a following
-/// prompt observes an empty line instead of the typed value. Interactive
-/// configuration asks for several values in a row, so each read must consume
-/// the terminator.
 fn takeInputLine(allocator: std.mem.Allocator, reader: *std.Io.Reader) DirectoryAcquireResult {
     const maybe_line = reader.takeDelimiter('\n') catch return .{ .err = .{ .path_error = "" } };
     const line = maybe_line orelse return .{ .err = .{ .missing_value = "directory" } };
@@ -2430,7 +2412,6 @@ test "serve prompted path supports home expansion" {
     const prompted_path = try std.fmt.allocPrint(allocator, "~/{s}", .{tmp_name});
     defer allocator.free(prompted_path);
 
-    // Make a matching path under home so validation passes.
     const home_target = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ home, tmp_name });
     defer allocator.free(home_target);
     std.fs.cwd().deletePath(home_target) catch {};
@@ -3072,7 +3053,7 @@ test "etiquette codex hook delivers startup once per direct session" {
     try std.testing.expect(build_index < style_index);
     try std.testing.expect(std.mem.indexOf(u8, context, "Build \"cleanly\".") != null);
 
-    const state_path = try @import("etiquette_hooks.zig").statePathAlloc(a, state_root, "codex", "session-a");
+    const state_path = try @import("etiquette/etiquette_hooks.zig").statePathAlloc(a, state_root, "codex", "session-a");
     defer a.free(state_path);
     const first_state = try std.Io.Dir.cwd().readFileAlloc(io, state_path, a, .limited(16 * 1024));
     defer a.free(first_state);
@@ -3102,7 +3083,7 @@ test "etiquette codex hook delivers startup once per direct session" {
     var empty = try runCodexHook(io, &env, state_root, config_path, start_empty);
     defer empty.deinit();
     try std.testing.expectEqual(@as(usize, 0), empty.stdout.written().len);
-    const empty_state_path = try @import("etiquette_hooks.zig").statePathAlloc(a, state_root, "codex", "session-empty");
+    const empty_state_path = try @import("etiquette/etiquette_hooks.zig").statePathAlloc(a, state_root, "codex", "session-empty");
     defer a.free(empty_state_path);
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, empty_state_path, .{}));
 
@@ -3114,7 +3095,7 @@ test "etiquette codex hook delivers startup once per direct session" {
     var managed = try runCodexHook(io, &managed_env, state_root, config_path, start_managed);
     defer managed.deinit();
     try std.testing.expectEqual(@as(usize, 0), managed.stdout.written().len);
-    const managed_state_path = try @import("etiquette_hooks.zig").statePathAlloc(a, state_root, "codex", "session-managed");
+    const managed_state_path = try @import("etiquette/etiquette_hooks.zig").statePathAlloc(a, state_root, "codex", "session-managed");
     defer a.free(managed_state_path);
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, managed_state_path, .{}));
 
@@ -3270,7 +3251,7 @@ test "etiquette codex hook reminds on sixth prompt and dedupes turn IDs" {
     defer eleventh.deinit();
     try std.testing.expect(eleventh.stdout.written().len > 0);
 
-    const hooks = @import("etiquette_hooks.zig");
+    const hooks = @import("etiquette/etiquette_hooks.zig");
     const state_a_path = try hooks.statePathAlloc(a, state_root, "codex", "session-a");
     defer a.free(state_a_path);
     const state_a_bytes = try std.Io.Dir.cwd().readFileAlloc(io, state_a_path, a, .limited(16 * 1024));
@@ -3474,7 +3455,7 @@ test "etiquette droid hook preserves lifecycle identity" {
         }
     };
 
-    const hooks = @import("etiquette_hooks.zig");
+    const hooks = @import("etiquette/etiquette_hooks.zig");
     const startup = try events.droidSession(a, "session-parent", project, "startup", null, null);
     defer a.free(startup);
     var first = try runDroidHook(io, &env, state_root, config_path, startup);
@@ -3679,7 +3660,7 @@ test "etiquette droid hook reminds on direct submits and preserves resume" {
         }
     };
 
-    const hooks = @import("etiquette_hooks.zig");
+    const hooks = @import("etiquette/etiquette_hooks.zig");
     const startup = try events.start(a, "session-droid", project, "startup");
     defer a.free(startup);
     var first = try runDroidHook(io, &env, state_root, config_path, startup);
@@ -3831,7 +3812,7 @@ test "etiquette agy hook delivers startup and user-turn reminders" {
 
     const fixture = try std.Io.Dir.cwd().readFileAlloc(
         io,
-        "tests/fixtures/etiquette/agy_delivery.jsonl",
+        "test/etiquette/agy_delivery.jsonl",
         a,
         .limited(2 * 1024 * 1024),
     );
@@ -3870,7 +3851,7 @@ test "etiquette agy hook delivers startup and user-turn reminders" {
         cases.deinit();
     }
 
-    const hooks = @import("etiquette_hooks.zig");
+    const hooks = @import("etiquette/etiquette_hooks.zig");
     var saw_meta = false;
     var steps_seen: usize = 0;
 
@@ -4032,7 +4013,7 @@ test "etiquette agy hook stays neutral for a managed child" {
     try std.testing.expectEqual(ExitCode.ok, direct.code);
     try std.testing.expect(std.mem.indexOf(u8, direct.stdout.written(), "Follow project rules.") != null);
 
-    const hooks = @import("etiquette_hooks.zig");
+    const hooks = @import("etiquette/etiquette_hooks.zig");
     const managed_path = try hooks.statePathAlloc(a, state_root, hooks.harness_agy, "conversation-managed");
     defer a.free(managed_path);
     const bytes = try std.Io.Dir.cwd().readFileAlloc(io, managed_path, a, .limited(16 * 1024));
@@ -4176,7 +4157,6 @@ test "etiquette install writes codex droid and agy hooks once" {
     const matcha_group = groups.get(etiquette_install.agy_group_name).?.object;
     try std.testing.expectEqual(@as(usize, 1), countCommandHandlers(matcha_group.get("SessionStart").?, expected_session_start));
     try std.testing.expectEqual(@as(usize, 1), countCommandHandlers(matcha_group.get("PreInvocation").?, expected_pre_invocation));
-    // agy expects SessionStart and PreInvocation handlers flat, unlike tool events.
     for ([_][]const u8{ "SessionStart", "PreInvocation" }) |event_name| {
         const handlers = matcha_group.get(event_name).?.array.items;
         try std.testing.expectEqual(@as(usize, 1), handlers.len);
@@ -4200,7 +4180,6 @@ test "etiquette install writes codex droid and agy hooks once" {
     defer a.free(ignore_second);
     try std.testing.expectEqualStrings("# keep\netiquette/\n", ignore_second);
 
-    // Selecting no harness installs every detected target.
     var detected = try runInstallCommand(io, &env, root, matcha_exe, "");
     defer detected.deinit();
     try std.testing.expectEqual(ExitCode.ok, detected.code);
@@ -4863,7 +4842,6 @@ test "configured CLI captures winning prompt and saved settings" {
         try std.testing.expectEqual(ExitCode.ok, code);
         const id = (try store.resolveLatestLoopId()).?;
         defer a.free(id);
-        // IDs contain randomness; locate the state for this objective rather than relying on sort order.
         const ids = try store.listLoopIds();
         defer {
             for (ids) |v| a.free(v);
@@ -5185,7 +5163,7 @@ test "etiquette agy CLI replays the 1.5.17 observation fixture" {
 
     const fixture = try std.Io.Dir.cwd().readFileAlloc(
         io,
-        "tests/fixtures/etiquette/agy.jsonl",
+        "test/etiquette/agy.jsonl",
         a,
         .limited(2 * 1024 * 1024),
     );
@@ -5228,7 +5206,7 @@ test "etiquette agy CLI replays the 1.5.17 observation fixture" {
         started.deinit();
     }
 
-    const hooks = @import("etiquette_hooks.zig");
+    const hooks = @import("etiquette/etiquette_hooks.zig");
     var saw_meta = false;
     var processed_steps: usize = 0;
 
@@ -5290,8 +5268,6 @@ test "etiquette agy CLI replays the 1.5.17 observation fixture" {
             "pre-invocation"
         else
             null;
-        // Resumed and never-started conversations have no SessionStart in the
-        // fixture; the CLI stays neutral until a session is activated.
         if (kind == null) continue;
 
         const with_transcript = try std.mem.replaceOwned(u8, step_allocator, step.hook.?, "{{TRANSCRIPT}}", case.path);

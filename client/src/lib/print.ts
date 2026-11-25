@@ -4,10 +4,6 @@ interface PrintState {
   hidden: Array<[HTMLElement, boolean]>
 }
 
-/**
- * Before printing: expands every `<details>`, reveals filtered cards and forces the light theme.
- * After printing: restores all of it. Returns a cleanup function.
- */
 export function initPrintHandlers(): () => void {
   if (typeof window === "undefined") return () => {}
   let state: PrintState | null = null

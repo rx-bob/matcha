@@ -1,6 +1,6 @@
 const std = @import("std");
 const backend = @import("loop_backend.zig");
-const etiquette = @import("etiquette.zig");
+const etiquette = @import("../etiquette/etiquette.zig");
 const loop_config = @import("loop_config.zig");
 const options = @import("loop_options.zig");
 const loop_log = @import("loop_log.zig");
@@ -197,8 +197,6 @@ pub fn resumeLoopWithOptions(services: Services, id: []const u8, patch: options.
     if (state.log_dir) |directory| loop_log.validateDestination(a, services.io, directory) catch |err| return invalidResume(services, "--log-dir", err);
     state.status = .active;
     state.last_audit_failure = null;
-    // Upgrade only on resume, when state is already being changed and saved.
-    // Listing and inspection leave legacy files byte-for-byte untouched.
     if (state.schema_version < 2) state.schema_version = 2;
     if (patch.objective) |new_objective| {
         state.objective = new_objective;
@@ -244,7 +242,6 @@ fn runOptionsFromState(state: store_mod.LoopState) options.RunOptions {
     };
 }
 
-/// Resolve role settings from the current snapshot; inherited values track worker edits.
 pub fn roleSettings(state: store_mod.LoopState, role: store_mod.TurnRole) backend.BackendOptions {
     const selected = if (role == .verifier) state.verifier_backend orelse state.backend else state.backend;
     const same_backend = selected == state.backend;
@@ -264,7 +261,6 @@ pub fn roleSettings(state: store_mod.LoopState, role: store_mod.TurnRole) backen
 }
 
 fn preflightRoles(services: Services, state: store_mod.LoopState) !void {
-    // Reject incompatible settings for either role before probing any executable.
     for ([_]store_mod.TurnRole{ .worker, .verifier }) |role| {
         if (role == .verifier and !state.verify_enabled) continue;
         backend.validatePolicy(roleSettings(state, role), services.stderr) catch |err| {
@@ -994,8 +990,6 @@ const EtiquetteSnapshot = struct {
     submissions: u32,
 };
 
-/// Patch only etiquette fields on the latest state so concurrent session-ID or
-/// feedback writes survive activation.
 fn persistEtiquetteSnapshot(services: Services, id: []const u8, snapshot: EtiquetteSnapshot) !void {
     var parsed = try services.store.loadState(id);
     defer parsed.deinit();
@@ -1941,7 +1935,6 @@ test "captured inputs survive deletion and legacy resume preserves shared execut
     defer paused.deinit();
     try std.testing.expectEqual(@as(u32, 2), paused.value.schema_version);
     try std.testing.expectEqual(store_mod.LoopStatus.paused, paused.value.status);
-    // Simulate a historical saved loop, with a different verifier but shared model/args.
     var legacy = paused.value;
     legacy.schema_version = 1;
     legacy.turns_completed = 4;
