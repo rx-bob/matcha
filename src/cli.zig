@@ -16,6 +16,7 @@ const loop_models = @import("loop_models.zig");
 const loop_store = @import("loop_store.zig");
 const loop_runtime = @import("loop.zig");
 const loop_backend = @import("loop_backend.zig");
+const etiquette_codex = @import("etiquette_codex.zig");
 
 pub const version = "0.1.0";
 
@@ -76,6 +77,11 @@ fn runArgsWithLoopStoreRoot(
     return runArgsRuntime(args, io, stdout, stderr, store_root, &environment, null);
 }
 
+pub const RuntimeInputs = struct {
+    stdin_bytes: ?[]const u8 = null,
+    etiquette_state_root: ?[]const u8 = null,
+};
+
 pub fn runArgsRuntime(
     args: []const []const u8,
     io: std.Io,
@@ -84,6 +90,19 @@ pub fn runArgsRuntime(
     store_root: ?[]const u8,
     parent_environment: *const std.process.Environ.Map,
     runner_override: ?loop_backend.BackendRunner,
+) !ExitCode {
+    return runArgsRuntimeWithInputs(args, io, stdout, stderr, store_root, parent_environment, runner_override, null);
+}
+
+pub fn runArgsRuntimeWithInputs(
+    args: []const []const u8,
+    io: std.Io,
+    stdout: *std.Io.Writer,
+    stderr: *std.Io.Writer,
+    store_root: ?[]const u8,
+    parent_environment: *const std.process.Environ.Map,
+    runner_override: ?loop_backend.BackendRunner,
+    runtime_inputs: ?RuntimeInputs,
 ) !ExitCode {
     const command = if (args.len > 0) args[0] else "";
 
@@ -100,6 +119,10 @@ pub fn runArgsRuntime(
     if (std.mem.eql(u8, command, "usage")) {
         try writeUsageGuide(stdout);
         return .ok;
+    }
+
+    if (std.mem.eql(u8, command, "etiquette")) {
+        return runEtiquetteCommand(io, args[1..], stdout, stderr, parent_environment, runtime_inputs);
     }
 
     if (std.mem.eql(u8, command, "plan")) {
@@ -125,6 +148,76 @@ pub fn runArgsRuntime(
     try stdout.writeByte('\n');
     try stderr.print("Unknown command: {s}\n", .{command});
     return .usage;
+}
+
+fn runEtiquetteCommand(
+    io: std.Io,
+    args: []const []const u8,
+    stdout: *std.Io.Writer,
+    stderr: *std.Io.Writer,
+    parent_environment: *const std.process.Environ.Map,
+    runtime_inputs: ?RuntimeInputs,
+) !ExitCode {
+    if (args.len == 0 or isHelpCommand(args[0])) {
+        try writeEtiquetteUsage(stdout);
+        return .ok;
+    }
+    if (std.mem.eql(u8, args[0], "hook")) {
+        if (args.len == 2 and std.mem.eql(u8, args[1], "codex")) {
+            return runEtiquetteHookCodex(io, stdout, stderr, parent_environment, runtime_inputs);
+        }
+        try stderr.writeAll("Unknown etiquette hook adapter.\n");
+        try writeEtiquetteUsage(stderr);
+        return .usage;
+    }
+    try stderr.print("Unknown etiquette command: {s}\n", .{args[0]});
+    try writeEtiquetteUsage(stderr);
+    return .usage;
+}
+
+fn runEtiquetteHookCodex(
+    io: std.Io,
+    stdout: *std.Io.Writer,
+    stderr: *std.Io.Writer,
+    parent_environment: *const std.process.Environ.Map,
+    runtime_inputs: ?RuntimeInputs,
+) !ExitCode {
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    const input = if (runtime_inputs) |inputs|
+        inputs.stdin_bytes orelse try readHookInput(io, allocator, stderr)
+    else
+        try readHookInput(io, allocator, stderr);
+    try etiquette_codex.handle(
+        allocator,
+        io,
+        parent_environment,
+        if (runtime_inputs) |inputs| inputs.etiquette_state_root else null,
+        input,
+        stdout,
+        stderr,
+    );
+    return .ok;
+}
+
+fn readHookInput(io: std.Io, allocator: std.mem.Allocator, stderr: *std.Io.Writer) ![]const u8 {
+    var buffer: [4096]u8 = undefined;
+    var reader = std.Io.File.stdin().reader(io, &buffer);
+    return reader.interface.allocRemaining(allocator, .limited(etiquette_codex.max_event_bytes)) catch |err| {
+        try stderr.print("Cannot read hook stdin (maximum 1 MiB): {s}\n", .{@errorName(err)});
+        return "";
+    };
+}
+
+fn writeEtiquetteUsage(writer: *std.Io.Writer) !void {
+    try writer.writeAll(
+        \\Usage: matcha etiquette hook codex
+        \\
+        \\Reads one Codex hook event from stdin and emits its JSON response.
+        \\
+    );
 }
 
 fn runLoopCommand(
@@ -2688,6 +2781,162 @@ test "loop resume CLI accepts an explicit loop id" {
     const code = try runArgsRuntime(&.{ "loop", "resume", state.id }, std.testing.io, &stdout, &stderr, store_root, &env, fake.runner());
     try std.testing.expectEqual(ExitCode.ok, code);
     try std.testing.expect(fake.resumed);
+}
+
+test "etiquette codex hook delivers startup once per direct session" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "project with spaces/etiquette");
+    try tmp.dir.createDirPath(io, "empty project");
+    try tmp.dir.writeFile(io, .{ .sub_path = "project with spaces/etiquette/10-build.md", .data = "Build \"cleanly\".\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "project with spaces/etiquette/20-style.md", .data = "Use short lines.\n" });
+
+    const repo = try std.process.currentPathAlloc(io, a);
+    defer a.free(repo);
+    const relative_root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer a.free(relative_root);
+    const project = try std.fs.path.join(a, &.{ repo, relative_root, "project with spaces" });
+    defer a.free(project);
+    const empty_project = try std.fs.path.join(a, &.{ repo, relative_root, "empty project" });
+    defer a.free(empty_project);
+    const state_root = try std.fs.path.join(a, &.{ repo, relative_root, "state" });
+    defer a.free(state_root);
+
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("PATH", "/bin:/usr/bin");
+
+    const event = struct {
+        const Fixture = struct {
+            session_id: []const u8,
+            transcript_path: ?[]const u8 = null,
+            cwd: []const u8,
+            hook_event_name: []const u8,
+            model: []const u8 = "gpt-5",
+            source: []const u8,
+            permission_mode: []const u8 = "default",
+        };
+
+        fn make(allocator: std.mem.Allocator, session_id: []const u8, cwd: []const u8, name: []const u8, source: []const u8) ![]u8 {
+            return std.json.Stringify.valueAlloc(allocator, Fixture{
+                .session_id = session_id,
+                .cwd = cwd,
+                .hook_event_name = name,
+                .source = source,
+            }, .{});
+        }
+    }.make;
+
+    const start_a = try event(a, "session-a", project, "SessionStart", "startup");
+    defer a.free(start_a);
+    var first = try runCodexHook(io, &env, state_root, start_a);
+    defer first.deinit();
+    try std.testing.expectEqual(ExitCode.ok, first.code);
+    var first_json = try std.json.parseFromSlice(std.json.Value, a, first.stdout.written(), .{});
+    defer first_json.deinit();
+    const first_output = first_json.value.object.get("hookSpecificOutput").?.object;
+    try std.testing.expectEqualStrings("SessionStart", first_output.get("hookEventName").?.string);
+    const context = first_output.get("additionalContext").?.string;
+    try std.testing.expect(std.mem.startsWith(u8, context, "Follow all project etiquette below throughout this session."));
+    const build_index = std.mem.indexOf(u8, context, "## 10-build.md").?;
+    const style_index = std.mem.indexOf(u8, context, "## 20-style.md").?;
+    try std.testing.expect(build_index < style_index);
+    try std.testing.expect(std.mem.indexOf(u8, context, "Build \"cleanly\".") != null);
+
+    const state_path = try @import("etiquette_hooks.zig").statePathAlloc(a, state_root, "codex", "session-a");
+    defer a.free(state_path);
+    const first_state = try std.Io.Dir.cwd().readFileAlloc(io, state_path, a, .limited(16 * 1024));
+    defer a.free(first_state);
+
+    var duplicate = try runCodexHook(io, &env, state_root, start_a);
+    defer duplicate.deinit();
+    try std.testing.expectEqual(ExitCode.ok, duplicate.code);
+    try std.testing.expectEqual(@as(usize, 0), duplicate.stdout.written().len);
+
+    const resume_a = try event(a, "session-a", project, "SessionStart", "resume");
+    defer a.free(resume_a);
+    var resumed = try runCodexHook(io, &env, state_root, resume_a);
+    defer resumed.deinit();
+    try std.testing.expectEqual(@as(usize, 0), resumed.stdout.written().len);
+    const resumed_state = try std.Io.Dir.cwd().readFileAlloc(io, state_path, a, .limited(16 * 1024));
+    defer a.free(resumed_state);
+    try std.testing.expectEqualStrings(first_state, resumed_state);
+
+    const start_b = try event(a, "session-b", project, "SessionStart", "startup");
+    defer a.free(start_b);
+    var second = try runCodexHook(io, &env, state_root, start_b);
+    defer second.deinit();
+    try std.testing.expect(second.stdout.written().len > 0);
+
+    const start_empty = try event(a, "session-empty", empty_project, "SessionStart", "startup");
+    defer a.free(start_empty);
+    var empty = try runCodexHook(io, &env, state_root, start_empty);
+    defer empty.deinit();
+    try std.testing.expectEqual(@as(usize, 0), empty.stdout.written().len);
+    const empty_state_path = try @import("etiquette_hooks.zig").statePathAlloc(a, state_root, "codex", "session-empty");
+    defer a.free(empty_state_path);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, empty_state_path, .{}));
+
+    var managed_env = std.process.Environ.Map.init(a);
+    defer managed_env.deinit();
+    try managed_env.put("MATCHA_LOOP_ID", "loop-managed");
+    const start_managed = try event(a, "session-managed", project, "SessionStart", "startup");
+    defer a.free(start_managed);
+    var managed = try runCodexHook(io, &managed_env, state_root, start_managed);
+    defer managed.deinit();
+    try std.testing.expectEqual(@as(usize, 0), managed.stdout.written().len);
+    const managed_state_path = try @import("etiquette_hooks.zig").statePathAlloc(a, state_root, "codex", "session-managed");
+    defer a.free(managed_state_path);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, managed_state_path, .{}));
+
+    var malformed = try runCodexHook(io, &env, state_root, "{");
+    defer malformed.deinit();
+    try std.testing.expectEqual(ExitCode.ok, malformed.code);
+    try std.testing.expectEqual(@as(usize, 0), malformed.stdout.written().len);
+    try std.testing.expect(std.mem.indexOf(u8, malformed.stderr.written(), "invalid hook event") != null);
+
+    const stop_event = try event(a, "session-a", project, "Stop", "startup");
+    defer a.free(stop_event);
+    var irrelevant = try runCodexHook(io, &env, state_root, stop_event);
+    defer irrelevant.deinit();
+    try std.testing.expectEqual(@as(usize, 0), irrelevant.stdout.written().len);
+    try std.testing.expectEqual(@as(usize, 0), irrelevant.stderr.written().len);
+}
+
+const CodexHookRun = struct {
+    code: ExitCode,
+    stdout: std.Io.Writer.Allocating,
+    stderr: std.Io.Writer.Allocating,
+
+    fn deinit(self: *CodexHookRun) void {
+        self.stdout.deinit();
+        self.stderr.deinit();
+    }
+};
+
+fn runCodexHook(
+    io: std.Io,
+    environment: *const std.process.Environ.Map,
+    state_root: []const u8,
+    input: []const u8,
+) !CodexHookRun {
+    var stdout: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    errdefer stdout.deinit();
+    var stderr: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    errdefer stderr.deinit();
+    const code = try runArgsRuntimeWithInputs(
+        &.{ "etiquette", "hook", "codex" },
+        io,
+        &stdout.writer,
+        &stderr.writer,
+        null,
+        environment,
+        null,
+        .{ .stdin_bytes = input, .etiquette_state_root = state_root },
+    );
+    return .{ .code = code, .stdout = stdout, .stderr = stderr };
 }
 
 test "loop resume CLI reports a missing ID without an internal error" {
