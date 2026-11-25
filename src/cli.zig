@@ -289,11 +289,8 @@ pub fn runLoopCommandWithInputs(
 
 fn runLoopConfig(io: std.Io, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !ExitCode {
     var config: loop_config.Config = .{};
-    var parsed: ?std.json.Parsed(loop_config.Config) = loop_config.load(std.heap.page_allocator, io) catch |err| blk: {
-        if (err != error.FileNotFound) {
-            try stderr.print("Cannot read existing matcha loop config: {s}\n", .{@errorName(err)});
-            return .failure;
-        }
+    var parsed: ?std.json.Parsed(loop_config.Config) = loop_config.loadWithDiagnostic(std.heap.page_allocator, io, stderr) catch |err| blk: {
+        if (err != error.FileNotFound) return .failure;
         break :blk null;
     };
     defer if (parsed) |*value| value.deinit();
@@ -416,6 +413,20 @@ fn runLoopConfig(io: std.Io, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !Ex
             try stderr.writeAll("Maximum turns must be a positive integer.\n");
             return .usage;
         }
+    }
+
+    try stdout.print("Etiquette reminder interval (every N worker submissions, current: {d}): ", .{config.etiquette_reminder_every});
+    try stdout.flush();
+    const etiquette_line = try readConfigLine(acquirer, stderr);
+    defer std.heap.page_allocator.free(etiquette_line);
+    const etiquette_value = std.mem.trim(u8, etiquette_line, " \t\r\n");
+    config.etiquette_reminder_every = std.fmt.parseInt(u32, etiquette_value, 10) catch {
+        try stderr.writeAll("Etiquette reminder interval must be a positive integer.\n");
+        return .usage;
+    };
+    if (config.etiquette_reminder_every == 0) {
+        try stderr.writeAll("Etiquette reminder interval must be a positive integer.\n");
+        return .usage;
     }
 
     const saved_path = loop_config.save(std.heap.page_allocator, io, config) catch |err| {
@@ -706,7 +717,7 @@ pub fn writeLoopHelp(writer: *std.Io.Writer) std.Io.Writer.Error!void {
         \\
         \\Loop callbacks accept MATCHA_LOOP_ID when <id> is omitted.
         \\The default backend is codex; use -b to select droid or agy.
-        \\Use matcha loop config to edit user backend, model, and turn defaults.
+        \\Use matcha loop config to edit user backend, model, turn, and etiquette reminder defaults.
         \\Run options --model, -b, --max-turns, and --unlimited override config defaults.
         \\Prompt may come from positional text, --prompt-file, or piped stdin. Options work before or after text.
         \\Options include --yolo, --verifier, --no-verify, --token-budget, --timeout, --quiet, and --json.

@@ -121,6 +121,7 @@ pub fn run(services: Services, run_options: options.RunOptions) !ExitCode {
         .token_budget = run_options.token_budget,
         .timeout_seconds = run_options.timeout_seconds,
         .extra_args = run_options.extra_backend_args,
+        .etiquette_interval = run_options.etiquette_reminder_every,
     };
     preflightRoles(services, state) catch return .failure;
     try services.store.createLoop(state);
@@ -239,6 +240,7 @@ fn runOptionsFromState(state: store_mod.LoopState) options.RunOptions {
         .log_dir = state.log_dir,
         .prompt = state.objective,
         .extra_backend_args = state.extra_args,
+        .etiquette_reminder_every = state.etiquette_interval,
     };
 }
 
@@ -642,14 +644,30 @@ fn runExistingBody(services: Services, run_options: options.RunOptions, id: []co
             .initial
         else
             .continuation;
-        const etiquette_block: ?[]u8 = if (role == .worker and prompt_kind == .initial)
+        const initial_etiquette: ?[]u8 = if (role == .worker and prompt_kind == .initial)
             try etiquette.loadBlock(allocator, services.io, current.cwd, services.stderr)
         else
             null;
-        defer if (etiquette_block) |block| allocator.free(block);
-        const prompt = try prompts.renderPrompt(allocator, prompt_kind, promptContext(services, current, turn_number, etiquette_block));
-        defer allocator.free(prompt);
+        defer if (initial_etiquette) |block| allocator.free(block);
 
+        var session_active = current.etiquette_active;
+        var session_interval = current.etiquette_interval;
+        var session_prior = current.etiquette_submissions;
+        var activated = false;
+        if (role == .worker and initial_etiquette != null and !session_active) {
+            session_active = true;
+            session_interval = run_options.etiquette_reminder_every;
+            session_prior = 0;
+            activated = true;
+        }
+        var etiquette_text: ?[]const u8 = null;
+        if (role == .worker and session_active and !is_budget_wrapup) {
+            switch (etiquette.deliveryFor(session_prior, session_interval)) {
+                .startup => etiquette_text = initial_etiquette,
+                .reminder => etiquette_text = etiquette.reminder_sentence,
+                .none => {},
+            }
+        }
         // A verifier rejection is injected once into the next worker continuation.
         if (role == .worker and current.last_verifier_feedback != null) {
             var updated = current;
@@ -657,6 +675,18 @@ fn runExistingBody(services: Services, run_options: options.RunOptions, id: []co
             updated.updated_at_ms = nowMilliseconds(services);
             try services.store.saveState(updated);
         }
+
+        if (activated) {
+            var activated_state = current;
+            activated_state.etiquette_active = true;
+            activated_state.etiquette_interval = session_interval;
+            activated_state.etiquette_submissions = 0;
+            activated_state.last_verifier_feedback = null;
+            activated_state.updated_at_ms = nowMilliseconds(services);
+            try services.store.saveState(activated_state);
+        }
+        const prompt = try prompts.renderPrompt(allocator, prompt_kind, promptContext(services, current, turn_number, etiquette_text));
+        defer allocator.free(prompt);
 
         const loop_dir = try std.fmt.allocPrint(allocator, "{s}{c}{s}", .{ services.store.root, std.Io.Dir.path.sep, id });
         defer allocator.free(loop_dir);
@@ -797,6 +827,7 @@ fn runExistingBody(services: Services, run_options: options.RunOptions, id: []co
             .outcome = outcome,
             .summary = result.last_assistant_text orelse "",
         });
+        if (role == .worker and session_active) after_turn.etiquette_submissions = session_prior +| 1;
         try services.store.saveState(after_turn);
         if (after_turn.status != previous_status) {
             if (log_pair.*) |*pair| try pair.recordContext(services.io, id, log_context, "status", @tagName(after_turn.status));
@@ -2246,6 +2277,94 @@ test "legacy native policy passthrough survives ordinary resume but explicit sel
             defer a.free(durable);
             try std.testing.expectEqualStrings(original.?, durable);
         }
+    }
+}
+
+test "worker continuations receive reminders at default and configured intervals" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer allocator.free(root);
+    try tmp.dir.createDirPath(io, etiquette.directory_name);
+    try tmp.dir.writeFile(io, .{ .sub_path = "etiquette/10-build.md", .data = "Build cleanly.\n" });
+
+    const Case = struct {
+        interval: u32,
+        calls: usize,
+        reminders: []const usize,
+    };
+    const cases = [_]Case{
+        .{ .interval = 5, .calls = 11, .reminders = &.{ 5, 10 } },
+        .{ .interval = 2, .calls = 5, .reminders = &.{ 2, 4 } },
+        .{ .interval = 1, .calls = 3, .reminders = &.{ 1, 2 } },
+        .{ .interval = 5, .calls = 5, .reminders = &.{} },
+    };
+
+    for (cases, 0..) |case, case_index| {
+        const store_dir = try std.fmt.allocPrint(allocator, "{s}/loops-{d}", .{ root, case_index });
+        defer allocator.free(store_dir);
+        var store = try store_mod.Store.init(allocator, io, store_dir);
+        defer store.deinit();
+        const id = try std.fmt.allocPrint(allocator, "reminders-{d}", .{case_index});
+        defer allocator.free(id);
+        try store.createLoop(.{
+            .id = id,
+            .status = .paused,
+            .backend = .codex,
+            .verify_enabled = false,
+            .cwd = root,
+            .objective = "Keep working.",
+            .etiquette_interval = case.interval,
+            .started_at_ms = 1,
+            .updated_at_ms = 1,
+        });
+
+        const script = try allocator.alloc(FakeStep, case.calls);
+        defer allocator.free(script);
+        @memset(script, .worker_progress);
+        script[case.calls - 1] = .worker_complete;
+
+        var environment = std.process.Environ.Map.init(allocator);
+        defer environment.deinit();
+        try environment.put("PATH", "/bin:/usr/bin");
+        var output = std.Io.Writer.Allocating.init(allocator);
+        defer output.deinit();
+        var diagnostics = std.Io.Writer.Allocating.init(allocator);
+        defer diagnostics.deinit();
+        var fake = FakeRunner{ .store = &store, .script = script };
+        defer fake.deinit(allocator);
+        const result = try resumeLoopWithOptions(.{
+            .allocator = allocator,
+            .io = io,
+            .store = &store,
+            .parent_environment = &environment,
+            .runner = fake.runner(),
+            .stdout = &output.writer,
+            .stderr = &diagnostics.writer,
+        }, id, .{});
+        try std.testing.expectEqual(ExitCode.ok, result);
+        try std.testing.expectEqual(case.calls, fake.calls.items.len);
+
+        for (fake.calls.items, 0..) |call, index| {
+            try std.testing.expect(!call.is_verifier);
+            try std.testing.expect(std.mem.indexOf(u8, call.prompt, "Keep working.") != null);
+            const has_startup = std.mem.indexOf(u8, call.prompt, "Follow all project etiquette below") != null;
+            const has_reminder = std.mem.indexOf(u8, call.prompt, etiquette.reminder_sentence) != null;
+            try std.testing.expectEqual(index == 0, has_startup);
+            var expected_reminder = false;
+            for (case.reminders) |boundary| {
+                if (boundary == index) expected_reminder = true;
+            }
+            try std.testing.expectEqual(expected_reminder, has_reminder);
+        }
+
+        var final_state = try store.loadState(id);
+        defer final_state.deinit();
+        try std.testing.expect(final_state.value.etiquette_active);
+        try std.testing.expectEqual(case.interval, final_state.value.etiquette_interval);
+        try std.testing.expectEqual(@as(u32, @intCast(case.calls)), final_state.value.etiquette_submissions);
     }
 }
 

@@ -1,4 +1,5 @@
 const std = @import("std");
+const etiquette = @import("etiquette.zig");
 const path = @import("path.zig");
 const options = @import("loop_options.zig");
 
@@ -34,6 +35,10 @@ pub const LoopState = struct {
     objective: []const u8,
     worker_session_id: ?[]const u8 = null,
     turns_completed: u32 = 0,
+    /// Worker-session etiquette state; inactive for loops started without rules.
+    etiquette_active: bool = false,
+    etiquette_interval: u32 = etiquette.default_reminder_every,
+    etiquette_submissions: u32 = 0,
     tokens_used: u64 = 0,
     max_turns: ?u32 = null,
     token_budget: ?u64 = null,

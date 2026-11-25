@@ -2,6 +2,26 @@ const std = @import("std");
 
 pub const directory_name = "etiquette";
 
+/// Default number of user submissions between reminders.
+pub const default_reminder_every: u32 = 5;
+
+/// One-line reminder appended to a worker continuation.
+pub const reminder_sentence = "Continue following all project rules in etiquette/ for this session.";
+
+/// Which etiquette text, if any, belongs on the incoming submission.
+pub const Delivery = enum { startup, reminder, none };
+
+/// Decide delivery from the number of submissions already admitted in the
+/// session. Zero is the first submission and receives the startup block. After
+/// that, a reminder is due on submissions whose prior count is a multiple of
+/// the interval: N, 2N, and so on.
+pub fn deliveryFor(prior_submissions: u32, reminder_every: u32) Delivery {
+    if (prior_submissions == 0) return .startup;
+    const every = if (reminder_every == 0) default_reminder_every else reminder_every;
+    if (prior_submissions % every == 0) return .reminder;
+    return .none;
+}
+
 /// Maximum number of Markdown files inlined into a single prompt.
 pub const max_inline_files: usize = 64;
 
@@ -328,6 +348,34 @@ test "oversized rule set produces a bounded read-all instruction" {
     try std.testing.expect(std.mem.indexOf(u8, block, "bytewise filename order") != null);
     try std.testing.expect(std.mem.indexOf(u8, block, "small rule") == null);
     try std.testing.expect(block.len < 2048);
+}
+
+test "delivery follows startup and N, 2N, and interval-one boundaries" {
+    const Case = struct {
+        prior: u32,
+        interval: u32,
+        expected: Delivery,
+    };
+    const cases = [_]Case{
+        .{ .prior = 0, .interval = 5, .expected = .startup },
+        .{ .prior = 0, .interval = 1, .expected = .startup },
+        .{ .prior = 1, .interval = 5, .expected = .none },
+        .{ .prior = 4, .interval = 5, .expected = .none },
+        .{ .prior = 5, .interval = 5, .expected = .reminder },
+        .{ .prior = 9, .interval = 5, .expected = .none },
+        .{ .prior = 10, .interval = 5, .expected = .reminder },
+        .{ .prior = 1, .interval = 2, .expected = .none },
+        .{ .prior = 2, .interval = 2, .expected = .reminder },
+        .{ .prior = 3, .interval = 2, .expected = .none },
+        .{ .prior = 4, .interval = 2, .expected = .reminder },
+        .{ .prior = 1, .interval = 1, .expected = .reminder },
+        .{ .prior = 2, .interval = 1, .expected = .reminder },
+        .{ .prior = 0, .interval = 0, .expected = .startup },
+        .{ .prior = 5, .interval = 0, .expected = .reminder },
+    };
+    for (cases) |case| {
+        try std.testing.expectEqual(case.expected, deliveryFor(case.prior, case.interval));
+    }
 }
 
 test "loading rules releases allocations at every OOM point" {

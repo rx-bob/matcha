@@ -1,4 +1,5 @@
 const std = @import("std");
+const etiquette = @import("etiquette.zig");
 const options = @import("loop_options.zig");
 const path = @import("path.zig");
 
@@ -22,6 +23,8 @@ pub const Config = struct {
     output_mode: options.OutputMode = .live,
     log_dir: ?[]const u8 = null,
     extra_backend_args: []const []const u8 = &.{},
+    /// User-level only. Never merged from a project loop config.
+    etiquette_reminder_every: u32 = etiquette.default_reminder_every,
 };
 
 /// Owned resolution; all merged strings and arrays live until deinit.
@@ -86,6 +89,7 @@ pub fn resolve(allocator: std.mem.Allocator, io: std.Io, cli: options.RunOptions
     for (cli.env) |entry| try mergeEnv(a, &result.run.env, entry);
     result.run.path_prepend = if (cli.path_prepend_explicit) try resolvePaths(a, io, ".", cli.path_prepend) else settings.path_prepend;
     result.run.extra_backend_args = if (cli.extra_args_explicit) cli.extra_backend_args else settings.extra_backend_args;
+    result.run.etiquette_reminder_every = settings.etiquette_reminder_every;
     result.run.prompt_file = cli.prompt_file orelse settings.prompt_file;
     result.run.prompt = try a.dupe(u8, result.run.prompt);
     if (result.run.model) |v| result.run.model = try a.dupe(u8, v);
@@ -191,6 +195,14 @@ fn applyObject(a: std.mem.Allocator, settings: *Config, root: std.json.Value, so
             continue;
         }
         if (std.mem.eql(u8, key, "verifier_options")) return error.UnknownField;
+        if (std.mem.eql(u8, key, "etiquette")) {
+            if (project) {
+                try diagnostic.print("Config {s}: unknown loop field etiquette\n", .{source});
+                return error.UnknownField;
+            }
+            try applyEtiquette(settings, raw, source, diagnostic);
+            continue;
+        }
         if (std.mem.eql(u8, key, "max_turns") or std.mem.eql(u8, key, "token_budget") or std.mem.eql(u8, key, "timeout_seconds")) {
             if (raw != .integer and raw != .null) {
                 try diagnostic.print("Config {s}, field {s}: expected integer or null\n", .{ source, key });
@@ -219,6 +231,7 @@ fn applyObject(a: std.mem.Allocator, settings: *Config, root: std.json.Value, so
         var found = false;
         const fields = @typeInfo(Config).@"struct";
         inline for (fields.field_names, fields.field_types) |name, field_type| {
+            if (comptime std.mem.eql(u8, name, "etiquette_reminder_every")) continue;
             if (std.mem.eql(u8, key, name)) {
                 if (project and std.mem.eql(u8, key, "schema_version")) return error.UnknownField;
                 @field(settings, name) = std.json.parseFromValueLeaky(field_type, a, entry.value_ptr.*, .{}) catch |err| {
@@ -249,6 +262,27 @@ fn applyObject(a: std.mem.Allocator, settings: *Config, root: std.json.Value, so
         if (std.mem.eql(u8, key, "max_turns") and settings.max_turns == 0) return error.InvalidLimit;
         if (std.mem.eql(u8, key, "token_budget") and settings.token_budget == 0) return error.InvalidLimit;
         if (std.mem.eql(u8, key, "timeout_seconds") and settings.timeout_seconds == 0) return error.InvalidLimit;
+    }
+}
+
+fn applyEtiquette(settings: *Config, value: std.json.Value, source: []const u8, diagnostic: *std.Io.Writer) !void {
+    if (value != .object) {
+        try diagnostic.print("Config {s}, field etiquette: expected object\n", .{source});
+        return error.InvalidFieldType;
+    }
+    var fields = value.object.iterator();
+    while (fields.next()) |entry| {
+        const key = entry.key_ptr.*;
+        if (!std.mem.eql(u8, key, "reminder_every")) {
+            try diagnostic.print("Config {s}, field etiquette.{s}: unknown field\n", .{ source, key });
+            return error.UnknownField;
+        }
+        const raw = entry.value_ptr.*;
+        if (raw != .integer or raw.integer <= 0 or raw.integer > std.math.maxInt(u32)) {
+            try diagnostic.print("Config {s}, field etiquette.reminder_every: expected positive integer\n", .{source});
+            return error.InvalidFieldType;
+        }
+        settings.etiquette_reminder_every = @intCast(raw.integer);
     }
 }
 
@@ -390,16 +424,50 @@ pub fn load(allocator: std.mem.Allocator, io: std.Io) !std.json.Parsed(Config) {
     return loadAtPath(allocator, io, config_path);
 }
 
+pub fn loadWithDiagnostic(allocator: std.mem.Allocator, io: std.Io, diagnostic: *std.Io.Writer) !std.json.Parsed(Config) {
+    const config_path = try configPathAlloc(allocator);
+    defer allocator.free(config_path);
+    return loadAtPathWithDiagnostic(allocator, io, config_path, diagnostic);
+}
+
+/// Read only the user-level etiquette interval. Native adapters use this so a
+/// project loop config cannot change the global schedule. A missing file or key
+/// yields the default.
+pub fn loadEtiquetteReminderEvery(allocator: std.mem.Allocator, io: std.Io, diagnostic: *std.Io.Writer) !u32 {
+    const config_path = try configPathAlloc(allocator);
+    defer allocator.free(config_path);
+    return loadEtiquetteReminderEveryAtPath(allocator, io, config_path, diagnostic);
+}
+
+pub fn loadEtiquetteReminderEveryAtPath(allocator: std.mem.Allocator, io: std.Io, config_path: []const u8, diagnostic: *std.Io.Writer) !u32 {
+    var parsed = loadAtPathWithDiagnostic(allocator, io, config_path, diagnostic) catch |err| switch (err) {
+        error.FileNotFound => return etiquette.default_reminder_every,
+        else => return err,
+    };
+    defer parsed.deinit();
+    return parsed.value.etiquette_reminder_every;
+}
+
 fn loadAtPath(allocator: std.mem.Allocator, io: std.Io, config_path: []const u8) !std.json.Parsed(Config) {
-    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, config_path, allocator, .limited(64 * 1024));
+    var diagnostic: std.Io.Writer.Allocating = .init(allocator);
+    defer diagnostic.deinit();
+    return loadAtPathWithDiagnostic(allocator, io, config_path, &diagnostic.writer);
+}
+
+fn loadAtPathWithDiagnostic(allocator: std.mem.Allocator, io: std.Io, config_path: []const u8, diagnostic: *std.Io.Writer) !std.json.Parsed(Config) {
+    const bytes = std.Io.Dir.cwd().readFileAlloc(io, config_path, allocator, .limited(64 * 1024)) catch |err| {
+        if (err != error.FileNotFound) try diagnostic.print("Cannot read config {s}: {s}\n", .{ config_path, @errorName(err) });
+        return err;
+    };
     defer allocator.free(bytes);
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, bytes, .{ .allocate = .alloc_always });
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, bytes, .{ .allocate = .alloc_always }) catch |err| {
+        try diagnostic.print("Invalid config {s}: {s}\n", .{ config_path, @errorName(err) });
+        return err;
+    };
     errdefer parsed.deinit();
     var settings: Config = .{};
     var verifier_present = false;
-    var diagnostic: std.Io.Writer.Allocating = .init(parsed.arena.allocator());
-    defer diagnostic.deinit();
-    try applyObject(parsed.arena.allocator(), &settings, parsed.value, config_path, false, &diagnostic.writer, &verifier_present, io, false);
+    try applyObject(parsed.arena.allocator(), &settings, parsed.value, config_path, false, diagnostic, &verifier_present, io, false);
     return .{ .arena = parsed.arena, .value = settings };
 }
 
@@ -415,7 +483,7 @@ fn saveAtPath(allocator: std.mem.Allocator, io: std.Io, config_path: []const u8,
 
     const temp_path = try std.fmt.allocPrint(allocator, "{s}.tmp", .{config_path});
     defer allocator.free(temp_path);
-    // Interactive editing changes only its three controls. Preserve key presence
+    // Interactive editing changes only its four controls. Preserve key presence
     // as well as values for settings it does not edit.
     const original = std.Io.Dir.cwd().readFileAlloc(io, config_path, allocator, .limited(64 * 1024)) catch |err| switch (err) {
         error.FileNotFound => try allocator.dupe(u8, "{}"),
@@ -429,6 +497,13 @@ fn saveAtPath(allocator: std.mem.Allocator, io: std.Io, config_path: []const u8,
     try document.value.object.put(a, "backend", .{ .string = @tagName(config.backend) });
     try document.value.object.put(a, "model", if (config.model) |v| .{ .string = v } else .null);
     try document.value.object.put(a, "max_turns", if (config.max_turns) |v| .{ .integer = v } else .null);
+    var etiquette_object: std.json.ObjectMap = .empty;
+    if (document.value.object.getPtr("etiquette")) |existing| {
+        if (existing.* != .object) return error.InvalidFieldType;
+        etiquette_object = existing.object;
+    }
+    try etiquette_object.put(a, "reminder_every", .{ .integer = config.etiquette_reminder_every });
+    try document.value.object.put(a, "etiquette", .{ .object = etiquette_object });
     const encoded = try std.json.Stringify.valueAlloc(allocator, document.value, .{});
     defer allocator.free(encoded);
     {
@@ -683,6 +758,7 @@ test "resolution only opens selected files and diagnoses invalid explicit source
         .{ .json = "{\"schema_version\":1,\"loop\":{\"mispelled\":true}}", .err = error.UnknownField },
         .{ .json = "{\"schema_version\":1,\"loop\":{\"yolo\":\"true\"}}", .err = error.InvalidFieldType },
         .{ .json = "{\"schema_version\":1,\"loop\":{\"max_turns\":0}}", .err = error.InvalidLimit },
+        .{ .json = "{\"schema_version\":1,\"loop\":{\"etiquette\":{\"reminder_every\":2}}}", .err = error.UnknownField },
     };
     for (cases) |case| {
         try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "selected.json", .data = case.json });
@@ -721,7 +797,7 @@ test "legacy user config editing preserves fields outside interactive controls" 
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "loop.json", .data = "{\"backend\":\"droid\",\"prompt_file\":\"task.md\",\"verifier\":\"agy\",\"yolo\":true,\"verify_enabled\":false,\"extra_backend_args\":[\"--flag\"],\"token_budget\":500,\"timeout_seconds\":30,\"output_mode\":\"quiet\"}" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "loop.json", .data = "{\"backend\":\"droid\",\"prompt_file\":\"task.md\",\"verifier\":\"agy\",\"yolo\":true,\"verify_enabled\":false,\"extra_backend_args\":[\"--flag\"],\"token_budget\":500,\"timeout_seconds\":30,\"output_mode\":\"quiet\",\"etiquette\":{\"reminder_every\":2}}" });
     const source = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/loop.json", .{tmp.sub_path});
     defer a.free(source);
     var loaded = try loadAtPath(a, std.testing.io, source);
@@ -744,6 +820,7 @@ test "legacy user config editing preserves fields outside interactive controls" 
     try std.testing.expectEqual(@as(u64, 500), reread.value.token_budget.?);
     try std.testing.expectEqual(@as(u64, 30), reread.value.timeout_seconds.?);
     try std.testing.expectEqual(options.OutputMode.quiet, reread.value.output_mode);
+    try std.testing.expectEqual(@as(u32, 2), reread.value.etiquette_reminder_every);
 }
 
 test "interactive save preserves absence of verifier override" {
@@ -867,6 +944,59 @@ test "nested verifier validation is strict and interactive edits preserve raw pa
         try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "loop.json", .data = case.json });
         try std.testing.expectError(case.err, loadAtPath(a, std.testing.io, source));
     }
+}
+
+test "user etiquette interval defaults validates and survives save" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const source = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/loop.json", .{tmp.sub_path});
+    defer a.free(source);
+    var diagnostic = std.Io.Writer.Allocating.init(a);
+    defer diagnostic.deinit();
+
+    try std.testing.expectEqual(etiquette.default_reminder_every, try loadEtiquetteReminderEveryAtPath(a, std.testing.io, source, &diagnostic.writer));
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "loop.json", .data = "{\"prompt_file\":\"task.md\",\"token_budget\":500}" });
+    try std.testing.expectEqual(etiquette.default_reminder_every, try loadEtiquetteReminderEveryAtPath(a, std.testing.io, source, &diagnostic.writer));
+
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "loop.json", .data = "{\"prompt_file\":\"task.md\",\"token_budget\":500,\"etiquette\":{\"reminder_every\":5}}" });
+    var loaded = try loadAtPath(a, std.testing.io, source);
+    defer loaded.deinit();
+    try std.testing.expectEqual(@as(u32, 5), loaded.value.etiquette_reminder_every);
+    try std.testing.expectEqualStrings("task.md", loaded.value.prompt_file.?);
+    var edited = loaded.value;
+    edited.etiquette_reminder_every = 2;
+    const saved = try saveAtPath(a, std.testing.io, try a.dupe(u8, source), edited);
+    defer a.free(saved);
+    var reread = try loadAtPath(a, std.testing.io, source);
+    defer reread.deinit();
+    try std.testing.expectEqual(@as(u32, 2), reread.value.etiquette_reminder_every);
+    try std.testing.expectEqualStrings("task.md", reread.value.prompt_file.?);
+    try std.testing.expectEqual(@as(u64, 500), reread.value.token_budget.?);
+
+    const invalid = [_]struct { json: []const u8, err: anyerror, field: []const u8 }{
+        .{ .json = "{\"etiquette\":{\"reminder_every\":0}}", .err = error.InvalidFieldType, .field = "etiquette.reminder_every" },
+        .{ .json = "{\"etiquette\":{\"reminder_every\":-1}}", .err = error.InvalidFieldType, .field = "etiquette.reminder_every" },
+        .{ .json = "{\"etiquette\":{\"reminder_every\":1.5}}", .err = error.InvalidFieldType, .field = "etiquette.reminder_every" },
+        .{ .json = "{\"etiquette\":{\"reminder_every\":\"2\"}}", .err = error.InvalidFieldType, .field = "etiquette.reminder_every" },
+        .{ .json = "{\"etiquette\":{\"bogus\":2}}", .err = error.UnknownField, .field = "etiquette.bogus" },
+        .{ .json = "{\"etiquette\":2}", .err = error.InvalidFieldType, .field = "etiquette" },
+    };
+    for (invalid) |case| {
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "loop.json", .data = case.json });
+        var case_diagnostic = std.Io.Writer.Allocating.init(a);
+        defer case_diagnostic.deinit();
+        try std.testing.expectError(case.err, loadAtPathWithDiagnostic(a, std.testing.io, source, &case_diagnostic.writer));
+        try std.testing.expect(std.mem.indexOf(u8, case_diagnostic.written(), case.field) != null);
+    }
+
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "loop.json", .data = "{\"etiquette\":{\"reminder_every\":2}}" });
+    const project = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/project.json", .{tmp.sub_path});
+    defer a.free(project);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "project.json", .data = "{\"schema_version\":1,\"loop\":{}}" });
+    var resolved = try resolve(a, std.testing.io, .{ .backend = .codex, .prompt = "x" }, source, project, &diagnostic.writer);
+    defer resolved.deinit();
+    try std.testing.expectEqual(@as(u32, 2), resolved.run.etiquette_reminder_every);
 }
 
 test "nested verifier resolved allocations clean partial failures" {
