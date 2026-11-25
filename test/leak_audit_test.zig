@@ -171,7 +171,7 @@ test "JSON document reading releases allocations at every OOM point" {
         var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
         if (json_input.readJsonDocument(std.testing.io, failing.allocator(), input_path)) |document| {
             var owned = document;
-            owned.deinit();
+            owned.deinit(failing.allocator());
             saw_success = true;
         } else |_| {}
         try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
@@ -198,7 +198,7 @@ test "plan read parsing releases allocations at every OOM point" {
         var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
         if (plan_read.parsePlanReadInput(std.testing.io, failing.allocator(), &args)) |document| {
             var owned = document;
-            owned.deinit();
+            owned.deinit(failing.allocator());
             saw_success = true;
         } else |_| {}
         try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);

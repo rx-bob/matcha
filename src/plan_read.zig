@@ -1,6 +1,6 @@
 const std = @import("std");
 
-const path = @import("path.zig");
+pub const path = @import("path.zig");
 
 pub const PlanReadError = error{
     missing_path,
@@ -14,15 +14,14 @@ pub const PlanReadError = error{
 };
 
 pub const ParsedPlanDocument = struct {
-    allocator: std.mem.Allocator,
     raw: []const u8,
     title: []const u8,
     arena: std.heap.ArenaAllocator,
     data: std.json.Value,
 
-    pub fn deinit(self: *ParsedPlanDocument) void {
-        self.allocator.free(self.raw);
-        self.allocator.free(self.title);
+    pub fn deinit(self: *ParsedPlanDocument, allocator: std.mem.Allocator) void {
+        allocator.free(self.raw);
+        allocator.free(self.title);
         self.arena.deinit();
     }
 };
@@ -72,7 +71,6 @@ pub fn parsePlanReadInput(
     const title_output = allocator.dupe(u8, title) catch return PlanReadError.out_of_memory;
 
     return ParsedPlanDocument{
-        .allocator = allocator,
         .raw = raw_output,
         .title = title_output,
         .arena = arena,
@@ -182,74 +180,4 @@ fn extractTitle(value: std.json.Value) []const u8 {
     }
 
     return "# ";
-}
-
-test "detects raw plan JSON" {
-    const allocator = std.testing.allocator;
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const input_path = try std.fmt.allocPrint(allocator, "{s}/plan.json", .{tmp.dir.path.?});
-    defer allocator.free(input_path);
-
-    try tmp.dir.writeFile("plan.json", "{\"title\":\"Plan Fixture\",\"schemaVersion\":1}\n");
-
-    const document = try parsePlanReadInput(std.testing.io, allocator, &.{input_path});
-    defer document.deinit();
-
-    try std.testing.expectEqualStrings("Plan Fixture", document.title);
-    try std.testing.expect(std.mem.indexOf(u8, document.raw, "\"Plan Fixture\"") != null);
-}
-
-test "extracts plan JSON from generated plan HTML" {
-    const allocator = std.testing.allocator;
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const input_path = try std.fmt.allocPrint(allocator, "{s}/plan.html", .{tmp.dir.path.?});
-    defer allocator.free(input_path);
-
-    try tmp.dir.writeFile("plan.html", "<html><body>\n  <script type=\"application/json\" id=\"plan-data\">\n    {\"title\":\"HTML Fixture\",\"schemaVersion\":1}\n  </script>\n</body></html>\n");
-
-    const document = try parsePlanReadInput(std.testing.io, allocator, &.{input_path});
-    defer document.deinit();
-
-    try std.testing.expectEqualStrings("HTML Fixture", document.title);
-    try std.testing.expect(std.mem.indexOf(u8, document.raw, "\"title\":\"HTML Fixture\"") != null);
-}
-
-test "rejects missing and extra plan read arguments" {
-    const allocator = std.testing.allocator;
-
-    try std.testing.expectError(
-        PlanReadError.missing_path,
-        parsePlanReadInput(std.testing.io, allocator, &.{}),
-    );
-    try std.testing.expectError(
-        PlanReadError.extra_arguments,
-        parsePlanReadInput(std.testing.io, allocator, &.{ "one.json", "two.json" }),
-    );
-    try std.testing.expectError(
-        PlanReadError.invalid_argument,
-        parsePlanReadInput(std.testing.io, allocator, &.{"--output"}),
-    );
-}
-
-test "rejects unsupported plan read input" {
-    const allocator = std.testing.allocator;
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const input_path = try std.fmt.allocPrint(allocator, "{s}/unsupported.txt", .{tmp.dir.path.?});
-    defer allocator.free(input_path);
-
-    try tmp.dir.writeFile("unsupported.txt", "this is not json");
-
-    try std.testing.expectError(
-        PlanReadError.unsupported_input,
-        parsePlanReadInput(std.testing.io, allocator, &.{input_path}),
-    );
 }

@@ -10,10 +10,6 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
-    const regular_test_gate = b.addOptions();
-    regular_test_gate.addOption(bool, "enabled", false);
-    matcha_module.addOptions("cli_test_gate", regular_test_gate);
-
     const exe = b.addExecutable(.{
         .name = "matcha",
         .root_module = b.createModule(.{
@@ -58,24 +54,14 @@ pub fn build(b: *std.Build) void {
     run_cmd.addPassthruArgs();
     run_step.dependOn(&run_cmd.step);
 
-    const module_tests = b.addTest(.{
-        .root_module = matcha_module,
-    });
-    const run_module_tests = b.addRunArtifact(module_tests);
-
-    const cli_loop_gate = b.addOptions();
-    cli_loop_gate.addOption(bool, "enabled", true);
-    const cli_loop_module = b.createModule(.{
-        .root_source_file = b.path("root.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    cli_loop_module.addOptions("cli_test_gate", cli_loop_gate);
     const cli_loop_tests = b.addTest(.{
-        .root_module = cli_loop_module,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test_cli_root.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
         .filters = &.{
-            "CLI loop declarations are included when enabled",
             "usage includes embedded plan and map format instructions",
             "plan read fixture output is stable and stdout-only",
             "loop CLI",
@@ -119,34 +105,9 @@ pub fn build(b: *std.Build) void {
     });
     const run_serve_http_tests = b.addRunArtifact(serve_http_tests);
 
-    const exe_tests = b.addTest(.{
-        .root_module = exe.root_module,
-    });
-    const run_exe_tests = b.addRunArtifact(exe_tests);
-
-    const ownership_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/serve/scan_ownership.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        }),
-    });
-    const run_ownership_tests = b.addRunArtifact(ownership_tests);
-
-    const toon_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/render/render_toon.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        }),
-    });
-    const run_toon_tests = b.addRunArtifact(toon_tests);
-
     const workflow_tests = b.addTest(.{
         .root_module = b.createModule(.{
-            .root_source_file = b.path("test/loop/cli_workflow_test.zig"),
+            .root_source_file = b.path("test/cli_workflow_test.zig"),
             .target = target,
             .optimize = optimize,
             .link_libc = true,
@@ -160,17 +121,13 @@ pub fn build(b: *std.Build) void {
     const run_workflow_tests = b.addRunArtifact(workflow_tests);
 
     const test_step = b.step("test", "Run tests");
-    test_step.dependOn(&run_module_tests.step);
     test_step.dependOn(&run_cli_loop_tests.step);
     test_step.dependOn(&run_serve_http_tests.step);
-    test_step.dependOn(&run_exe_tests.step);
-    test_step.dependOn(&run_ownership_tests.step);
-    test_step.dependOn(&run_toon_tests.step);
     test_step.dependOn(&run_workflow_tests.step);
 
     const grouped_module_tests = b.addTest(.{
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/test_roots.zig"),
+            .root_source_file = b.path("test_root.zig"),
             .target = target,
             .optimize = optimize,
             .link_libc = true,

@@ -1,9 +1,9 @@
 const std = @import("std");
 
-const cli = @import("../cli.zig");
-const serve = @import("serve.zig");
-const serve_catalog = @import("serve_catalog.zig");
-const serve_routes = @import("serve_routes.zig");
+const cli = @import("../../src/cli.zig");
+const serve = @import("../../src/serve/serve.zig");
+const serve_catalog = @import("../../src/serve/serve_catalog.zig");
+const serve_routes = @import("../../src/serve/serve_routes.zig");
 
 const net = std.Io.net;
 

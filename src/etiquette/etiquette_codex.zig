@@ -1,6 +1,6 @@
 const std = @import("std");
 
-const etiquette = @import("etiquette.zig");
+pub const etiquette = @import("etiquette.zig");
 const etiquette_hooks = @import("etiquette_hooks.zig");
 
 pub const max_event_bytes = etiquette_hooks.max_event_bytes;
@@ -195,83 +195,4 @@ fn handleUserPromptSubmit(
     defer allocator.free(encoded);
     try stdout.writeAll(encoded);
     try stdout.writeByte('\n');
-}
-
-test "parses documented SessionStart fixture and ignores unknown fields" {
-    const a = std.testing.allocator;
-    var parsed = try parseEvent(a,
-        \\{"session_id":"0193f1e2","transcript_path":null,"cwd":"/tmp/project with spaces","hook_event_name":"SessionStart","model":"gpt-5","source":"startup","permission_mode":"default","future_field":true}
-    );
-    defer parsed.deinit();
-    try std.testing.expectEqual(EventKind.session_start, parsed.value.kind());
-    try std.testing.expectEqualStrings("0193f1e2", parsed.value.session_id.?);
-    try std.testing.expectEqualStrings("/tmp/project with spaces", parsed.value.cwd.?);
-    try std.testing.expectEqualStrings("startup", parsed.value.source.?);
-}
-
-test "parses documented UserPromptSubmit fixture" {
-    const a = std.testing.allocator;
-    var parsed = try parseEvent(a,
-        \\{"session_id":"0193f1e2","transcript_path":"/tmp/transcript.jsonl","cwd":"/tmp/project","hook_event_name":"UserPromptSubmit","model":"gpt-5","turn_id":"turn-6","prompt":"repeat this prompt","permission_mode":"default"}
-    );
-    defer parsed.deinit();
-    try std.testing.expectEqual(EventKind.user_prompt_submit, parsed.value.kind());
-    try std.testing.expectEqualStrings("turn-6", parsed.value.turn_id.?);
-    try std.testing.expectEqualStrings("repeat this prompt", parsed.value.prompt.?);
-}
-
-test "malformed events are rejected" {
-    try std.testing.expectError(error.InvalidHookEvent, parseEvent(std.testing.allocator, "{"));
-    try std.testing.expectError(error.InvalidHookEvent, parseEvent(std.testing.allocator, "[]"));
-}
-
-test "UserPromptSubmit envelope names its own event" {
-    const a = std.testing.allocator;
-    const encoded = try contextAllocFor(a, "UserPromptSubmit", etiquette.reminder_sentence);
-    defer a.free(encoded);
-    var parsed = try std.json.parseFromSlice(std.json.Value, a, encoded, .{});
-    defer parsed.deinit();
-    try std.testing.expectEqualStrings("UserPromptSubmit", parsed.value.object.get("hookSpecificOutput").?.object.get("hookEventName").?.string);
-    try std.testing.expectEqualStrings(etiquette.reminder_sentence, parsed.value.object.get("hookSpecificOutput").?.object.get("additionalContext").?.string);
-}
-
-const TestInterval = struct {
-    fn get(_: *anyopaque) anyerror!u32 {
-        return etiquette.default_reminder_every;
-    }
-};
-
-test "UserPromptSubmit without turn_id stays neutral and reports once" {
-    const a = std.testing.allocator;
-    var dummy: u8 = 0;
-    var stdout = std.Io.Writer.Allocating.init(a);
-    defer stdout.deinit();
-    var stderr = std.Io.Writer.Allocating.init(a);
-    defer stderr.deinit();
-    var environment = std.process.Environ.Map.init(a);
-    defer environment.deinit();
-
-    const input = "{\"session_id\":\"session-one\",\"hook_event_name\":\"UserPromptSubmit\",\"prompt\":\"hello\"}";
-    try handle(
-        a,
-        std.testing.io,
-        &environment,
-        .{ .startup_interval = .{ .context = &dummy, .getFn = TestInterval.get } },
-        input,
-        &stdout.writer,
-        &stderr.writer,
-    );
-
-    try std.testing.expectEqual(@as(usize, 0), stdout.written().len);
-    try std.testing.expect(std.mem.indexOf(u8, stderr.written(), "turn_id") != null);
-}
-
-test "SessionStart JSON envelope preserves escaped context" {
-    const a = std.testing.allocator;
-    const encoded = try contextAlloc(a, "line one\nquote \" and \\ slash");
-    defer a.free(encoded);
-    var parsed = try std.json.parseFromSlice(std.json.Value, a, encoded, .{});
-    defer parsed.deinit();
-    try std.testing.expectEqualStrings("SessionStart", parsed.value.object.get("hookSpecificOutput").?.object.get("hookEventName").?.string);
-    try std.testing.expectEqualStrings("line one\nquote \" and \\ slash", parsed.value.object.get("hookSpecificOutput").?.object.get("additionalContext").?.string);
 }

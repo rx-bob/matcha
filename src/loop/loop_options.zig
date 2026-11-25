@@ -128,250 +128,310 @@ fn parseBackend(value: []const u8) ?BackendKind {
 }
 
 fn parseRun(allocator: std.mem.Allocator, args: []const []const u8, stdin_is_tty: bool, stdin_bytes: []const u8) LoopCommandResult {
-    var backend: BackendKind = .codex;
-    var backend_explicit = false;
-    var backend_bin: ?[]const u8 = null;
-    var verifier: ?BackendKind = null;
-    var verifier_options: VerifierOptions = .{};
-    var verifier_args: std.ArrayList([]const u8) = .empty;
-    defer verifier_args.deinit(allocator);
-    var env_entries: std.ArrayList(EnvEntry) = .empty;
-    defer env_entries.deinit(allocator);
-    var env_files: std.ArrayList([]const u8) = .empty;
-    defer env_files.deinit(allocator);
-    var path_entries: std.ArrayList([]const u8) = .empty;
-    defer path_entries.deinit(allocator);
-    var path_prepend_explicit = false;
-    var no_verify = false;
-    var model: ?[]const u8 = null;
-    var reasoning_effort: ?[]const u8 = null;
-    var yolo = false;
-    var sandbox: ?SandboxPolicy = null;
-    var max_turns: ?u32 = null;
-    var turn_limit_explicit = false;
-    var token_budget: ?u64 = null;
-    var timeout_seconds: ?u64 = null;
-    var output_mode: OutputMode = .live;
-    var quiet_set = false;
-    var json_set = false;
-    var prompt_parts: std.ArrayList([]const u8) = .empty;
-    defer prompt_parts.deinit(allocator);
-    var positional = false;
-    var prompt_file: ?[]const u8 = null;
-    var config_path: ?[]const u8 = null;
-    var log_dir: ?[]const u8 = null;
-    var extra_args_explicit = false;
-    var extra_args: []const []const u8 = &.{};
+    var parser = RunParser.init(allocator, args, stdin_is_tty, stdin_bytes);
+    defer parser.deinit();
+    return parser.parse();
+}
 
-    var i: usize = 0;
-    while (i < args.len) : (i += 1) {
-        const arg = args[i];
-        if (i + 1 == args.len and needsValue(arg)) return .{ .err = .{ .missing_value = arg } };
-        if (std.mem.eql(u8, arg, "--")) {
-            extra_args_explicit = true;
-            extra_args = args[i + 1 ..];
-            break;
+const ArgumentResult = union(enum) {
+    handled,
+    unmatched,
+    result: LoopCommandResult,
+};
+
+const RunParser = struct {
+    allocator: std.mem.Allocator,
+    args: []const []const u8,
+    stdin_is_tty: bool,
+    stdin_bytes: []const u8,
+    backend: BackendKind = .codex,
+    backend_explicit: bool = false,
+    backend_bin: ?[]const u8 = null,
+    verifier: ?BackendKind = null,
+    verifier_options: VerifierOptions = .{},
+    verifier_args: std.ArrayList([]const u8) = .empty,
+    env_entries: std.ArrayList(EnvEntry) = .empty,
+    env_files: std.ArrayList([]const u8) = .empty,
+    path_entries: std.ArrayList([]const u8) = .empty,
+    path_prepend_explicit: bool = false,
+    no_verify: bool = false,
+    model: ?[]const u8 = null,
+    reasoning_effort: ?[]const u8 = null,
+    yolo: bool = false,
+    sandbox: ?SandboxPolicy = null,
+    max_turns: ?u32 = null,
+    turn_limit_explicit: bool = false,
+    token_budget: ?u64 = null,
+    timeout_seconds: ?u64 = null,
+    output_mode: OutputMode = .live,
+    quiet_set: bool = false,
+    json_set: bool = false,
+    prompt_parts: std.ArrayList([]const u8) = .empty,
+    positional: bool = false,
+    prompt_file: ?[]const u8 = null,
+    config_path: ?[]const u8 = null,
+    log_dir: ?[]const u8 = null,
+    extra_args_explicit: bool = false,
+    extra_args: []const []const u8 = &.{},
+    prompt: []const u8 = "",
+    prompt_owned: bool = false,
+
+    fn init(allocator: std.mem.Allocator, args: []const []const u8, stdin_is_tty: bool, stdin_bytes: []const u8) RunParser {
+        return .{ .allocator = allocator, .args = args, .stdin_is_tty = stdin_is_tty, .stdin_bytes = stdin_bytes };
+    }
+
+    fn deinit(self: *RunParser) void {
+        self.verifier_args.deinit(self.allocator);
+        self.env_entries.deinit(self.allocator);
+        self.env_files.deinit(self.allocator);
+        self.path_entries.deinit(self.allocator);
+        self.prompt_parts.deinit(self.allocator);
+        if (self.prompt_owned) self.allocator.free(self.prompt);
+    }
+
+    fn parse(self: *RunParser) LoopCommandResult {
+        var i: usize = 0;
+        while (i < self.args.len) : (i += 1) {
+            const arg = self.args[i];
+            if (i + 1 == self.args.len and needsValue(arg)) return .{ .err = .{ .missing_value = arg } };
+            if (std.mem.eql(u8, arg, "--")) {
+                self.extra_args_explicit = true;
+                self.extra_args = self.args[i + 1 ..];
+                break;
+            }
+            switch (self.parseValueArgument(&i)) {
+                .handled => continue,
+                .result => |result| return result,
+                .unmatched => {},
+            }
+            switch (self.parseCoreArgument(&i)) {
+                .handled => continue,
+                .result => |result| return result,
+                .unmatched => {},
+            }
+            switch (self.parseLimitArgument(&i)) {
+                .handled => continue,
+                .result => |result| return result,
+                .unmatched => {},
+            }
+            self.positional = true;
+            self.prompt_parts.append(self.allocator, arg) catch return outOfMemory();
         }
-        if (optionValue(args, &i, "--env")) |value| {
-            const entry = parseEnvAssignment(value) orelse return .{ .err = .{ .invalid_loop_arguments = "--env requires KEY=VALUE with a valid name" } };
-            env_entries.append(allocator, entry) catch return outOfMemory();
-        } else if (optionValue(args, &i, "--env-file")) |value| {
-            if (value.len == 0) return .{ .err = .{ .missing_value = "--env-file" } };
-            env_files.append(allocator, value) catch return outOfMemory();
-        } else if (optionValue(args, &i, "--path-prepend")) |value| {
-            if (value.len == 0) return .{ .err = .{ .missing_value = "--path-prepend" } };
-            path_prepend_explicit = true;
-            path_entries.append(allocator, value) catch return outOfMemory();
-        } else if (optionValue(args, &i, "--reasoning-effort")) |value| {
-            if (value.len == 0) return .{ .err = .{ .missing_value = "--reasoning-effort" } };
-            reasoning_effort = value;
-        } else if (optionValue(args, &i, "--verifier-reasoning-effort")) |value| {
-            verifier_options.reasoning_explicit = true;
-            verifier_options.reasoning_effort = if (value.len == 0) null else value;
-        } else if (std.mem.eql(u8, arg, "--verifier-model") or std.mem.startsWith(u8, arg, "--verifier-model=")) {
-            const value = if (std.mem.startsWith(u8, arg, "--verifier-model=")) arg["--verifier-model=".len..] else blk: {
-                i += 1;
-                break :blk if (i < args.len) args[i] else return .{ .err = .{ .missing_value = arg } };
-            };
-            verifier_options.model_explicit = true;
-            verifier_options.model = if (value.len == 0) null else value;
-        } else if (std.mem.eql(u8, arg, "--verifier-bin") or std.mem.startsWith(u8, arg, "--verifier-bin=")) {
-            const value = if (std.mem.startsWith(u8, arg, "--verifier-bin=")) arg["--verifier-bin=".len..] else blk: {
-                i += 1;
-                break :blk if (i < args.len) args[i] else return .{ .err = .{ .missing_value = arg } };
-            };
-            verifier_options.backend_bin_explicit = true;
-            verifier_options.backend_bin = if (value.len == 0) null else value;
+        return self.finish();
+    }
+
+    fn parseValueArgument(self: *RunParser, index: *usize) ArgumentResult {
+        const args = self.args;
+        const arg = args[index.*];
+        if (optionValue(args, index, "--env")) |value| {
+            const entry = parseEnvAssignment(value) orelse return .{ .result = .{ .err = .{ .invalid_loop_arguments = "--env requires KEY=VALUE with a valid name" } } };
+            self.env_entries.append(self.allocator, entry) catch return .{ .result = outOfMemory() };
+        } else if (optionValue(args, index, "--env-file")) |value| {
+            if (value.len == 0) return .{ .result = .{ .err = .{ .missing_value = "--env-file" } } };
+            self.env_files.append(self.allocator, value) catch return .{ .result = outOfMemory() };
+        } else if (optionValue(args, index, "--path-prepend")) |value| {
+            if (value.len == 0) return .{ .result = .{ .err = .{ .missing_value = "--path-prepend" } } };
+            self.path_prepend_explicit = true;
+            self.path_entries.append(self.allocator, value) catch return .{ .result = outOfMemory() };
+        } else if (optionValue(args, index, "--reasoning-effort")) |value| {
+            if (value.len == 0) return .{ .result = .{ .err = .{ .missing_value = "--reasoning-effort" } } };
+            self.reasoning_effort = value;
+        } else if (optionValue(args, index, "--verifier-reasoning-effort")) |value| {
+            self.verifier_options.reasoning_explicit = true;
+            self.verifier_options.reasoning_effort = if (value.len == 0) null else value;
+        } else if (optionValue(args, index, "--verifier-model")) |value| {
+            self.verifier_options.model_explicit = true;
+            self.verifier_options.model = if (value.len == 0) null else value;
+        } else if (optionValue(args, index, "--verifier-bin")) |value| {
+            self.verifier_options.backend_bin_explicit = true;
+            self.verifier_options.backend_bin = if (value.len == 0) null else value;
         } else if (std.mem.eql(u8, arg, "--verifier-arg") or std.mem.startsWith(u8, arg, "--verifier-arg=")) {
             const value = if (std.mem.startsWith(u8, arg, "--verifier-arg=")) arg["--verifier-arg=".len..] else blk: {
-                i += 1;
-                break :blk if (i < args.len) args[i] else return .{ .err = .{ .missing_value = arg } };
+                index.* += 1;
+                break :blk if (index.* < args.len) args[index.*] else return .{ .result = .{ .err = .{ .missing_value = arg } } };
             };
-            verifier_options.args_explicit = true;
-            verifier_args.append(allocator, value) catch return .{ .err = .{ .invalid_loop_arguments = "out of memory" } };
-        } else if (std.mem.eql(u8, arg, "--backend-bin")) {
-            i += 1;
-            backend_bin = if (i < args.len) args[i] else return .{ .err = .{ .missing_value = arg } };
-            if (backend_bin.?.len == 0) return .{ .err = .{ .missing_value = arg } };
+            self.verifier_options.args_explicit = true;
+            self.verifier_args.append(self.allocator, value) catch return .{ .result = .{ .err = .{ .invalid_loop_arguments = "out of memory" } } };
+        } else return .unmatched;
+        return .handled;
+    }
+
+    fn parseCoreArgument(self: *RunParser, index: *usize) ArgumentResult {
+        const args = self.args;
+        const arg = args[index.*];
+        if (std.mem.eql(u8, arg, "--backend-bin")) {
+            index.* += 1;
+            self.backend_bin = if (index.* < args.len) args[index.*] else return .{ .result = .{ .err = .{ .missing_value = arg } } };
+            if (self.backend_bin.?.len == 0) return .{ .result = .{ .err = .{ .missing_value = arg } } };
         } else if (std.mem.startsWith(u8, arg, "--backend-bin=")) {
-            backend_bin = arg["--backend-bin=".len..];
-            if (backend_bin.?.len == 0) return .{ .err = .{ .missing_value = "--backend-bin" } };
+            self.backend_bin = arg["--backend-bin=".len..];
+            if (self.backend_bin.?.len == 0) return .{ .result = .{ .err = .{ .missing_value = "--backend-bin" } } };
         } else if (std.mem.eql(u8, arg, "--config")) {
-            i += 1;
-            config_path = if (i < args.len) args[i] else return .{ .err = .{ .missing_value = arg } };
+            index.* += 1;
+            self.config_path = if (index.* < args.len) args[index.*] else return .{ .result = .{ .err = .{ .missing_value = arg } } };
         } else if (std.mem.startsWith(u8, arg, "--config=")) {
-            config_path = arg["--config=".len..];
-            if (config_path.?.len == 0) return .{ .err = .{ .missing_value = "--config" } };
+            self.config_path = arg["--config=".len..];
+            if (self.config_path.?.len == 0) return .{ .result = .{ .err = .{ .missing_value = "--config" } } };
         } else if (std.mem.eql(u8, arg, "--log-dir")) {
-            i += 1;
-            log_dir = if (i < args.len) args[i] else return .{ .err = .{ .missing_value = arg } };
+            index.* += 1;
+            self.log_dir = if (index.* < args.len) args[index.*] else return .{ .result = .{ .err = .{ .missing_value = arg } } };
         } else if (std.mem.startsWith(u8, arg, "--log-dir=")) {
-            log_dir = arg["--log-dir=".len..];
-            if (log_dir.?.len == 0) return .{ .err = .{ .missing_value = "--log-dir" } };
+            self.log_dir = arg["--log-dir=".len..];
+            if (self.log_dir.?.len == 0) return .{ .result = .{ .err = .{ .missing_value = "--log-dir" } } };
         } else if (std.mem.eql(u8, arg, "--prompt-file")) {
-            i += 1;
-            prompt_file = if (i < args.len) args[i] else return .{ .err = .{ .missing_value = arg } };
+            index.* += 1;
+            self.prompt_file = if (index.* < args.len) args[index.*] else return .{ .result = .{ .err = .{ .missing_value = arg } } };
         } else if (std.mem.startsWith(u8, arg, "--prompt-file=")) {
-            prompt_file = arg["--prompt-file=".len..];
-            if (prompt_file.?.len == 0) return .{ .err = .{ .missing_value = "--prompt-file" } };
+            self.prompt_file = arg["--prompt-file=".len..];
+            if (self.prompt_file.?.len == 0) return .{ .result = .{ .err = .{ .missing_value = "--prompt-file" } } };
         } else if (std.mem.eql(u8, arg, "-b") or std.mem.eql(u8, arg, "--backend")) {
-            i += 1;
-            const value = if (i < args.len) args[i] else return .{ .err = .{ .missing_value = arg } };
-            backend = parseBackend(value) orelse return .{ .err = .{ .unknown_backend = value } };
-            backend_explicit = true;
+            index.* += 1;
+            const value = if (index.* < args.len) args[index.*] else return .{ .result = .{ .err = .{ .missing_value = arg } } };
+            self.backend = parseBackend(value) orelse return .{ .result = .{ .err = .{ .unknown_backend = value } } };
+            self.backend_explicit = true;
         } else if (std.mem.startsWith(u8, arg, "--backend=")) {
             const value = arg["--backend=".len..];
-            backend = parseBackend(value) orelse return .{ .err = .{ .unknown_backend = value } };
-            backend_explicit = true;
+            self.backend = parseBackend(value) orelse return .{ .result = .{ .err = .{ .unknown_backend = value } } };
+            self.backend_explicit = true;
         } else if (std.mem.eql(u8, arg, "--verifier")) {
-            i += 1;
-            const value = if (i < args.len) args[i] else return .{ .err = .{ .missing_value = arg } };
-            verifier = parseBackend(value) orelse return .{ .err = .{ .unknown_backend = value } };
+            index.* += 1;
+            const value = if (index.* < args.len) args[index.*] else return .{ .result = .{ .err = .{ .missing_value = arg } } };
+            self.verifier = parseBackend(value) orelse return .{ .result = .{ .err = .{ .unknown_backend = value } } };
         } else if (std.mem.startsWith(u8, arg, "--verifier=")) {
             const value = arg["--verifier=".len..];
-            verifier = parseBackend(value) orelse return .{ .err = .{ .unknown_backend = value } };
+            self.verifier = parseBackend(value) orelse return .{ .result = .{ .err = .{ .unknown_backend = value } } };
         } else if (std.mem.eql(u8, arg, "--no-verify")) {
-            no_verify = true;
+            self.no_verify = true;
         } else if (std.mem.eql(u8, arg, "-m") or std.mem.eql(u8, arg, "--model")) {
-            i += 1;
-            model = if (i < args.len) args[i] else return .{ .err = .{ .missing_value = arg } };
+            index.* += 1;
+            self.model = if (index.* < args.len) args[index.*] else return .{ .result = .{ .err = .{ .missing_value = arg } } };
         } else if (std.mem.startsWith(u8, arg, "--model=")) {
-            model = arg["--model=".len..];
-        } else if (std.mem.eql(u8, arg, "--sandbox")) {
-            i += 1;
-            const value = if (i < args.len) args[i] else return .{ .err = .{ .missing_value = arg } };
-            sandbox = std.meta.stringToEnum(SandboxPolicy, value) orelse return .{ .err = .{ .invalid_loop_arguments = "--sandbox requires read-only, workspace-write, danger-full-access, or backend-default" } };
+            self.model = arg["--model=".len..];
+        } else return .unmatched;
+        return .handled;
+    }
+
+    fn parseLimitArgument(self: *RunParser, index: *usize) ArgumentResult {
+        const args = self.args;
+        const arg = args[index.*];
+        if (std.mem.eql(u8, arg, "--sandbox")) {
+            index.* += 1;
+            if (index.* >= args.len) return .{ .result = .{ .err = .{ .missing_value = "--sandbox" } } };
+            self.sandbox = std.meta.stringToEnum(SandboxPolicy, args[index.*]) orelse return .{ .result = .{ .err = .{ .invalid_loop_arguments = "--sandbox requires read-only, workspace-write, danger-full-access, or backend-default" } } };
         } else if (std.mem.startsWith(u8, arg, "--sandbox=")) {
-            sandbox = std.meta.stringToEnum(SandboxPolicy, arg["--sandbox=".len..]) orelse return .{ .err = .{ .invalid_loop_arguments = "--sandbox requires read-only, workspace-write, danger-full-access, or backend-default" } };
+            self.sandbox = std.meta.stringToEnum(SandboxPolicy, arg["--sandbox=".len..]) orelse return .{ .result = .{ .err = .{ .invalid_loop_arguments = "--sandbox requires read-only, workspace-write, danger-full-access, or backend-default" } } };
         } else if (std.mem.eql(u8, arg, "--yolo")) {
-            yolo = true;
+            self.yolo = true;
         } else if (std.mem.eql(u8, arg, "--max-turns")) {
-            i += 1;
-            const value = if (i < args.len) args[i] else return .{ .err = .{ .missing_value = arg } };
-            max_turns = parseInteger(u32, value) orelse return .{ .err = .{ .invalid_number = value } };
-            turn_limit_explicit = true;
+            index.* += 1;
+            const value = if (index.* < args.len) args[index.*] else return .{ .result = .{ .err = .{ .missing_value = arg } } };
+            self.max_turns = parseInteger(u32, value) orelse return .{ .result = .{ .err = .{ .invalid_number = value } } };
+            self.turn_limit_explicit = true;
         } else if (std.mem.startsWith(u8, arg, "--max-turns=")) {
             const value = arg["--max-turns=".len..];
-            max_turns = parseInteger(u32, value) orelse return .{ .err = .{ .invalid_number = value } };
-            turn_limit_explicit = true;
+            self.max_turns = parseInteger(u32, value) orelse return .{ .result = .{ .err = .{ .invalid_number = value } } };
+            self.turn_limit_explicit = true;
         } else if (std.mem.eql(u8, arg, "--unlimited")) {
-            max_turns = null;
-            turn_limit_explicit = true;
+            self.max_turns = null;
+            self.turn_limit_explicit = true;
         } else if (std.mem.eql(u8, arg, "--token-budget")) {
-            i += 1;
-            const value = if (i < args.len) args[i] else return .{ .err = .{ .missing_value = arg } };
-            token_budget = parseInteger(u64, value) orelse return .{ .err = .{ .invalid_number = value } };
+            index.* += 1;
+            const value = if (index.* < args.len) args[index.*] else return .{ .result = .{ .err = .{ .missing_value = arg } } };
+            self.token_budget = parseInteger(u64, value) orelse return .{ .result = .{ .err = .{ .invalid_number = value } } };
         } else if (std.mem.startsWith(u8, arg, "--token-budget=")) {
             const value = arg["--token-budget=".len..];
-            token_budget = parseInteger(u64, value) orelse return .{ .err = .{ .invalid_number = value } };
+            self.token_budget = parseInteger(u64, value) orelse return .{ .result = .{ .err = .{ .invalid_number = value } } };
         } else if (std.mem.eql(u8, arg, "--timeout")) {
-            i += 1;
-            const value = if (i < args.len) args[i] else return .{ .err = .{ .missing_value = arg } };
-            timeout_seconds = parseDuration(value) orelse return .{ .err = .{ .invalid_duration = value } };
+            index.* += 1;
+            const value = if (index.* < args.len) args[index.*] else return .{ .result = .{ .err = .{ .missing_value = arg } } };
+            self.timeout_seconds = parseDuration(value) orelse return .{ .result = .{ .err = .{ .invalid_duration = value } } };
         } else if (std.mem.startsWith(u8, arg, "--timeout=")) {
             const value = arg["--timeout=".len..];
-            timeout_seconds = parseDuration(value) orelse return .{ .err = .{ .invalid_duration = value } };
+            self.timeout_seconds = parseDuration(value) orelse return .{ .result = .{ .err = .{ .invalid_duration = value } } };
         } else if (std.mem.eql(u8, arg, "--quiet")) {
-            output_mode = .quiet;
-            quiet_set = true;
+            self.output_mode = .quiet;
+            self.quiet_set = true;
         } else if (std.mem.eql(u8, arg, "--json")) {
-            output_mode = .json;
-            json_set = true;
+            self.output_mode = .json;
+            self.json_set = true;
         } else if (std.mem.startsWith(u8, arg, "-") and arg.len > 1) {
-            return .{ .err = .{ .unknown_option = arg } };
-        } else {
-            positional = true;
-            prompt_parts.append(allocator, arg) catch return .{ .err = .{ .invalid_loop_arguments = "out of memory" } };
+            return .{ .result = .{ .err = .{ .unknown_option = arg } } };
+        } else return .unmatched;
+        return .handled;
+    }
+
+    fn finish(self: *RunParser) LoopCommandResult {
+        if (self.sandbox != null and self.yolo) return .{ .err = .{ .invalid_loop_arguments = "--sandbox cannot be combined with --yolo" } };
+        if (self.no_verify and (self.verifier != null or self.verifier_options.model_explicit or self.verifier_options.backend_bin_explicit or self.verifier_options.reasoning_explicit or self.verifier_options.args_explicit)) return .{ .err = .{ .invalid_loop_arguments = "verifier options cannot be combined with --no-verify" } };
+        if (self.quiet_set and self.json_set) return .{ .err = .{ .invalid_loop_arguments = "--quiet cannot be combined with --json" } };
+        if (self.prompt_parts.items.len > 0 and self.prompt_file != null) return .{ .err = .{ .invalid_loop_arguments = "positional prompt and --prompt-file cannot be combined" } };
+        if (self.buildPrompt()) |result| return result;
+        return self.intoResult();
+    }
+
+    fn buildPrompt(self: *RunParser) ?LoopCommandResult {
+        if (self.prompt_parts.items.len > 0) {
+            self.prompt = std.mem.join(self.allocator, " ", self.prompt_parts.items) catch return .{ .err = .{ .invalid_loop_arguments = "out of memory" } };
+            self.prompt_owned = true;
+        } else if (self.prompt_file == null and !self.stdin_is_tty and self.stdin_bytes.len > 0) {
+            const trimmed = std.mem.trim(u8, self.stdin_bytes, " \t\r\n");
+            if (trimmed.len == 0) return .{ .err = .missing_prompt };
+            self.prompt = self.allocator.dupe(u8, trimmed) catch return .{ .err = .{ .invalid_loop_arguments = "out of memory" } };
+            self.prompt_owned = true;
         }
+        return null;
     }
 
-    if (sandbox != null and yolo) return .{ .err = .{ .invalid_loop_arguments = "--sandbox cannot be combined with --yolo" } };
-    if (no_verify and (verifier != null or verifier_options.model_explicit or verifier_options.backend_bin_explicit or verifier_options.reasoning_explicit or verifier_options.args_explicit)) return .{ .err = .{ .invalid_loop_arguments = "verifier options cannot be combined with --no-verify" } };
-    if (quiet_set and json_set) return .{ .err = .{ .invalid_loop_arguments = "--quiet cannot be combined with --json" } };
-
-    if (prompt_parts.items.len > 0 and prompt_file != null) return .{ .err = .{ .invalid_loop_arguments = "positional prompt and --prompt-file cannot be combined" } };
-    var prompt: []const u8 = "";
-    if (prompt_parts.items.len > 0) {
-        prompt = std.mem.join(allocator, " ", prompt_parts.items) catch return .{ .err = .{ .invalid_loop_arguments = "out of memory" } };
-    } else if (prompt_file == null and !stdin_is_tty and stdin_bytes.len > 0) {
-        const trimmed = std.mem.trim(u8, stdin_bytes, " \t\r\n");
-        if (trimmed.len == 0) return .{ .err = .missing_prompt };
-        prompt = allocator.dupe(u8, trimmed) catch return .{ .err = .{ .invalid_loop_arguments = "out of memory" } };
+    fn intoResult(self: *RunParser) LoopCommandResult {
+        const allocator = self.allocator;
+        self.verifier_options.args = self.verifier_args.toOwnedSlice(allocator) catch return outOfMemory();
+        const owned_env = self.env_entries.toOwnedSlice(allocator) catch {
+            allocator.free(self.verifier_options.args);
+            return outOfMemory();
+        };
+        const owned_files = self.env_files.toOwnedSlice(allocator) catch {
+            allocator.free(self.verifier_options.args);
+            allocator.free(owned_env);
+            return outOfMemory();
+        };
+        const owned_paths = self.path_entries.toOwnedSlice(allocator) catch {
+            allocator.free(self.verifier_options.args);
+            allocator.free(owned_env);
+            allocator.free(owned_files);
+            return outOfMemory();
+        };
+        self.prompt_owned = false;
+        return .{ .ok = .{ .run = .{
+            .backend = self.backend,
+            .backend_explicit = self.backend_explicit,
+            .backend_bin = self.backend_bin,
+            .verifier = self.verifier,
+            .verifier_explicit = self.verifier != null,
+            .verifier_options = self.verifier_options,
+            .verify_enabled = !self.no_verify,
+            .model = self.model,
+            .reasoning_effort = self.reasoning_effort,
+            .env = owned_env,
+            .env_files = owned_files,
+            .path_prepend = owned_paths,
+            .path_prepend_explicit = self.path_prepend_explicit,
+            .yolo = self.yolo,
+            .sandbox = self.sandbox,
+            .max_turns = self.max_turns,
+            .turn_limit_explicit = self.turn_limit_explicit,
+            .token_budget = self.token_budget,
+            .timeout_seconds = self.timeout_seconds,
+            .output_mode = self.output_mode,
+            .prompt = self.prompt,
+            .prompt_explicit = self.positional,
+            .extra_args_explicit = self.extra_args_explicit,
+            .prompt_file = self.prompt_file,
+            .config_path = self.config_path,
+            .log_dir = self.log_dir,
+            .extra_backend_args = self.extra_args,
+        } } };
     }
-
-    verifier_options.args = verifier_args.toOwnedSlice(allocator) catch {
-        allocator.free(prompt);
-        return .{ .err = .{ .invalid_loop_arguments = "out of memory" } };
-    };
-    const owned_env = env_entries.toOwnedSlice(allocator) catch {
-        allocator.free(prompt);
-        allocator.free(verifier_options.args);
-        return outOfMemory();
-    };
-    const owned_files = env_files.toOwnedSlice(allocator) catch {
-        allocator.free(prompt);
-        allocator.free(verifier_options.args);
-        allocator.free(owned_env);
-        return outOfMemory();
-    };
-    const owned_paths = path_entries.toOwnedSlice(allocator) catch {
-        allocator.free(prompt);
-        allocator.free(verifier_options.args);
-        allocator.free(owned_env);
-        allocator.free(owned_files);
-        return outOfMemory();
-    };
-
-    return .{ .ok = .{ .run = .{
-        .backend = backend,
-        .backend_explicit = backend_explicit,
-        .backend_bin = backend_bin,
-        .verifier = verifier,
-        .verifier_explicit = verifier != null,
-        .verifier_options = verifier_options,
-        .verify_enabled = !no_verify,
-        .model = model,
-        .reasoning_effort = reasoning_effort,
-        .env = owned_env,
-        .env_files = owned_files,
-        .path_prepend = owned_paths,
-        .path_prepend_explicit = path_prepend_explicit,
-        .yolo = yolo,
-        .sandbox = sandbox,
-        .max_turns = max_turns,
-        .turn_limit_explicit = turn_limit_explicit,
-        .token_budget = token_budget,
-        .timeout_seconds = timeout_seconds,
-        .output_mode = output_mode,
-        .prompt = prompt,
-        .prompt_explicit = positional,
-        .extra_args_explicit = extra_args_explicit,
-        .prompt_file = prompt_file,
-        .config_path = config_path,
-        .log_dir = log_dir,
-        .extra_backend_args = extra_args,
-    } } };
-}
+};
 
 fn parseSubcommand(allocator: std.mem.Allocator, args: []const []const u8) LoopCommandResult {
     const cmd = args[0];
@@ -417,50 +477,7 @@ fn parseResume(allocator: std.mem.Allocator, args: []const []const u8) LoopComma
     while (i < args.len) : (i += 1) {
         const arg = args[i];
         if (i + 1 == args.len and needsValue(arg)) return .{ .err = .{ .missing_value = arg } };
-        if (optionValue(args, &i, "--env")) |value| {
-            const entry = parseEnvAssignment(value) orelse return .{ .err = .{ .invalid_loop_arguments = "--env requires KEY=VALUE with a valid name" } };
-            env_entries.append(allocator, entry) catch return outOfMemory();
-        } else if (optionValue(args, &i, "--env-file")) |value| {
-            if (value.len == 0) return .{ .err = .{ .missing_value = "--env-file" } };
-            env_files.append(allocator, value) catch return outOfMemory();
-        } else if (optionValue(args, &i, "--path-prepend")) |value| {
-            if (value.len == 0) return .{ .err = .{ .missing_value = "--path-prepend" } };
-            o.path_prepend_explicit = true;
-            paths.append(allocator, value) catch return outOfMemory();
-        } else if (optionValue(args, &i, "--backend-bin")) |value| {
-            if (value.len == 0) return .{ .err = .{ .missing_value = "--backend-bin" } };
-            o.backend_bin = value;
-        } else if (optionValue(args, &i, "--verifier-bin")) |value| {
-            o.verifier_bin_explicit = true;
-            o.verifier_bin = if (value.len == 0) null else value;
-        } else if (optionValue(args, &i, "--model")) |value| {
-            o.model_explicit = true;
-            o.model = if (value.len == 0) null else value;
-        } else if (optionValue(args, &i, "--verifier-model")) |value| {
-            o.verifier_model_explicit = true;
-            o.verifier_model = if (value.len == 0) null else value;
-        } else if (optionValue(args, &i, "--reasoning-effort")) |value| {
-            o.reasoning_explicit = true;
-            o.reasoning_effort = if (value.len == 0) null else value;
-        } else if (optionValue(args, &i, "--verifier-reasoning-effort")) |value| {
-            o.verifier_reasoning_explicit = true;
-            o.verifier_reasoning_effort = if (value.len == 0) null else value;
-        } else if (optionValue(args, &i, "--log-dir")) |value| {
-            if (value.len == 0) return .{ .err = .{ .missing_value = "--log-dir" } };
-            o.log_dir = value;
-        } else if (std.mem.eql(u8, arg, "--objective")) {
-            i += 1;
-            if (i >= args.len or o.objective != null) return .{ .err = .{ .invalid_loop_arguments = "--objective requires one value" } };
-            o.objective = args[i];
-        } else if (std.mem.eql(u8, arg, "--sandbox")) {
-            i += 1;
-            if (i >= args.len) return .{ .err = .{ .missing_value = "--sandbox" } };
-            o.sandbox = std.meta.stringToEnum(SandboxPolicy, args[i]) orelse return .{ .err = .{ .invalid_loop_arguments = "--sandbox requires read-only, workspace-write, danger-full-access, or backend-default" } };
-        } else if (std.mem.startsWith(u8, arg, "--sandbox=")) {
-            o.sandbox = std.meta.stringToEnum(SandboxPolicy, arg["--sandbox=".len..]) orelse return .{ .err = .{ .invalid_loop_arguments = "--sandbox requires read-only, workspace-write, danger-full-access, or backend-default" } };
-        } else if (std.mem.eql(u8, arg, "--yolo")) {
-            o.yolo = true;
-        } else return .{ .err = .{ .unknown_option = arg } };
+        if (applyResumeOption(allocator, args, &i, &o, &env_entries, &env_files, &paths)) |result| return result;
     }
     if (o.sandbox != null and o.yolo) return .{ .err = .{ .invalid_loop_arguments = "--sandbox cannot be combined with --yolo" } };
     o.env = env_entries.toOwnedSlice(allocator) catch return outOfMemory();
@@ -474,6 +491,63 @@ fn parseResume(allocator: std.mem.Allocator, args: []const []const u8) LoopComma
         return outOfMemory();
     };
     return .{ .ok = .{ .@"resume" = o } };
+}
+
+fn applyResumeOption(
+    allocator: std.mem.Allocator,
+    args: []const []const u8,
+    i: *usize,
+    o: *ResumeOptions,
+    env_entries: *std.ArrayList(EnvEntry),
+    env_files: *std.ArrayList([]const u8),
+    paths: *std.ArrayList([]const u8),
+) ?LoopCommandResult {
+    const arg = args[i.*];
+    if (optionValue(args, i, "--env")) |value| {
+        const entry = parseEnvAssignment(value) orelse return .{ .err = .{ .invalid_loop_arguments = "--env requires KEY=VALUE with a valid name" } };
+        env_entries.append(allocator, entry) catch return outOfMemory();
+    } else if (optionValue(args, i, "--env-file")) |value| {
+        if (value.len == 0) return .{ .err = .{ .missing_value = "--env-file" } };
+        env_files.append(allocator, value) catch return outOfMemory();
+    } else if (optionValue(args, i, "--path-prepend")) |value| {
+        if (value.len == 0) return .{ .err = .{ .missing_value = "--path-prepend" } };
+        o.path_prepend_explicit = true;
+        paths.append(allocator, value) catch return outOfMemory();
+    } else if (optionValue(args, i, "--backend-bin")) |value| {
+        if (value.len == 0) return .{ .err = .{ .missing_value = "--backend-bin" } };
+        o.backend_bin = value;
+    } else if (optionValue(args, i, "--verifier-bin")) |value| {
+        o.verifier_bin_explicit = true;
+        o.verifier_bin = if (value.len == 0) null else value;
+    } else if (optionValue(args, i, "--model")) |value| {
+        o.model_explicit = true;
+        o.model = if (value.len == 0) null else value;
+    } else if (optionValue(args, i, "--verifier-model")) |value| {
+        o.verifier_model_explicit = true;
+        o.verifier_model = if (value.len == 0) null else value;
+    } else if (optionValue(args, i, "--reasoning-effort")) |value| {
+        o.reasoning_explicit = true;
+        o.reasoning_effort = if (value.len == 0) null else value;
+    } else if (optionValue(args, i, "--verifier-reasoning-effort")) |value| {
+        o.verifier_reasoning_explicit = true;
+        o.verifier_reasoning_effort = if (value.len == 0) null else value;
+    } else if (optionValue(args, i, "--log-dir")) |value| {
+        if (value.len == 0) return .{ .err = .{ .missing_value = "--log-dir" } };
+        o.log_dir = value;
+    } else if (std.mem.eql(u8, arg, "--objective")) {
+        i.* += 1;
+        if (i.* >= args.len or o.objective != null) return .{ .err = .{ .invalid_loop_arguments = "--objective requires one value" } };
+        o.objective = args[i.*];
+    } else if (std.mem.eql(u8, arg, "--sandbox")) {
+        i.* += 1;
+        if (i.* >= args.len) return .{ .err = .{ .missing_value = "--sandbox" } };
+        o.sandbox = std.meta.stringToEnum(SandboxPolicy, args[i.*]) orelse return .{ .err = .{ .invalid_loop_arguments = "--sandbox requires read-only, workspace-write, danger-full-access, or backend-default" } };
+    } else if (std.mem.startsWith(u8, arg, "--sandbox=")) {
+        o.sandbox = std.meta.stringToEnum(SandboxPolicy, arg["--sandbox=".len..]) orelse return .{ .err = .{ .invalid_loop_arguments = "--sandbox requires read-only, workspace-write, danger-full-access, or backend-default" } };
+    } else if (std.mem.eql(u8, arg, "--yolo")) {
+        o.yolo = true;
+    } else return .{ .err = .{ .unknown_option = arg } };
+    return null;
 }
 
 fn optionValue(args: []const []const u8, index: *usize, name: []const u8) ?[]const u8 {
@@ -583,241 +657,4 @@ fn parseDuration(value: []const u8) ?u64 {
 }
 fn extra(value: []const u8) LoopCommandResult {
     return .{ .err = .{ .extra_arguments = value } };
-}
-
-test "loop run parses backend, limits, prompt, and passthrough" {
-    const r = parseLoopCommand(std.testing.allocator, &.{ "--backend=agy", "--verifier", "codex", "--model=x", "--yolo", "--max-turns=2", "--token-budget", "42", "--timeout=45m", "--json", "fix", "the bug", "--", "--danger", "x" }, true, "");
-    const o = switch (r) {
-        .ok => |c| c.run,
-        .err => unreachable,
-    };
-    defer std.testing.allocator.free(o.prompt);
-    try std.testing.expectEqual(BackendKind.agy, o.backend);
-    try std.testing.expectEqual(@as(u32, 2), o.max_turns.?);
-    try std.testing.expectEqual(@as(u64, 2700), o.timeout_seconds.?);
-    try std.testing.expectEqualStrings("fix the bug", o.prompt);
-    try std.testing.expectEqualStrings("--danger", o.extra_backend_args[0]);
-}
-
-test "loop run defaults to Codex and still rejects invalid backends and conflicting modes" {
-    const default_result = parseLoopCommand(std.testing.allocator, &.{"fix"}, true, "");
-    const default_options = switch (default_result) {
-        .ok => |command| command.run,
-        .err => unreachable,
-    };
-    defer std.testing.allocator.free(default_options.prompt);
-    try std.testing.expectEqual(BackendKind.codex, default_options.backend);
-
-    try std.testing.expect(switch (parseLoopCommand(std.testing.allocator, &.{ "-b", "nope", "fix" }, true, "")) {
-        .err => |e| e == .unknown_backend,
-        else => false,
-    });
-    try std.testing.expect(switch (parseLoopCommand(std.testing.allocator, &.{ "-b", "codex", "--quiet", "--json", "fix" }, true, "")) {
-        .err => |e| e == .invalid_loop_arguments,
-        else => false,
-    });
-}
-
-test "loop run accepts piped prompt and parses duration suffixes" {
-    const r = parseLoopCommand(std.testing.allocator, &.{ "-b", "droid", "--timeout", "8h" }, false, " piped prompt \n");
-    const o = switch (r) {
-        .ok => |c| c.run,
-        .err => unreachable,
-    };
-    defer std.testing.allocator.free(o.prompt);
-    try std.testing.expectEqual(@as(u64, 28800), o.timeout_seconds.?);
-    try std.testing.expectEqualStrings("piped prompt", o.prompt);
-}
-
-test "loop run parses options around positional prompt and prompt file" {
-    const parsed = parseLoopCommand(std.testing.allocator, &.{ "fix", "the", "build", "--max-turns", "5", "--quiet" }, true, "");
-    const o = switch (parsed) {
-        .ok => |command| command.run,
-        .err => unreachable,
-    };
-    defer std.testing.allocator.free(o.prompt);
-    try std.testing.expectEqualStrings("fix the build", o.prompt);
-    try std.testing.expectEqual(@as(u32, 5), o.max_turns.?);
-    try std.testing.expectEqual(OutputMode.quiet, o.output_mode);
-
-    const file = parseLoopCommand(std.testing.allocator, &.{ "--prompt-file=task.md", "--yolo" }, true, "");
-    const file_options = switch (file) {
-        .ok => |command| command.run,
-        .err => unreachable,
-    };
-    try std.testing.expectEqualStrings("task.md", file_options.prompt_file.?);
-    try std.testing.expect(file_options.yolo);
-    try std.testing.expectEqualStrings("", file_options.prompt);
-    try std.testing.expect(switch (parseLoopCommand(std.testing.allocator, &.{ "text", "--prompt-file", "task.md" }, true, "")) {
-        .err => true,
-        else => false,
-    });
-    try std.testing.expect(switch (parseLoopCommand(std.testing.allocator, &.{ "text", "--misspelled" }, true, "")) {
-        .err => |e| e == .unknown_option,
-        else => false,
-    });
-    const literal = parseLoopCommand(std.testing.allocator, &.{"@task.md"}, true, "");
-    const literal_options = switch (literal) {
-        .ok => |command| command.run,
-        .err => unreachable,
-    };
-    defer std.testing.allocator.free(literal_options.prompt);
-    try std.testing.expectEqualStrings("@task.md", literal_options.prompt);
-}
-
-test "loop subcommands validate update and verify combinations" {
-    try std.testing.expect(switch (parseLoopCommand(std.testing.allocator, &.{ "update", "--status", "blocked" }, true, "")) {
-        .ok => |c| c == .update,
-        else => false,
-    });
-    try std.testing.expect(switch (parseLoopCommand(std.testing.allocator, &.{ "verify", "--pass", "--fail" }, true, "")) {
-        .err => |e| e == .invalid_loop_arguments,
-        else => false,
-    });
-    try std.testing.expect(switch (parseLoopCommand(std.testing.allocator, &.{ "verify", "--fail", "--reason", "bad" }, true, "")) {
-        .ok => |c| c == .verify,
-        else => false,
-    });
-}
-
-test "backend binary is one argument in both option forms" {
-    for ([_][]const []const u8{ &.{ "task", "--backend-bin", "/tool with spaces" }, &.{ "--backend-bin=/tool with spaces", "task" } }) |args| {
-        const parsed = parseLoopCommand(std.testing.allocator, args, true, "");
-        const run_options = parsed.ok.run;
-        defer std.testing.allocator.free(run_options.prompt);
-        try std.testing.expectEqualStrings("/tool with spaces", run_options.backend_bin.?);
-    }
-    try std.testing.expect(parseLoopCommand(std.testing.allocator, &.{"--backend-bin="}, true, "") == .err);
-    try std.testing.expect(parseLoopCommand(std.testing.allocator, &.{"--backend-bin"}, true, "") == .err);
-}
-
-test "verifier CLI arguments remain isolated and preserve native-default selections" {
-    const a = std.testing.allocator;
-    const parsed = parseLoopCommand(a, &.{ "task", "--verifier-model=", "--verifier-bin=", "--verifier-arg=--example", "--verifier-arg", "literal value", "--", "--worker-only" }, true, "");
-    const run_options = parsed.ok.run;
-    defer deinitParsedRun(a, run_options);
-    try std.testing.expect(run_options.verifier_options.model_explicit);
-    try std.testing.expect(run_options.verifier_options.model == null);
-    try std.testing.expect(run_options.verifier_options.backend_bin_explicit);
-    try std.testing.expect(run_options.verifier_options.backend_bin == null);
-    try std.testing.expectEqual(@as(usize, 2), run_options.verifier_options.args.len);
-    try std.testing.expectEqualStrings("--example", run_options.verifier_options.args[0]);
-    try std.testing.expectEqualStrings("literal value", run_options.verifier_options.args[1]);
-    try std.testing.expectEqualStrings("--worker-only", run_options.extra_backend_args[0]);
-    for ([_][]const u8{ "--verifier=agy", "--verifier-model=m", "--verifier-bin=tool", "--verifier-arg=--foo" }) |flag| {
-        try std.testing.expect(parseLoopCommand(a, &.{ "task", "--no-verify", flag }, true, "") == .err);
-    }
-}
-
-test "verifier argument allocation cleans success and every parser failure" {
-    const a = std.testing.allocator;
-    for ([_]bool{ false, true }) |malformed| {
-        var completed = false;
-        for (0..32) |fail_index| {
-            var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = fail_index });
-            const args: []const []const u8 = if (malformed) &.{ "--verifier-arg=a", "--verifier-arg=b", "--unknown" } else &.{ "task", "words", "--verifier-arg=a", "--verifier-arg=b" };
-            const parsed = parseLoopCommand(failing.allocator(), args, true, "");
-            switch (parsed) {
-                .ok => |command| deinitParsedRun(failing.allocator(), command.run),
-                .err => {},
-            }
-            try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
-            if (!failing.has_induced_failure) {
-                completed = true;
-                break;
-            }
-        }
-        try std.testing.expect(completed);
-    }
-}
-
-test "run and resume parse explicit sandbox without approval bypass" {
-    for (std.meta.tags(SandboxPolicy)) |policy| {
-        const flag = try std.fmt.allocPrint(std.testing.allocator, "--sandbox={s}", .{@tagName(policy)});
-        defer std.testing.allocator.free(flag);
-        const parsed = parseLoopCommand(std.testing.allocator, &.{ "task", flag }, true, "");
-        try std.testing.expect(parsed == .ok);
-        defer deinitParsedRun(std.testing.allocator, parsed.ok.run);
-        try std.testing.expectEqual(policy, parsed.ok.run.sandbox.?);
-        try std.testing.expect(!parsed.ok.run.yolo);
-        const resumed = parseLoopCommand(std.testing.allocator, &.{ "resume", "--last", "--sandbox", @tagName(policy) }, true, "");
-        try std.testing.expect(resumed == .ok);
-        try std.testing.expectEqual(policy, resumed.ok.@"resume".sandbox.?);
-        try std.testing.expect(!resumed.ok.@"resume".yolo);
-    }
-    const yolo = parseLoopCommand(std.testing.allocator, &.{ "resume", "saved-id", "--yolo" }, true, "");
-    try std.testing.expect(yolo.ok.@"resume".yolo);
-    try std.testing.expect(yolo.ok.@"resume".sandbox == null);
-    for ([_][]const []const u8{
-        &.{ "task", "--sandbox=workspace-write", "--yolo" },
-        &.{ "--yolo", "--sandbox", "read-only", "task" },
-        &.{ "resume", "--sandbox=backend-default", "--yolo" },
-        &.{ "resume", "--yolo", "--sandbox", "danger-full-access" },
-        &.{ "--sandbox=1", "task" },
-        &.{ "--sandbox", "full", "task" },
-        &.{ "resume", "--sandbox" },
-        &.{ "resume", "--sandbox=" },
-    }) |args| try std.testing.expect(parseLoopCommand(std.testing.allocator, args, true, "") == .err);
-}
-
-test "resume accepts only presence-aware execution overrides" {
-    const a = std.testing.allocator;
-    const parsed = parseLoopCommand(a, &.{ "resume", "--last", "--objective", "repair", "--env", "JAVA_HOME=/jdk=a", "--env=EMPTY=", "--env-file", "one.env", "--env-file=two.env", "--path-prepend", "bin1", "--path-prepend=bin2", "--backend-bin=./worker", "--verifier-bin=", "--model=", "--verifier-model=check", "--reasoning-effort=high", "--verifier-reasoning-effort=", "--log-dir=logs" }, true, "");
-    try std.testing.expect(parsed == .ok);
-    const value = parsed.ok.@"resume";
-    defer deinitParsedResume(a, value);
-    try std.testing.expect(value.last);
-    try std.testing.expectEqualStrings("repair", value.objective.?);
-    try std.testing.expectEqualStrings("/jdk=a", value.env[0].value);
-    try std.testing.expectEqualStrings("", value.env[1].value);
-    try std.testing.expectEqual(@as(usize, 2), value.env_files.len);
-    try std.testing.expectEqual(@as(usize, 2), value.path_prepend.len);
-    try std.testing.expect(value.path_prepend_explicit);
-    try std.testing.expectEqualStrings("./worker", value.backend_bin.?);
-    try std.testing.expect(value.verifier_bin_explicit and value.verifier_bin == null);
-    try std.testing.expect(value.model_explicit and value.model == null);
-    try std.testing.expectEqualStrings("check", value.verifier_model.?);
-    try std.testing.expectEqualStrings("high", value.reasoning_effort.?);
-    try std.testing.expect(value.verifier_reasoning_explicit and value.verifier_reasoning_effort == null);
-    try std.testing.expectEqualStrings("logs", value.log_dir.?);
-    for ([_][]const u8{ "--config=x", "--prompt-file=x", "--backend=agy", "--verifier=droid", "--max-turns=2", "--token-budget=2", "new prompt" }) |flag| {
-        try std.testing.expect(parseLoopCommand(a, &.{ "resume", "id", flag }, true, "") == .err);
-    }
-    try std.testing.expect(parseLoopCommand(a, &.{ "resume", "id", "--env=MATCHA_LOOP_ID=other" }, true, "") == .err);
-    try std.testing.expect(parseLoopCommand(a, &.{ "resume", "id", "--env=BAD-NAME=value" }, true, "") == .err);
-    try std.testing.expect(parseLoopCommand(a, &.{ "resume", "id", "--env" }, true, "") == .err);
-    try std.testing.expect(parseLoopCommand(a, &.{ "resume", "id", "--last" }, true, "") == .err);
-}
-
-test "resume parser frees partial override arrays on allocation failure" {
-    const a = std.testing.allocator;
-    var completed = false;
-    for (0..64) |fail_index| {
-        var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = fail_index });
-        const parsed = parseLoopCommand(failing.allocator(), &.{ "resume", "id", "--env=A=1", "--env=B=2", "--env-file=one", "--path-prepend=bin" }, true, "");
-        switch (parsed) {
-            .ok => |command| deinitParsedResume(failing.allocator(), command.@"resume"),
-            .err => {},
-        }
-        try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
-        if (!failing.has_induced_failure) {
-            completed = true;
-            break;
-        }
-    }
-    try std.testing.expect(completed);
-}
-
-test "run parser accepts repeatable environment and reasoning settings" {
-    const a = std.testing.allocator;
-    const parsed = parseLoopCommand(a, &.{ "task", "--env=A=first", "--env=A=second", "--env-file=one.env", "--path-prepend=bin-one", "--path-prepend=bin-two", "--reasoning-effort=high", "--verifier-reasoning-effort=medium" }, true, "");
-    try std.testing.expect(parsed == .ok);
-    const run_options = parsed.ok.run;
-    defer deinitParsedRun(a, run_options);
-    try std.testing.expectEqual(@as(usize, 2), run_options.env.len);
-    try std.testing.expectEqualStrings("second", run_options.env[1].value);
-    try std.testing.expectEqualStrings("one.env", run_options.env_files[0]);
-    try std.testing.expectEqualStrings("bin-two", run_options.path_prepend[1]);
-    try std.testing.expectEqualStrings("high", run_options.reasoning_effort.?);
-    try std.testing.expectEqualStrings("medium", run_options.verifier_options.reasoning_effort.?);
 }

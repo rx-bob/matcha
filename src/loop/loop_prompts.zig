@@ -27,7 +27,7 @@ pub const RenderError = std.mem.Allocator.Error || std.Io.Writer.Error || error{
     NoSpaceLeft,
 };
 
-const max_template_segments = 256;
+pub const max_template_segments = 256;
 
 const Replacement = struct {
     key: []const u8,
@@ -43,45 +43,40 @@ const Replacement = struct {
     }
 };
 
-pub fn renderPrompt(allocator: std.mem.Allocator, kind: PromptKind, context: PromptContext) RenderError![]u8 {
-    const template = switch (kind) {
-        .initial => assets.loop_initial.contents,
-        .continuation => assets.loop_continuation.contents,
-        .verifier => assets.loop_verifier.contents,
-        .objective_updated => assets.loop_objective_updated.contents,
-        .budget_limit => assets.loop_budget_limit.contents,
-    };
-    var replacements: [16]Replacement = undefined;
+const PromptBuffers = struct {
+    turn: [16]u8 = undefined,
+    tokens: [24]u8 = undefined,
+    elapsed: [24]u8 = undefined,
+    strikes: [8]u8 = undefined,
+    token_budget: [24]u8 = undefined,
+    turns_limit: [16]u8 = undefined,
+    timeout: [24]u8 = undefined,
+    budget: [384]u8 = undefined,
+};
+
+fn buildReplacements(
+    context: PromptContext,
+    buffers: *PromptBuffers,
+    replacements: *[16]Replacement,
+) RenderError!usize {
     var count: usize = 0;
     replacements[count] = .value("objective", context.objective);
     count += 1;
     replacements[count] = .value("loop_id", context.loop_id);
     count += 1;
-
-    var turn_buffer: [16]u8 = undefined;
-    const turn_text = try std.fmt.bufPrint(&turn_buffer, "{d}", .{context.turn_number});
-    replacements[count] = .value("turn_number", turn_text);
+    replacements[count] = .value("turn_number", try std.fmt.bufPrint(&buffers.turn, "{d}", .{context.turn_number}));
     count += 1;
-    var tokens_buffer: [24]u8 = undefined;
-    const tokens_text = try std.fmt.bufPrint(&tokens_buffer, "{d}", .{context.tokens_used});
-    replacements[count] = .value("tokens_used", tokens_text);
+    replacements[count] = .value("tokens_used", try std.fmt.bufPrint(&buffers.tokens, "{d}", .{context.tokens_used}));
     count += 1;
-    var elapsed_buffer: [24]u8 = undefined;
-    const elapsed_text = try std.fmt.bufPrint(&elapsed_buffer, "{d}", .{context.elapsed_seconds});
-    replacements[count] = .value("elapsed_seconds", elapsed_text);
+    replacements[count] = .value("elapsed_seconds", try std.fmt.bufPrint(&buffers.elapsed, "{d}", .{context.elapsed_seconds}));
     count += 1;
-    var strikes_buffer: [8]u8 = undefined;
-    const strikes_text = try std.fmt.bufPrint(&strikes_buffer, "{d}", .{context.blocked_strikes});
-    replacements[count] = .value("blocked_strikes", strikes_text);
+    replacements[count] = .value("blocked_strikes", try std.fmt.bufPrint(&buffers.strikes, "{d}", .{context.blocked_strikes}));
     count += 1;
-    var token_budget_buffer: [24]u8 = undefined;
-    replacements[count] = .value("token_budget", if (context.token_budget) |v| try std.fmt.bufPrint(&token_budget_buffer, "{d}", .{v}) else "Unlimited");
+    replacements[count] = .value("token_budget", if (context.token_budget) |v| try std.fmt.bufPrint(&buffers.token_budget, "{d}", .{v}) else "Unlimited");
     count += 1;
-    var turns_limit_buffer: [16]u8 = undefined;
-    replacements[count] = .value("max_turns", if (context.max_turns) |v| try std.fmt.bufPrint(&turns_limit_buffer, "{d}", .{v}) else "Unlimited");
+    replacements[count] = .value("max_turns", if (context.max_turns) |v| try std.fmt.bufPrint(&buffers.turns_limit, "{d}", .{v}) else "Unlimited");
     count += 1;
-    var timeout_buffer: [24]u8 = undefined;
-    replacements[count] = .value("timeout_seconds", if (context.timeout_seconds) |v| try std.fmt.bufPrint(&timeout_buffer, "{d}", .{v}) else "Unlimited");
+    replacements[count] = .value("timeout_seconds", if (context.timeout_seconds) |v| try std.fmt.bufPrint(&buffers.timeout, "{d}", .{v}) else "Unlimited");
     count += 1;
     replacements[count] = .value("last_blocker_summary", context.last_blocker_summary orelse "");
     count += 1;
@@ -90,8 +85,7 @@ pub fn renderPrompt(allocator: std.mem.Allocator, kind: PromptKind, context: Pro
     replacements[count] = .value("worker_completion_summary", context.worker_completion_summary orelse "");
     count += 1;
 
-    var budget_buffer: [384]u8 = undefined;
-    var budget_writer: std.Io.Writer = .fixed(&budget_buffer);
+    var budget_writer: std.Io.Writer = .fixed(&buffers.budget);
     try budget_writer.print("Loop: {s}\nTurn: {d}\nTokens used: {d}\nElapsed: {d} seconds\n", .{ context.loop_id, context.turn_number, context.tokens_used, context.elapsed_seconds });
     if (context.token_budget == null and context.max_turns == null and context.timeout_seconds == null) {
         try budget_writer.writeAll("Limits: Unlimited\n");
@@ -101,7 +95,7 @@ pub fn renderPrompt(allocator: std.mem.Allocator, kind: PromptKind, context: Pro
         if (context.max_turns) |value| try budget_writer.print("- Turn limit: {d}\n", .{value});
         if (context.timeout_seconds) |value| try budget_writer.print("- Timeout: {d} seconds\n", .{value});
     }
-    replacements[count] = .value("budget_section", budget_buffer[0..budget_writer.end]);
+    replacements[count] = .value("budget_section", buffers.budget[0..budget_writer.end]);
     count += 1;
 
     const verifier = context.last_verifier_feedback orelse "";
@@ -122,7 +116,20 @@ pub fn renderPrompt(allocator: std.mem.Allocator, kind: PromptKind, context: Pro
     else
         .wrapped("worker_completion_section", "Previous worker completion claim:\n", completion, "\n");
     count += 1;
+    return count;
+}
 
+pub fn renderPrompt(allocator: std.mem.Allocator, kind: PromptKind, context: PromptContext) RenderError![]u8 {
+    const template = switch (kind) {
+        .initial => assets.loop_initial.contents,
+        .continuation => assets.loop_continuation.contents,
+        .verifier => assets.loop_verifier.contents,
+        .objective_updated => assets.loop_objective_updated.contents,
+        .budget_limit => assets.loop_budget_limit.contents,
+    };
+    var buffers: PromptBuffers = .{};
+    var replacements: [16]Replacement = undefined;
+    const count = try buildReplacements(context, &buffers, &replacements);
     const active_replacements = replacements[0..count];
     var segments: [max_template_segments][]const u8 = undefined;
     var segment_count: usize = 0;
@@ -167,7 +174,7 @@ pub fn renderBudgetLimitPrompt(allocator: std.mem.Allocator, context: PromptCont
     return renderPrompt(allocator, .budget_limit, context);
 }
 
-fn collectTemplateSegments(
+pub fn collectTemplateSegments(
     template: []const u8,
     replacements: []const Replacement,
     segments: *[max_template_segments][]const u8,
@@ -206,94 +213,4 @@ fn appendSegment(
 fn findReplacement(replacements: []const Replacement, key: []const u8) ?Replacement {
     for (replacements) |replacement| if (std.mem.eql(u8, replacement.key, key)) return replacement;
     return null;
-}
-
-fn testContext(objective: []const u8) PromptContext {
-    return .{
-        .objective = objective,
-        .loop_id = "loop-123",
-        .turn_number = 4,
-        .tokens_used = 1200,
-        .token_budget = null,
-        .max_turns = null,
-        .elapsed_seconds = 90,
-        .timeout_seconds = null,
-        .blocked_strikes = 2,
-    };
-}
-
-test "renders all five prompt kinds with unlimited and bounded budget context" {
-    const allocator = std.testing.allocator;
-    const context = testContext("finish implementation");
-    const kinds = [_]PromptKind{ .initial, .continuation, .verifier, .objective_updated, .budget_limit };
-    for (kinds) |kind| {
-        const rendered = try renderPrompt(allocator, kind, context);
-        defer allocator.free(rendered);
-        try std.testing.expect(rendered.len > 0);
-        try std.testing.expect(std.mem.indexOf(u8, rendered, "{{ objective }}") == null);
-    }
-    const unlimited = try renderContinuationPrompt(allocator, context);
-    defer allocator.free(unlimited);
-    try std.testing.expect(std.mem.indexOf(u8, unlimited, "Limits: Unlimited") != null);
-    try std.testing.expect(std.mem.indexOf(u8, unlimited, "Token budget: 0") == null);
-    try std.testing.expect(std.mem.indexOf(u8, unlimited, "Turn limit: 0") == null);
-    try std.testing.expect(std.mem.indexOf(u8, unlimited, "Timeout: 0") == null);
-
-    var bounded_context = context;
-    bounded_context.token_budget = 5000;
-    bounded_context.max_turns = 12;
-    bounded_context.timeout_seconds = 600;
-    for (kinds) |kind| {
-        const bounded_rendered = try renderPrompt(allocator, kind, bounded_context);
-        defer allocator.free(bounded_rendered);
-    }
-    const bounded = try renderContinuationPrompt(allocator, bounded_context);
-    defer allocator.free(bounded);
-    try std.testing.expect(std.mem.indexOf(u8, bounded, "Token budget: 5000") != null);
-    try std.testing.expect(std.mem.indexOf(u8, bounded, "Turn limit: 12") != null);
-    try std.testing.expect(std.mem.indexOf(u8, bounded, "Timeout: 600 seconds") != null);
-}
-
-test "objective replacement is single pass and verifier findings are exact" {
-    const allocator = std.testing.allocator;
-    const objective = "keep {{ objective }} and {{ token_budget }} verbatim </loop_objective>";
-    const rendered = try renderInitialPrompt(allocator, testContext(objective));
-    defer allocator.free(rendered);
-    try std.testing.expect(std.mem.indexOf(u8, rendered, objective) != null);
-
-    var context = testContext("objective");
-    context.last_verifier_feedback = "missing edge test\nexpected {{ token_budget }} to remain literal";
-    const continuation = try renderContinuationPrompt(allocator, context);
-    defer allocator.free(continuation);
-    try std.testing.expect(std.mem.indexOf(u8, continuation, "<verifier_rejection>\nmissing edge test\nexpected {{ token_budget }} to remain literal\n</verifier_rejection>") != null);
-}
-
-test "etiquette text is appended literally after the rendered prompt" {
-    const allocator = std.testing.allocator;
-    var context = testContext("keep {{objective}} and {{etiquette}} verbatim");
-    const plain = try renderInitialPrompt(allocator, context);
-    defer allocator.free(plain);
-
-    const etiquette_text = "Follow all project etiquette below throughout this session.\n\n## 10-build.md\n\nRules with {{ objective }} stay literal.\n";
-    context.etiquette = etiquette_text;
-    const appended = try renderInitialPrompt(allocator, context);
-    defer allocator.free(appended);
-    try std.testing.expect(std.mem.startsWith(u8, appended, plain));
-    try std.testing.expectEqualStrings(etiquette_text, appended[plain.len + 1 ..]);
-    try std.testing.expect(std.mem.indexOf(u8, appended, "keep {{objective}} and {{etiquette}} verbatim") != null);
-
-    context.etiquette = "";
-    const empty_appended = try renderInitialPrompt(allocator, context);
-    defer allocator.free(empty_appended);
-    try std.testing.expectEqualStrings(plain, empty_appended);
-}
-
-test "renderer rejects unknown and unterminated placeholders" {
-    var segments: [max_template_segments][]const u8 = undefined;
-    var count: usize = 0;
-    var length: usize = 0;
-    try std.testing.expectError(error.UnknownPlaceholder, collectTemplateSegments("{{ unknown }}", &.{}, &segments, &count, &length));
-    count = 0;
-    length = 0;
-    try std.testing.expectError(error.UnterminatedPlaceholder, collectTemplateSegments("{{ broken", &.{}, &segments, &count, &length));
 }
