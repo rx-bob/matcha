@@ -71,7 +71,7 @@ const PreparedAgy = struct {
     desired: []const u8,
 };
 
-pub fn install(
+pub fn enable(
     allocator: std.mem.Allocator,
     io: std.Io,
     inputs: InstallInputs,
@@ -294,6 +294,184 @@ pub fn install(
     }
 }
 
+pub fn disable(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    inputs: InstallInputs,
+    targets: []const Target,
+    stdout: *std.Io.Writer,
+    stderr: *std.Io.Writer,
+) !void {
+    if (targets.len == 0) return;
+
+    const cwd = resolveCwdAlloc(allocator, io, inputs.cwd) catch |err| {
+        try stderr.print("Cannot resolve disable working directory: {s}\n", .{@errorName(err)});
+        return err;
+    };
+    defer allocator.free(cwd);
+
+    const ignore_file = try resolveGitIgnoreFileAlloc(allocator, io, inputs, cwd, stderr);
+    defer allocator.free(ignore_file);
+
+    var codex_prepared: ?PreparedCodex = null;
+    defer if (codex_prepared) |prepared| {
+        allocator.free(prepared.path);
+        allocator.free(prepared.existing);
+        allocator.free(prepared.desired);
+    };
+    var droid_prepared: ?PreparedDroid = null;
+    defer if (droid_prepared) |prepared| {
+        allocator.free(prepared.path);
+        allocator.free(prepared.existing);
+        allocator.free(prepared.desired);
+    };
+    var agy_prepared: ?PreparedAgy = null;
+    defer if (agy_prepared) |prepared| {
+        allocator.free(prepared.path);
+        allocator.free(prepared.existing);
+        allocator.free(prepared.desired);
+    };
+
+    for (targets) |target| {
+        switch (target) {
+            .codex => {
+                if (codex_prepared != null) continue;
+                const hooks_path = codexHooksPathAlloc(allocator, inputs.environment, cwd) catch |err| {
+                    try stderr.print("Cannot resolve Codex hooks path: {s}\n", .{@errorName(err)});
+                    return err;
+                };
+                errdefer allocator.free(hooks_path);
+                const hooks_existing = readOptionalFileAlloc(allocator, io, hooks_path, stderr) catch |err| switch (err) {
+                    error.FileNotFound => try allocator.dupe(u8, "{}"),
+                    else => return err,
+                };
+                errdefer allocator.free(hooks_existing);
+                const hooks_desired = try removeCodexHooksAlloc(allocator, hooks_existing, hooks_path, stderr);
+                codex_prepared = .{
+                    .path = hooks_path,
+                    .existing = hooks_existing,
+                    .desired = hooks_desired,
+                };
+            },
+            .droid => {
+                if (droid_prepared != null) continue;
+                const hooks_path = droidHooksPathAlloc(allocator, io, inputs.environment, cwd) catch |err| {
+                    try stderr.print("Cannot resolve Droid hooks path: {s}\n", .{@errorName(err)});
+                    return err;
+                };
+                errdefer allocator.free(hooks_path);
+                const hooks_existing = readOptionalFileAlloc(allocator, io, hooks_path, stderr) catch |err| switch (err) {
+                    error.FileNotFound => try allocator.dupe(u8, "{}"),
+                    else => return err,
+                };
+                errdefer allocator.free(hooks_existing);
+                const hooks_desired = try removeDroidHooksAlloc(allocator, hooks_existing, hooks_path, stderr);
+                droid_prepared = .{
+                    .path = hooks_path,
+                    .existing = hooks_existing,
+                    .desired = hooks_desired,
+                };
+            },
+            .agy => {
+                if (agy_prepared != null) continue;
+                const hooks_path = agyHooksPathAlloc(allocator, inputs.environment, cwd) catch |err| {
+                    try stderr.print("Cannot resolve agy hooks path: {s}\n", .{@errorName(err)});
+                    return err;
+                };
+                errdefer allocator.free(hooks_path);
+                const hooks_existing = readOptionalFileAlloc(allocator, io, hooks_path, stderr) catch |err| switch (err) {
+                    error.FileNotFound => try allocator.dupe(u8, "{}"),
+                    else => return err,
+                };
+                errdefer allocator.free(hooks_existing);
+                const hooks_desired = try removeAgyHooksAlloc(allocator, hooks_existing, hooks_path, stderr);
+                agy_prepared = .{
+                    .path = hooks_path,
+                    .existing = hooks_existing,
+                    .desired = hooks_desired,
+                };
+            },
+        }
+    }
+
+    const ignore_existing = readOptionalFileAlloc(allocator, io, ignore_file, stderr) catch |err| switch (err) {
+        error.FileNotFound => try allocator.dupe(u8, ""),
+        else => return err,
+    };
+    defer allocator.free(ignore_existing);
+    const ignore_desired = try removeIgnorePatternAlloc(allocator, ignore_existing);
+    defer allocator.free(ignore_desired);
+
+    const ignore_state = try writePreparedFile(
+        allocator,
+        io,
+        .{
+            .path = ignore_file,
+            .existing = ignore_existing,
+            .desired = ignore_desired,
+        },
+        stderr,
+    );
+    try stdout.print("{s} {s}\n", .{ stateLabel(ignore_state), ignore_file });
+
+    if (codex_prepared) |prepared| {
+        const hooks_state = try writePreparedFile(
+            allocator,
+            io,
+            .{
+                .path = prepared.path,
+                .existing = prepared.existing,
+                .desired = prepared.desired,
+            },
+            stderr,
+        );
+        try stdout.print("{s} {s}\n", .{ stateLabel(hooks_state), prepared.path });
+        if (hooks_state == .written) {
+            try stdout.writeAll("Codex hook registration removed. Trusted entries may remain in /hooks.\n");
+        } else {
+            try stdout.writeAll("Codex hook registration was not present.\n");
+        }
+    }
+
+    if (droid_prepared) |prepared| {
+        const hooks_state = try writePreparedFile(
+            allocator,
+            io,
+            .{
+                .path = prepared.path,
+                .existing = prepared.existing,
+                .desired = prepared.desired,
+            },
+            stderr,
+        );
+        try stdout.print("{s} {s}\n", .{ stateLabel(hooks_state), prepared.path });
+        if (hooks_state == .written) {
+            try stdout.writeAll("Droid hook registration removed. Review the active hooks in /hooks.\n");
+        } else {
+            try stdout.writeAll("Droid hook registration was not present.\n");
+        }
+    }
+
+    if (agy_prepared) |prepared| {
+        const hooks_state = try writePreparedFile(
+            allocator,
+            io,
+            .{
+                .path = prepared.path,
+                .existing = prepared.existing,
+                .desired = prepared.desired,
+            },
+            stderr,
+        );
+        try stdout.print("{s} {s}\n", .{ stateLabel(hooks_state), prepared.path });
+        if (hooks_state == .written) {
+            try stdout.writeAll("agy hook registration removed. Review the active hooks with /hooks in agy.\n");
+        } else {
+            try stdout.writeAll("agy hook registration was not present.\n");
+        }
+    }
+}
+
 fn stateLabel(state: FileState) []const u8 {
     return switch (state) {
         .written => "Wrote",
@@ -458,6 +636,20 @@ pub fn appendIgnorePatternAlloc(allocator: std.mem.Allocator, existing: []const 
     return out.toOwnedSlice(allocator);
 }
 
+pub fn removeIgnorePatternAlloc(allocator: std.mem.Allocator, existing: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var lines = std.mem.splitScalar(u8, existing, '\n');
+    var first = true;
+    while (lines.next()) |line| {
+        if (std.mem.eql(u8, std.mem.trim(u8, line, " \t\r"), ignore_pattern)) continue;
+        if (!first) try out.append(allocator, '\n');
+        try out.appendSlice(allocator, line);
+        first = false;
+    }
+    return out.toOwnedSlice(allocator);
+}
+
 fn hasIgnorePattern(existing: []const u8) bool {
     var lines = std.mem.splitScalar(u8, existing, '\n');
     while (lines.next()) |line| {
@@ -516,6 +708,52 @@ pub fn mergeDroidHooksAlloc(
     return std.json.Stringify.valueAlloc(allocator, document.value, .{});
 }
 
+pub fn removeDroidHooksAlloc(
+    allocator: std.mem.Allocator,
+    existing: []const u8,
+    hooks_path: []const u8,
+    stderr: *std.Io.Writer,
+) ![]u8 {
+    var document = try parseHookObject(allocator, existing, "Droid hooks file", hooks_path, stderr);
+    defer document.deinit();
+
+    var removed = false;
+    for ([_][]const u8{ codex_session_start, codex_user_prompt_submit }) |event_name| {
+        if (try removeCommandEvent(&document.value.object, event_name, .droid, hooks_path, event_name, stderr)) removed = true;
+    }
+    if (!removed) return allocator.dupe(u8, existing);
+
+    return std.json.Stringify.valueAlloc(allocator, document.value, .{});
+}
+
+pub fn removeCodexHooksAlloc(
+    allocator: std.mem.Allocator,
+    existing: []const u8,
+    hooks_path: []const u8,
+    stderr: *std.Io.Writer,
+) ![]u8 {
+    var document = try parseHookObject(allocator, existing, "Codex hooks file", hooks_path, stderr);
+    defer document.deinit();
+
+    const arena = document.arena.allocator();
+    var removed = false;
+    if (document.value.object.getPtr("hooks")) |hooks_value| {
+        if (hooks_value.* != .object) {
+            try stderr.print("Invalid Codex hooks file {s}: hooks must be an object\n", .{hooks_path});
+            return error.InvalidHooksShape;
+        }
+        const hooks = &hooks_value.object;
+        for ([_][]const u8{ codex_session_start, codex_user_prompt_submit }) |event_name| {
+            const event_path = try std.fmt.allocPrint(arena, "hooks.{s}", .{event_name});
+            if (try removeCommandEvent(hooks, event_name, .codex, hooks_path, event_path, stderr)) removed = true;
+        }
+        if (removed and hooks.count() == 0) _ = document.value.object.orderedRemove("hooks");
+    }
+    if (!removed) return allocator.dupe(u8, existing);
+
+    return std.json.Stringify.valueAlloc(allocator, document.value, .{});
+}
+
 pub fn mergeCodexHooksAlloc(
     allocator: std.mem.Allocator,
     existing: []const u8,
@@ -561,7 +799,7 @@ pub fn mergeAgyHooksAlloc(
             try stderr.print("Invalid agy hooks file {s}: group {s} must be an object\n", .{ hooks_path, entry.key_ptr.* });
             return error.InvalidHooksShape;
         }
-        try removeMatchaAgyHandlers(&entry.value_ptr.object, entry.key_ptr.*, hooks_path, stderr);
+        _ = try removeMatchaAgyHandlers(&entry.value_ptr.object, entry.key_ptr.*, hooks_path, stderr);
     }
 
     if (groups.getPtr(agy_group_name) == null) {
@@ -572,6 +810,55 @@ pub fn mergeAgyHooksAlloc(
     try appendAgyHandler(arena, group, agy_pre_invocation, commands.pre_invocation, hooks_path, stderr);
 
     return std.json.Stringify.valueAlloc(allocator, document.value, .{});
+}
+
+pub fn removeAgyHooksAlloc(
+    allocator: std.mem.Allocator,
+    existing: []const u8,
+    hooks_path: []const u8,
+    stderr: *std.Io.Writer,
+) ![]u8 {
+    var document = try parseHookObject(allocator, existing, "agy hooks file", hooks_path, stderr);
+    defer document.deinit();
+    const groups = &document.value.object;
+
+    var removed = false;
+    var iterator = groups.iterator();
+    while (iterator.next()) |entry| {
+        if (entry.value_ptr.* != .object) {
+            try stderr.print("Invalid agy hooks file {s}: group {s} must be an object\n", .{ hooks_path, entry.key_ptr.* });
+            return error.InvalidHooksShape;
+        }
+        if (try removeMatchaAgyHandlers(&entry.value_ptr.object, entry.key_ptr.*, hooks_path, stderr)) removed = true;
+    }
+    if (!removed) return allocator.dupe(u8, existing);
+
+    var group_index: usize = 0;
+    while (group_index < groups.count()) {
+        const group_key = groups.keys()[group_index];
+        const group = &groups.values()[group_index].object;
+        removeEmptyAgyEvents(group);
+        if (group.count() == 0) {
+            _ = groups.orderedRemove(group_key);
+            continue;
+        }
+        group_index += 1;
+    }
+
+    return std.json.Stringify.valueAlloc(allocator, document.value, .{});
+}
+
+fn removeEmptyAgyEvents(group: *std.json.ObjectMap) void {
+    var event_index: usize = 0;
+    while (event_index < group.count()) {
+        const event_key = group.keys()[event_index];
+        const event = group.values()[event_index];
+        if (event == .array and event.array.items.len == 0) {
+            _ = group.orderedRemove(event_key);
+            continue;
+        }
+        event_index += 1;
+    }
 }
 
 const agy_event_names = [_][]const u8{
@@ -588,7 +875,8 @@ fn removeMatchaAgyHandlers(
     group_name: []const u8,
     hooks_path: []const u8,
     stderr: *std.Io.Writer,
-) !void {
+) !bool {
+    var removed = false;
     for (agy_event_names) |event_name| {
         const event = group.getPtr(event_name) orelse continue;
         if (event.* != .array) {
@@ -613,6 +901,7 @@ fn removeMatchaAgyHandlers(
                     const handler = handlers.array.items[handler_index];
                     if (handler == .object and isMatchaAgyHook(handler.object.get("command"))) {
                         _ = handlers.array.orderedRemove(handler_index);
+                        removed = true;
                         continue;
                     }
                     handler_index += 1;
@@ -627,11 +916,13 @@ fn removeMatchaAgyHandlers(
 
             if (isMatchaAgyHook(entry.object.get("command"))) {
                 _ = event.array.orderedRemove(group_index);
+                removed = true;
                 continue;
             }
             group_index += 1;
         }
     }
+    return removed;
 }
 
 fn appendAgyHandler(
@@ -762,6 +1053,59 @@ fn mergeCommandEvent(
         try group.getPtr("hooks").?.array.append(.{ .object = handler });
         try event.array.append(.{ .object = group });
     }
+}
+
+fn removeCommandEvent(
+    hooks: *std.json.ObjectMap,
+    event_name: []const u8,
+    target: Target,
+    hooks_path: []const u8,
+    event_path: []const u8,
+    stderr: *std.Io.Writer,
+) !bool {
+    const event = hooks.getPtr(event_name) orelse return false;
+    if (event.* != .array) {
+        try stderr.print("Invalid {s} hooks file {s}: {s} must be an array\n", .{ targetLabel(target), hooks_path, event_path });
+        return error.InvalidHooksShape;
+    }
+
+    var removed = false;
+    var group_index: usize = 0;
+    while (group_index < event.array.items.len) {
+        var group = &event.array.items[group_index];
+        if (group.* != .object) {
+            try stderr.print("Invalid {s} hooks file {s}: {s} entries must be objects\n", .{ targetLabel(target), hooks_path, event_path });
+            return error.InvalidHooksShape;
+        }
+        const handlers = group.object.getPtr("hooks") orelse {
+            group_index += 1;
+            continue;
+        };
+        if (handlers.* != .array) {
+            try stderr.print("Invalid {s} hooks file {s}: {s}[].hooks must be an array\n", .{ targetLabel(target), hooks_path, event_path });
+            return error.InvalidHooksShape;
+        }
+
+        var handler_index: usize = 0;
+        while (handler_index < handlers.array.items.len) {
+            const handler = handlers.array.items[handler_index];
+            if (handler == .object and isMatchaHook(handler.object.get("command"), target)) {
+                _ = handlers.array.orderedRemove(handler_index);
+                removed = true;
+                continue;
+            }
+            handler_index += 1;
+        }
+
+        if (handlers.array.items.len == 0) {
+            _ = event.array.orderedRemove(group_index);
+            continue;
+        }
+        group_index += 1;
+    }
+
+    if (removed and event.array.items.len == 0) _ = hooks.orderedRemove(event_name);
+    return removed;
 }
 
 fn targetLabel(target: Target) []const u8 {
@@ -1493,4 +1837,125 @@ test "codex hooks merge replaces a stale matcha command and rejects malformed JS
         mergeCodexHooksAlloc(a, "{", command, "/tmp/hooks.json", &malformed_stderr.writer),
     );
     try std.testing.expect(std.mem.indexOf(u8, malformed_stderr.written(), "/tmp/hooks.json") != null);
+}
+
+test "ignore removal preserves other lines and line endings" {
+    const a = std.testing.allocator;
+    const cases = [_]struct { input: []const u8, expected: []const u8 }{
+        .{ .input = "", .expected = "" },
+        .{ .input = "etiquette/\n", .expected = "" },
+        .{ .input = "# keep\n*.tmp\netiquette/\n", .expected = "# keep\n*.tmp\n" },
+        .{ .input = "etiquette/\r\n# keep\r\n", .expected = "# keep\r\n" },
+        .{ .input = "  etiquette/  \n# keep", .expected = "# keep" },
+        .{ .input = "# keep\n", .expected = "# keep\n" },
+    };
+    for (cases) |case| {
+        const actual = try removeIgnorePatternAlloc(a, case.input);
+        defer a.free(actual);
+        try std.testing.expectEqualStrings(case.expected, actual);
+    }
+}
+
+test "codex hooks removal preserves unrelated entries and converges" {
+    const a = std.testing.allocator;
+    const existing =
+        \\{"description":"keep","hooks":{"SessionStart":[{"matcher":"startup","hooks":[{"type":"command","command":"echo user"},{"type":"command","command":"'/old/matcha' etiquette hook codex"}]},{"hooks":[{"type":"command","command":"'/older/matcha' etiquette hook codex"}]}],"UserPromptSubmit":[{"hooks":[{"type":"command","command":"'/old/matcha' etiquette hook codex"}]}],"Stop":[{"hooks":[{"type":"command","command":"echo stop"}]}]},"other":{"keep":true}}
+    ;
+    var stderr: std.Io.Writer.Allocating = .init(a);
+    defer stderr.deinit();
+
+    const removed = try removeCodexHooksAlloc(a, existing, "/tmp/hooks.json", &stderr.writer);
+    defer a.free(removed);
+    try std.testing.expect(std.mem.indexOf(u8, removed, "etiquette hook codex") == null);
+    try std.testing.expect(std.mem.indexOf(u8, removed, "echo user") != null);
+    try std.testing.expect(std.mem.indexOf(u8, removed, "echo stop") != null);
+    try std.testing.expect(std.mem.indexOf(u8, removed, "\"description\":\"keep\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, removed, "\"other\":{\"keep\":true}") != null);
+
+    var document = try std.json.parseFromSlice(std.json.Value, a, removed, .{});
+    defer document.deinit();
+    const hooks = document.value.object.get("hooks").?.object;
+    try std.testing.expect(hooks.get("UserPromptSubmit") == null);
+    try std.testing.expectEqual(@as(usize, 1), hooks.get("SessionStart").?.array.items.len);
+    try std.testing.expect(hooks.get("Stop") != null);
+
+    const second = try removeCodexHooksAlloc(a, removed, "/tmp/hooks.json", &stderr.writer);
+    defer a.free(second);
+    try std.testing.expectEqualStrings(removed, second);
+    try std.testing.expectEqual(@as(usize, 0), stderr.written().len);
+}
+
+test "droid hooks removal preserves unrelated entries and converges" {
+    const a = std.testing.allocator;
+    const existing =
+        \\{"SessionStart":[{"matcher":"startup","hooks":[{"type":"command","command":"echo hooks-session"},{"type":"command","command":"'/old/matcha' etiquette hook droid"}]}],"UserPromptSubmit":[{"hooks":[{"type":"command","command":"'/old/matcha' etiquette hook droid"}]}],"Stop":[{"hooks":[{"type":"command","command":"echo stop"}]}]}
+    ;
+    var stderr: std.Io.Writer.Allocating = .init(a);
+    defer stderr.deinit();
+
+    const removed = try removeDroidHooksAlloc(a, existing, "/tmp/hooks.json", &stderr.writer);
+    defer a.free(removed);
+    try std.testing.expect(std.mem.indexOf(u8, removed, "etiquette hook droid") == null);
+    try std.testing.expect(std.mem.indexOf(u8, removed, "echo hooks-session") != null);
+    try std.testing.expect(std.mem.indexOf(u8, removed, "echo stop") != null);
+
+    var document = try std.json.parseFromSlice(std.json.Value, a, removed, .{});
+    defer document.deinit();
+    try std.testing.expect(document.value.object.get("UserPromptSubmit") == null);
+    try std.testing.expectEqual(@as(usize, 1), document.value.object.get("SessionStart").?.array.items.len);
+    try std.testing.expect(document.value.object.get("Stop") != null);
+
+    const second = try removeDroidHooksAlloc(a, removed, "/tmp/hooks.json", &stderr.writer);
+    defer a.free(second);
+    try std.testing.expectEqualStrings(removed, second);
+    try std.testing.expectEqual(@as(usize, 0), stderr.written().len);
+}
+
+test "agy hooks removal preserves unrelated groups and removes the empty matcha group" {
+    const a = std.testing.allocator;
+    const existing =
+        \\{"my-linter":{"PostToolUse":[{"matcher":"run_command","hooks":[{"type":"command","command":"./scripts/lint.sh","timeout":10}]}]},"mixed":{"SessionStart":[{"hooks":[{"type":"command","command":"'/old/matcha' etiquette hook agy session-start"},{"type":"command","command":"echo user"}]}]},"matcha-etiquette":{"SessionStart":[{"hooks":[{"type":"command","command":"'/old/matcha' etiquette hook agy session-start"}]}],"PreInvocation":[{"hooks":[{"type":"command","command":"'/old/matcha' etiquette hook agy pre-invocation"}]}]}}
+    ;
+    var stderr: std.Io.Writer.Allocating = .init(a);
+    defer stderr.deinit();
+
+    const removed = try removeAgyHooksAlloc(a, existing, "/tmp/hooks.json", &stderr.writer);
+    defer a.free(removed);
+    try std.testing.expect(std.mem.indexOf(u8, removed, "etiquette hook agy") == null);
+    try std.testing.expect(std.mem.indexOf(u8, removed, "./scripts/lint.sh") != null);
+    try std.testing.expect(std.mem.indexOf(u8, removed, "echo user") != null);
+
+    var document = try std.json.parseFromSlice(std.json.Value, a, removed, .{});
+    defer document.deinit();
+    try std.testing.expect(document.value.object.get(agy_group_name) == null);
+    try std.testing.expect(document.value.object.get("my-linter") != null);
+    const mixed = document.value.object.get("mixed").?.object;
+    try std.testing.expectEqual(@as(usize, 1), mixed.get("SessionStart").?.array.items.len);
+
+    const second = try removeAgyHooksAlloc(a, removed, "/tmp/hooks.json", &stderr.writer);
+    defer a.free(second);
+    try std.testing.expectEqualStrings(removed, second);
+    try std.testing.expectEqual(@as(usize, 0), stderr.written().len);
+}
+
+test "hook removal leaves files without matcha hooks byte-identical" {
+    const a = std.testing.allocator;
+    var stderr: std.Io.Writer.Allocating = .init(a);
+    defer stderr.deinit();
+
+    const codex = "{\n  \"hooks\": {\n    \"Stop\": []\n  }\n}\n";
+    const codex_removed = try removeCodexHooksAlloc(a, codex, "/tmp/hooks.json", &stderr.writer);
+    defer a.free(codex_removed);
+    try std.testing.expectEqualStrings(codex, codex_removed);
+
+    const droid = "{\n  \"Stop\": []\n}\n";
+    const droid_removed = try removeDroidHooksAlloc(a, droid, "/tmp/hooks.json", &stderr.writer);
+    defer a.free(droid_removed);
+    try std.testing.expectEqualStrings(droid, droid_removed);
+
+    const agy = "{\n  \"my-linter\": {\n    \"Stop\": []\n  }\n}\n";
+    const agy_removed = try removeAgyHooksAlloc(a, agy, "/tmp/hooks.json", &stderr.writer);
+    defer a.free(agy_removed);
+    try std.testing.expectEqualStrings(agy, agy_removed);
+    try std.testing.expectEqual(@as(usize, 0), stderr.written().len);
 }

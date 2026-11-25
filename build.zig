@@ -94,11 +94,12 @@ pub fn build(b: *std.Build) void {
             "etiquette agy hook stays neutral for a managed child",
             "interactive line reads consume the delimiter between prompts",
             "interactive loop config saves backend model turns and interval",
-            "etiquette install writes codex hooks and git exclusion once",
-            "etiquette install writes droid hooks and preserves effective handlers",
-            "etiquette install writes codex droid and agy hooks once",
-            "etiquette install rejects malformed hooks and unknown harness before writes",
-            "etiquette install rejects malformed droid hooks before writes",
+            "etiquette enable writes codex hooks and git exclusion once",
+            "etiquette enable writes droid hooks and preserves effective handlers",
+            "etiquette enable writes codex droid and agy hooks once",
+            "etiquette enable rejects malformed hooks and unknown harness before writes",
+            "etiquette enable rejects malformed droid hooks before writes",
+            "etiquette disable removes hooks and git exclusion",
         },
     });
     const run_cli_loop_tests = b.addRunArtifact(cli_loop_tests);
