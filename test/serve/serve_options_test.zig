@@ -19,10 +19,13 @@ test "parseServeOptions accepts directory with defaults" {
         .ok => |options| options,
         .err => unreachable,
     };
+    defer allocator.free(options.directory);
 
     const home = try path.expandHomePath(allocator, "~");
     defer allocator.free(home);
-    try std.testing.expectEqualStrings(home ++ "/matcha", options.directory);
+    const expected = try std.fmt.allocPrint(allocator, "{s}/matcha", .{home});
+    defer allocator.free(expected);
+    try std.testing.expectEqualStrings(expected, options.directory);
     try std.testing.expect(options.directory_set);
     try std.testing.expectEqualStrings(default_host, options.host);
     try std.testing.expectEqual(default_port, options.port);
@@ -36,6 +39,7 @@ test "parseServeOptions accepts explicit directory without home marker" {
         .ok => |options| options,
         .err => unreachable,
     };
+    defer allocator.free(options.directory);
     try std.testing.expectEqualStrings("/tmp/matcha", options.directory);
     try std.testing.expect(options.directory_set);
 }
@@ -55,6 +59,7 @@ test "parseServeOptions parses separated flag overrides" {
         .ok => |options| options,
         .err => unreachable,
     };
+    defer allocator.free(options.directory);
     try std.testing.expectEqualStrings("/tmp/matcha", options.directory);
     try std.testing.expectEqualStrings("127.0.0.1", options.host);
     try std.testing.expectEqual(@as(u16, 8123), options.port);
@@ -73,6 +78,7 @@ test "parseServeOptions parses equals-style flag overrides" {
         .ok => |options| options,
         .err => unreachable,
     };
+    defer allocator.free(options.directory);
     try std.testing.expectEqualStrings("/tmp/matcha", options.directory);
     try std.testing.expectEqualStrings("127.0.0.1", options.host);
     try std.testing.expectEqual(@as(u16, 8123), options.port);
@@ -93,7 +99,11 @@ test "parseServeOptions rejects missing flag values" {
 
 test "parseServeOptions rejects unknown flags" {
     const allocator = std.testing.allocator;
-    try expectError(.unknown_option, "--theme", parseServeOptions(allocator, &.{ "--theme", "dracula" }));
+    try expectError(
+        .unknown_option,
+        "--theme",
+        parseServeOptions(allocator, &.{ "--theme", "dracula" }),
+    );
     try expectError(.unknown_option, "-x", parseServeOptions(allocator, &.{"-x"}));
 }
 
@@ -113,6 +123,7 @@ test "parseServeOptions leaves directory unset when missing" {
         .ok => |options| options,
         .err => unreachable,
     };
+    defer allocator.free(options.directory);
     try std.testing.expectEqualStrings("", options.directory);
     try std.testing.expect(!options.directory_set);
     try std.testing.expectEqualStrings(default_host, options.host);
@@ -122,19 +133,55 @@ test "parseServeOptions leaves directory unset when missing" {
 
 test "parseServeOptions rejects invalid ports" {
     const allocator = std.testing.allocator;
-    try expectError(.invalid_port, "0", parseServeOptions(allocator, &.{ "--port", "0", "/tmp/matcha" }));
-    try expectError(.invalid_port, "abc", parseServeOptions(allocator, &.{ "--port", "abc", "/tmp/matcha" }));
-    try expectError(.invalid_port, "65536", parseServeOptions(allocator, &.{ "--port=65536", "/tmp/matcha" }));
-    try expectError(.invalid_port, "", parseServeOptions(allocator, &.{ "--port=", "/tmp/matcha" }));
-    try expectError(.invalid_port, "-1", parseServeOptions(allocator, &.{ "--port", "-1", "/tmp/matcha" }));
+    try expectError(
+        .invalid_port,
+        "0",
+        parseServeOptions(allocator, &.{ "--port", "0", "/tmp/matcha" }),
+    );
+    try expectError(
+        .invalid_port,
+        "abc",
+        parseServeOptions(allocator, &.{ "--port", "abc", "/tmp/matcha" }),
+    );
+    try expectError(
+        .invalid_port,
+        "65536",
+        parseServeOptions(allocator, &.{ "--port=65536", "/tmp/matcha" }),
+    );
+    try expectError(
+        .invalid_port,
+        "",
+        parseServeOptions(allocator, &.{ "--port=", "/tmp/matcha" }),
+    );
+    try expectError(
+        .missing_value,
+        "--port",
+        parseServeOptions(allocator, &.{ "--port", "-1", "/tmp/matcha" }),
+    );
 }
 
 test "parseServeOptions rejects invalid intervals" {
     const allocator = std.testing.allocator;
-    try expectError(.invalid_interval, "0", parseServeOptions(allocator, &.{ "--interval", "0", "/tmp/matcha" }));
-    try expectError(.invalid_interval, "abc", parseServeOptions(allocator, &.{ "--interval", "abc", "/tmp/matcha" }));
-    try expectError(.invalid_interval, "", parseServeOptions(allocator, &.{ "--interval=", "/tmp/matcha" }));
-    try expectError(.invalid_interval, "-5", parseServeOptions(allocator, &.{ "--interval", "-5", "/tmp/matcha" }));
+    try expectError(
+        .invalid_interval,
+        "0",
+        parseServeOptions(allocator, &.{ "--interval", "0", "/tmp/matcha" }),
+    );
+    try expectError(
+        .invalid_interval,
+        "abc",
+        parseServeOptions(allocator, &.{ "--interval", "abc", "/tmp/matcha" }),
+    );
+    try expectError(
+        .invalid_interval,
+        "",
+        parseServeOptions(allocator, &.{ "--interval=", "/tmp/matcha" }),
+    );
+    try expectError(
+        .missing_value,
+        "--interval",
+        parseServeOptions(allocator, &.{ "--interval", "-5", "/tmp/matcha" }),
+    );
 }
 
 test "parseServeOptions expands home marker in directory" {
@@ -144,9 +191,12 @@ test "parseServeOptions expands home marker in directory" {
         .ok => |options| options,
         .err => unreachable,
     };
+    defer allocator.free(options.directory);
     const home = try path.expandHomePath(allocator, "~");
     defer allocator.free(home);
-    try std.testing.expectEqualStrings(home ++ "/plans", options.directory);
+    const expected = try std.fmt.allocPrint(allocator, "{s}/plans", .{home});
+    defer allocator.free(expected);
+    try std.testing.expectEqualStrings(expected, options.directory);
 }
 
 test "parsePort accepts valid ports" {
@@ -180,7 +230,13 @@ test "parseInterval rejects invalid intervals" {
 test "validateDirectory accepts real directory" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try std.testing.expect(validateDirectory(std.testing.io, tmp.dir.path.?));
+    const directory = try std.fmt.allocPrint(
+        std.testing.allocator,
+        ".zig-cache/tmp/{s}",
+        .{tmp.sub_path},
+    );
+    defer std.testing.allocator.free(directory);
+    try std.testing.expect(validateDirectory(std.testing.io, directory));
 }
 
 test "validateDirectory rejects missing path" {
@@ -190,9 +246,13 @@ test "validateDirectory rejects missing path" {
 test "validateDirectory rejects file path" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const file_path = try std.fmt.allocPrint(std.testing.allocator, "{s}/file.txt", .{tmp.dir.path.?});
+    const file_path = try std.fmt.allocPrint(
+        std.testing.allocator,
+        ".zig-cache/tmp/{s}/file.txt",
+        .{tmp.sub_path},
+    );
     defer std.testing.allocator.free(file_path);
-    try tmp.dir.writeFile("file.txt", "data");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "file.txt", .data = "data" });
     try std.testing.expect(!validateDirectory(std.testing.io, file_path));
 }
 

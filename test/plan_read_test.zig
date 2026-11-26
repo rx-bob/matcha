@@ -10,12 +10,19 @@ test "detects raw plan JSON" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const input_path = try std.fmt.allocPrint(allocator, "{s}/plan.json", .{tmp.dir.path.?});
+    const input_path = try std.fmt.allocPrint(
+        allocator,
+        ".zig-cache/tmp/{s}/plan.json",
+        .{tmp.sub_path},
+    );
     defer allocator.free(input_path);
 
-    try tmp.dir.writeFile("plan.json", "{\"title\":\"Plan Fixture\",\"schemaVersion\":1}\n");
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "plan.json",
+        .data = "{\"title\":\"Plan Fixture\",\"schemaVersion\":1}\n",
+    });
 
-    const document = try parsePlanReadInput(std.testing.io, allocator, &.{input_path});
+    var document = try parsePlanReadInput(std.testing.io, allocator, &.{input_path});
     defer document.deinit(allocator);
 
     try std.testing.expectEqualStrings("Plan Fixture", document.title);
@@ -28,12 +35,22 @@ test "extracts plan JSON from generated plan HTML" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const input_path = try std.fmt.allocPrint(allocator, "{s}/plan.html", .{tmp.dir.path.?});
+    const input_path = try std.fmt.allocPrint(
+        allocator,
+        ".zig-cache/tmp/{s}/plan.html",
+        .{tmp.sub_path},
+    );
     defer allocator.free(input_path);
 
-    try tmp.dir.writeFile("plan.html", "<html><body>\n  <script type=\"application/json\" id=\"plan-data\">\n    {\"title\":\"HTML Fixture\",\"schemaVersion\":1}\n  </script>\n</body></html>\n");
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "plan.html",
+        .data = "<html><body>\n" ++
+            "  <script type=\"application/json\" id=\"plan-data\">\n" ++
+            "    {\"title\":\"HTML Fixture\",\"schemaVersion\":1}\n" ++
+            "  </script>\n</body></html>\n",
+    });
 
-    const document = try parsePlanReadInput(std.testing.io, allocator, &.{input_path});
+    var document = try parsePlanReadInput(std.testing.io, allocator, &.{input_path});
     defer document.deinit(allocator);
 
     try std.testing.expectEqualStrings("HTML Fixture", document.title);
@@ -63,10 +80,17 @@ test "rejects unsupported plan read input" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const input_path = try std.fmt.allocPrint(allocator, "{s}/unsupported.txt", .{tmp.dir.path.?});
+    const input_path = try std.fmt.allocPrint(
+        allocator,
+        ".zig-cache/tmp/{s}/unsupported.txt",
+        .{tmp.sub_path},
+    );
     defer allocator.free(input_path);
 
-    try tmp.dir.writeFile("unsupported.txt", "this is not json");
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "unsupported.txt",
+        .data = "this is not json",
+    });
 
     try std.testing.expectError(
         PlanReadError.unsupported_input,

@@ -7,20 +7,63 @@ pub const RenderError = error{
 };
 
 pub const MAX_DEPTH: usize = 256;
+const MAX_TASKS: usize = MAX_DEPTH * 3;
+
+comptime {
+    std.debug.assert(MAX_DEPTH > 0);
+    std.debug.assert(MAX_TASKS > MAX_DEPTH);
+}
 
 pub const FieldNode = struct {
     name: []const u8,
     children: ?[]FieldNode,
 
     pub fn deinit(self: *const FieldNode, allocator: std.mem.Allocator) void {
-        if (self.children) |children| {
-            for (children) |*child| {
-                child.deinit(allocator);
+        const children = self.children orelse return;
+        const Frame = struct { fields: []FieldNode, index: usize };
+        var stack: [MAX_DEPTH]Frame = undefined;
+        var stack_len: usize = 1;
+        stack[0] = .{ .fields = children, .index = 0 };
+        while (stack_len > 0) {
+            const frame = &stack[stack_len - 1];
+            if (frame.index >= frame.fields.len) {
+                allocator.free(frame.fields);
+                stack_len -= 1;
+                continue;
             }
-            allocator.free(children);
+            const child = &frame.fields[frame.index];
+            frame.index += 1;
+            if (child.children) |grandchildren| {
+                std.debug.assert(stack_len < MAX_DEPTH);
+                stack[stack_len] = .{ .fields = grandchildren, .index = 0 };
+                stack_len += 1;
+            }
         }
     }
 };
+
+const ValueTask = union(enum) {
+    object: struct { object: std.json.ObjectMap, depth: usize },
+    object_next: struct { iterator: std.json.ObjectMap.Iterator, depth: usize },
+    key_value: struct { key: []const u8, value: std.json.Value, depth: usize },
+    array: struct { key: ?[]const u8, array: std.json.Array, depth: usize },
+    array_items: struct { items: []const std.json.Value, index: usize, depth: usize },
+    list_item: struct { value: std.json.Value, depth: usize },
+    object_list_item: struct { object: std.json.ObjectMap, depth: usize },
+};
+
+fn pushTask(
+    stack: *[MAX_TASKS]ValueTask,
+    stack_len: *usize,
+    task: ValueTask,
+) RenderError!void {
+    std.debug.assert(stack_len.* <= stack.len);
+    std.debug.assert(stack.len == MAX_TASKS);
+    std.debug.assert(stack.len > 0);
+    if (stack_len.* >= MAX_TASKS) return RenderError.MaxDepthExceeded;
+    stack[stack_len.*] = task;
+    stack_len.* += 1;
+}
 
 const ToonWriter = struct {
     out: *std.ArrayList(u8),
@@ -28,6 +71,9 @@ const ToonWriter = struct {
     line_count: usize = 0,
 
     fn beginLine(self: *ToonWriter, depth: usize) RenderError!void {
+        std.debug.assert(depth <= MAX_DEPTH);
+        std.debug.assert(depth * 2 <= MAX_DEPTH * 2);
+        std.debug.assert(self.line_count <= std.math.maxInt(u32));
         if (self.line_count > 0) {
             try self.out.append(self.allocator, '\n');
         }
@@ -36,16 +82,107 @@ const ToonWriter = struct {
     }
 
     fn writeObject(self: *ToonWriter, object: std.json.ObjectMap, depth: usize) RenderError!void {
-        try validateDepth(depth);
-        var iterator = object.iterator();
-        while (iterator.next()) |entry| {
-            try self.writeKeyValuePair(entry.key_ptr.*, entry.value_ptr.*, depth);
+        std.debug.assert(depth <= MAX_DEPTH);
+        std.debug.assert(object.count() <= std.math.maxInt(u32));
+        var stack: [MAX_TASKS]ValueTask = undefined;
+        var stack_len: usize = 0;
+        try pushTask(&stack, &stack_len, .{ .object = .{ .object = object, .depth = depth } });
+        while (stack_len > 0) {
+            stack_len -= 1;
+            try self.runTask(&stack, &stack_len, stack[stack_len]);
         }
     }
 
-    fn writeKeyValuePair(self: *ToonWriter, key: []const u8, value: std.json.Value, depth: usize) RenderError!void {
+    fn runTask(
+        self: *ToonWriter,
+        stack: *[MAX_TASKS]ValueTask,
+        stack_len: *usize,
+        task: ValueTask,
+    ) RenderError!void {
+        std.debug.assert(stack_len.* <= MAX_TASKS);
+        std.debug.assert(stack.len == MAX_TASKS);
+        switch (task) {
+            .object => |frame| {
+                try validateDepth(frame.depth);
+                try pushObjectFields(stack, stack_len, frame.object.iterator(), frame.depth);
+            },
+            .object_next => |frame| {
+                try pushObjectFields(stack, stack_len, frame.iterator, frame.depth);
+            },
+            .key_value => |frame| try self.runKeyValue(
+                stack,
+                stack_len,
+                frame.key,
+                frame.value,
+                frame.depth,
+            ),
+            .array => |frame| try self.runArray(
+                stack,
+                stack_len,
+                frame.key,
+                frame.array,
+                frame.depth,
+            ),
+            .array_items => |frame| {
+                if (frame.index < frame.items.len) {
+                    try pushTask(stack, stack_len, .{ .array_items = .{
+                        .items = frame.items,
+                        .index = frame.index + 1,
+                        .depth = frame.depth,
+                    } });
+                    try pushTask(stack, stack_len, .{ .list_item = .{
+                        .value = frame.items[frame.index],
+                        .depth = frame.depth,
+                    } });
+                }
+            },
+            .list_item => |frame| try self.runListItem(stack, stack_len, frame.value, frame.depth),
+            .object_list_item => |frame| try self.runObjectListItem(
+                stack,
+                stack_len,
+                frame.object,
+                frame.depth,
+            ),
+        }
+    }
+
+    fn pushObjectFields(
+        stack: *[MAX_TASKS]ValueTask,
+        stack_len: *usize,
+        iterator: std.json.ObjectMap.Iterator,
+        depth: usize,
+    ) RenderError!void {
+        std.debug.assert(depth <= MAX_DEPTH);
+        std.debug.assert(stack_len.* <= MAX_TASKS);
+        var next = iterator;
+        if (next.next()) |entry| {
+            try pushTask(stack, stack_len, .{
+                .object_next = .{ .iterator = next, .depth = depth },
+            });
+            try pushTask(stack, stack_len, .{ .key_value = .{
+                .key = entry.key_ptr.*,
+                .value = entry.value_ptr.*,
+                .depth = depth,
+            } });
+        }
+    }
+
+    fn runKeyValue(
+        self: *ToonWriter,
+        stack: *[MAX_TASKS]ValueTask,
+        stack_len: *usize,
+        key: []const u8,
+        value: std.json.Value,
+        depth: usize,
+    ) RenderError!void {
+        std.debug.assert(depth <= MAX_DEPTH);
+        std.debug.assert(key.len <= std.math.maxInt(u32));
         switch (value) {
-            .array => |array| try self.writeArray(key, array, depth),
+            .array => |array| try pushTask(stack, stack_len, .{ .array = .{
+                .key = key,
+                .array = array,
+                .depth = depth,
+            } }),
             .object => |object| {
                 if (try extractKeyedTabularFields(self.allocator, &object)) |fields| {
                     defer freeFields(self.allocator, fields);
@@ -59,7 +196,10 @@ const ToonWriter = struct {
                 try self.writeEncodedKey(key);
                 try self.out.append(self.allocator, ':');
                 if (object.count() > 0) {
-                    try self.writeObject(object, depth + 1);
+                    try pushTask(stack, stack_len, .{ .object = .{
+                        .object = object,
+                        .depth = depth + 1,
+                    } });
                 }
             },
             else => {
@@ -71,8 +211,17 @@ const ToonWriter = struct {
         }
     }
 
-    fn writeArray(self: *ToonWriter, key: ?[]const u8, array: std.json.Array, depth: usize) RenderError!void {
+    fn runArray(
+        self: *ToonWriter,
+        stack: *[MAX_TASKS]ValueTask,
+        stack_len: *usize,
+        key: ?[]const u8,
+        array: std.json.Array,
+        depth: usize,
+    ) RenderError!void {
         try validateDepth(depth);
+        std.debug.assert(array.items.len <= std.math.maxInt(u32));
+        std.debug.assert(stack_len.* <= MAX_TASKS);
 
         if (array.items.len == 0) {
             try self.beginLine(depth);
@@ -104,12 +253,22 @@ const ToonWriter = struct {
 
         try self.beginLine(depth);
         try self.writeHeader(array.items.len, key, null, false);
-        for (array.items) |item| {
-            try self.writeListItem(item, depth + 1);
-        }
+        try pushTask(stack, stack_len, .{ .array_items = .{
+            .items = array.items,
+            .index = 0,
+            .depth = depth + 1,
+        } });
     }
 
-    fn writeListItem(self: *ToonWriter, value: std.json.Value, depth: usize) RenderError!void {
+    fn runListItem(
+        self: *ToonWriter,
+        stack: *[MAX_TASKS]ValueTask,
+        stack_len: *usize,
+        value: std.json.Value,
+        depth: usize,
+    ) RenderError!void {
+        std.debug.assert(depth <= MAX_DEPTH);
+        std.debug.assert(stack_len.* <= MAX_TASKS);
         try validateDepth(depth);
 
         switch (value) {
@@ -120,12 +279,17 @@ const ToonWriter = struct {
                 if (allPrimitives(array.items)) {
                     try self.writeInlineValues(array.items);
                 } else {
-                    for (array.items) |item| {
-                        try self.writeListItem(item, depth + 1);
-                    }
+                    try pushTask(stack, stack_len, .{ .array_items = .{
+                        .items = array.items,
+                        .index = 0,
+                        .depth = depth + 1,
+                    } });
                 }
             },
-            .object => |object| try self.writeObjectListItem(object, depth),
+            .object => |object| try pushTask(stack, stack_len, .{ .object_list_item = .{
+                .object = object,
+                .depth = depth,
+            } }),
             else => {
                 try self.beginLine(depth);
                 try self.out.appendSlice(self.allocator, "- ");
@@ -134,12 +298,20 @@ const ToonWriter = struct {
         }
     }
 
-    fn writeObjectListItem(self: *ToonWriter, object: std.json.ObjectMap, depth: usize) RenderError!void {
+    fn runObjectListItem(
+        self: *ToonWriter,
+        stack: *[MAX_TASKS]ValueTask,
+        stack_len: *usize,
+        object: std.json.ObjectMap,
+        depth: usize,
+    ) RenderError!void {
+        std.debug.assert(depth <= MAX_DEPTH);
         if (object.count() == 0) {
             try self.beginLine(depth);
             try self.out.appendSlice(self.allocator, "-");
             return;
         }
+        std.debug.assert(object.count() > 0);
 
         var iterator = object.iterator();
         const first = iterator.next().?;
@@ -147,15 +319,21 @@ const ToonWriter = struct {
         const first_value = first.value_ptr.*;
 
         if (try self.writeObjectListArrayTabular(first_value, first_key, depth)) {
-            try self.writeRemainingFields(&iterator, depth + 1);
+            try pushTask(stack, stack_len, .{
+                .object_next = .{ .iterator = iterator, .depth = depth + 1 },
+            });
             return;
         }
         if (try self.writeObjectListObjectTabular(first_value, first_key, depth)) {
-            try self.writeRemainingFields(&iterator, depth + 1);
+            try pushTask(stack, stack_len, .{
+                .object_next = .{ .iterator = iterator, .depth = depth + 1 },
+            });
             return;
         }
-        try self.writeObjectListFirstValue(first_key, first_value, depth);
-        try self.writeRemainingFields(&iterator, depth + 1);
+        try pushTask(stack, stack_len, .{
+            .object_next = .{ .iterator = iterator, .depth = depth + 1 },
+        });
+        try self.runObjectListFirstValue(stack, stack_len, first_key, first_value, depth);
     }
 
     fn writeObjectListArrayTabular(
@@ -164,6 +342,8 @@ const ToonWriter = struct {
         first_key: []const u8,
         depth: usize,
     ) RenderError!bool {
+        std.debug.assert(depth <= MAX_DEPTH);
+        std.debug.assert(first_key.len <= std.math.maxInt(u32));
         if (first_value != .array) return false;
         const array = first_value.array;
         if (array.items.len == 0 or !allObjects(array.items)) return false;
@@ -182,9 +362,14 @@ const ToonWriter = struct {
         first_key: []const u8,
         depth: usize,
     ) RenderError!bool {
+        std.debug.assert(depth <= MAX_DEPTH);
+        std.debug.assert(first_key.len <= std.math.maxInt(u32));
         if (first_value != .object) return false;
         const first_object = first_value.object;
-        const fields = try extractKeyedTabularFields(self.allocator, &first_object) orelse return false;
+        const fields = try extractKeyedTabularFields(
+            self.allocator,
+            &first_object,
+        ) orelse return false;
         defer freeFields(self.allocator, fields);
         try self.beginLine(depth);
         try self.out.appendSlice(self.allocator, "- ");
@@ -193,12 +378,16 @@ const ToonWriter = struct {
         return true;
     }
 
-    fn writeObjectListFirstValue(
+    fn runObjectListFirstValue(
         self: *ToonWriter,
+        stack: *[MAX_TASKS]ValueTask,
+        stack_len: *usize,
         first_key: []const u8,
         first_value: std.json.Value,
         depth: usize,
     ) RenderError!void {
+        std.debug.assert(depth <= MAX_DEPTH);
+        std.debug.assert(first_key.len <= std.math.maxInt(u32));
         switch (first_value) {
             .array => |array| {
                 try self.beginLine(depth);
@@ -211,9 +400,11 @@ const ToonWriter = struct {
                     if (allPrimitives(array.items)) {
                         try self.writeInlineValues(array.items);
                     } else {
-                        for (array.items) |item| {
-                            try self.writeListItem(item, depth + 2);
-                        }
+                        try pushTask(stack, stack_len, .{ .array_items = .{
+                            .items = array.items,
+                            .index = 0,
+                            .depth = depth + 2,
+                        } });
                     }
                 }
             },
@@ -223,7 +414,10 @@ const ToonWriter = struct {
                 try self.writeEncodedKey(first_key);
                 try self.out.append(self.allocator, ':');
                 if (first_object.count() > 0) {
-                    try self.writeObject(first_object, depth + 2);
+                    try pushTask(stack, stack_len, .{ .object = .{
+                        .object = first_object,
+                        .depth = depth + 2,
+                    } });
                 }
             },
             else => {
@@ -236,12 +430,6 @@ const ToonWriter = struct {
         }
     }
 
-    fn writeRemainingFields(self: *ToonWriter, iterator: *std.json.ObjectMap.Iterator, depth: usize) RenderError!void {
-        while (iterator.next()) |entry| {
-            try self.writeKeyValuePair(entry.key_ptr.*, entry.value_ptr.*, depth);
-        }
-    }
-
     fn writeHeader(
         self: *ToonWriter,
         length: usize,
@@ -249,6 +437,9 @@ const ToonWriter = struct {
         fields: ?[]const FieldNode,
         keyed: bool,
     ) RenderError!void {
+        std.debug.assert(length <= std.math.maxInt(u32));
+        std.debug.assert(fields == null or fields.?.len > 0);
+        std.debug.assert(key == null or key.?.len <= std.math.maxInt(u32));
         if (key) |name| {
             try self.writeEncodedKey(name);
         }
@@ -269,15 +460,35 @@ const ToonWriter = struct {
     }
 
     fn writeFieldSegment(self: *ToonWriter, fields: []const FieldNode) RenderError!void {
-        for (fields, 0..) |field, index| {
+        std.debug.assert(fields.len <= std.math.maxInt(u32));
+        std.debug.assert(fields.len > 0);
+        const Frame = struct { fields: []const FieldNode, index: usize };
+        var stack: [MAX_DEPTH]Frame = undefined;
+        std.debug.assert(stack.len == MAX_DEPTH);
+        var stack_len: usize = 1;
+        std.debug.assert(stack_len <= stack.len);
+        stack[0] = .{ .fields = fields, .index = 0 };
+        while (stack_len > 0) {
+            const frame = &stack[stack_len - 1];
+            if (frame.index >= frame.fields.len) {
+                stack_len -= 1;
+                if (stack_len > 0) {
+                    try self.out.append(self.allocator, '}');
+                }
+                continue;
+            }
+            const field = frame.fields[frame.index];
+            const index = frame.index;
+            frame.index += 1;
             if (index > 0) {
                 try self.out.append(self.allocator, ',');
             }
             try self.writeEncodedKey(field.name);
             if (field.children) |children| {
                 try self.out.append(self.allocator, '{');
-                try self.writeFieldSegment(children);
-                try self.out.append(self.allocator, '}');
+                if (stack_len >= MAX_DEPTH) return RenderError.MaxDepthExceeded;
+                stack[stack_len] = .{ .fields = children, .index = 0 };
+                stack_len += 1;
             }
         }
     }
@@ -288,6 +499,9 @@ const ToonWriter = struct {
         fields: []const FieldNode,
         depth: usize,
     ) RenderError!void {
+        std.debug.assert(rows.len > 0);
+        std.debug.assert(rows.len <= std.math.maxInt(u32));
+        std.debug.assert(fields.len > 0);
         for (rows) |row| {
             try self.writeTabularRow(row, fields, depth);
         }
@@ -299,6 +513,8 @@ const ToonWriter = struct {
         fields: []const FieldNode,
         depth: usize,
     ) RenderError!void {
+        std.debug.assert(fields.len > 0);
+        std.debug.assert(depth <= MAX_DEPTH + 1);
         const row = switch (value) {
             .object => |object| object,
             else => unreachable,
@@ -318,6 +534,8 @@ const ToonWriter = struct {
         fields: []const FieldNode,
         depth: usize,
     ) RenderError!void {
+        std.debug.assert(fields.len > 0);
+        std.debug.assert(depth <= MAX_DEPTH + 1);
         var iterator = object.iterator();
         while (iterator.next()) |entry| {
             const row = switch (entry.value_ptr.*) {
@@ -337,6 +555,7 @@ const ToonWriter = struct {
     }
 
     fn writeInlineValues(self: *ToonWriter, values: []const std.json.Value) RenderError!void {
+        std.debug.assert(values.len <= std.math.maxInt(u32));
         if (values.len == 0) return;
 
         try self.out.append(self.allocator, ' ');
@@ -344,7 +563,10 @@ const ToonWriter = struct {
     }
 
     fn writeJoinedValues(self: *ToonWriter, values: []const std.json.Value) RenderError!void {
+        std.debug.assert(self.line_count > 0);
+        std.debug.assert(values.len <= std.math.maxInt(u32));
         for (values, 0..) |value, index| {
+            std.debug.assert(index < values.len);
             if (index > 0) {
                 try self.out.append(self.allocator, ',');
             }
@@ -353,9 +575,14 @@ const ToonWriter = struct {
     }
 
     fn writePrimitive(self: *ToonWriter, value: std.json.Value) RenderError!void {
+        std.debug.assert(isPrimitive(value));
+        std.debug.assert(self.out.items.len <= std.math.maxInt(u32));
         switch (value) {
             .null => try self.out.appendSlice(self.allocator, "null"),
-            .bool => |boolean| try self.out.appendSlice(self.allocator, if (boolean) "true" else "false"),
+            .bool => |boolean| try self.out.appendSlice(
+                self.allocator,
+                if (boolean) "true" else "false",
+            ),
             .integer => |integer| try self.out.print(self.allocator, "{d}", .{integer}),
             .float => |float| try writeCanonicalFloat(self, float),
             .number_string => |number| try writeCanonicalNumberString(self, number),
@@ -371,6 +598,7 @@ const ToonWriter = struct {
     }
 
     fn writeEncodedKey(self: *ToonWriter, key: []const u8) RenderError!void {
+        std.debug.assert(key.len <= std.math.maxInt(u32));
         if (isValidUnquotedKey(key)) {
             try self.out.appendSlice(self.allocator, key);
         } else {
@@ -379,6 +607,8 @@ const ToonWriter = struct {
     }
 
     fn writeQuotedString(self: *ToonWriter, value: []const u8) RenderError!void {
+        std.debug.assert(value.len <= std.math.maxInt(u32));
+        std.debug.assert(self.out.items.len <= std.math.maxInt(u32));
         try self.out.append(self.allocator, '"');
         for (value) |byte| {
             switch (byte) {
@@ -403,10 +633,14 @@ const ToonWriter = struct {
     }
 };
 
-pub fn renderPlanToon(allocator: std.mem.Allocator, plan_value: std.json.Value) RenderError![]const u8 {
+pub fn renderPlanToon(
+    allocator: std.mem.Allocator,
+    plan_value: std.json.Value,
+) RenderError![]const u8 {
     if (plan_value != .object) {
         return RenderError.NotAnObject;
     }
+    std.debug.assert(plan_value.object.count() <= std.math.maxInt(u32));
 
     var out = try std.ArrayList(u8).initCapacity(allocator, 0);
     errdefer out.deinit(allocator);
@@ -422,10 +656,13 @@ pub fn renderPlanToon(allocator: std.mem.Allocator, plan_value: std.json.Value) 
         try writer.writeObject(plan_value.object, 0);
     }
 
+    std.debug.assert(writer.line_count > 0);
+    std.debug.assert(out.items.len <= std.math.maxInt(u32));
     return try out.toOwnedSlice(allocator);
 }
 
 fn freeFields(allocator: std.mem.Allocator, fields: []FieldNode) void {
+    std.debug.assert(fields.len <= std.math.maxInt(u32));
     for (fields) |*field| {
         field.deinit(allocator);
     }
@@ -433,6 +670,7 @@ fn freeFields(allocator: std.mem.Allocator, fields: []FieldNode) void {
 }
 
 fn validateDepth(depth: usize) RenderError!void {
+    std.debug.assert(MAX_DEPTH > 0);
     if (depth > MAX_DEPTH) {
         return RenderError.MaxDepthExceeded;
     }
@@ -442,6 +680,7 @@ pub fn extractTabularFields(
     allocator: std.mem.Allocator,
     rows: []const std.json.Value,
 ) RenderError!?[]FieldNode {
+    std.debug.assert(rows.len <= std.math.maxInt(u32));
     if (rows.len == 0) return null;
 
     const objects = try allocator.alloc(*const std.json.ObjectMap, rows.len);
@@ -461,6 +700,7 @@ pub fn extractKeyedTabularFields(
     allocator: std.mem.Allocator,
     object: *const std.json.ObjectMap,
 ) RenderError!?[]FieldNode {
+    std.debug.assert(object.count() <= std.math.maxInt(u32));
     if (object.count() < 2) return null;
 
     const entry_objects = try allocator.alloc(*const std.json.ObjectMap, object.count());
@@ -482,60 +722,65 @@ pub fn extractKeyedTabularFields(
     return extractFieldsFromObjects(allocator, entry_objects, 0);
 }
 
-fn extractFieldsFromObjects(
+const BuildFrame = struct {
+    fields: []FieldNode,
+    keys: []const []const u8,
+    objects: []const *const std.json.ObjectMap,
+    depth: usize,
+    built: usize,
+    owns_objects: bool,
+    parent_field: ?*FieldNode,
+};
+
+fn startBuildFrame(
     allocator: std.mem.Allocator,
     objects: []const *const std.json.ObjectMap,
     depth: usize,
-) RenderError!?[]FieldNode {
-    const first_keys = objects[0].keys();
-    if (first_keys.len == 0) return null;
-
+    owns_objects: bool,
+    parent_field: ?*FieldNode,
+) RenderError!?BuildFrame {
+    std.debug.assert(objects.len > 0);
+    std.debug.assert(depth <= MAX_DEPTH);
+    std.debug.assert(objects.len <= std.math.maxInt(u32));
+    const keys = objects[0].keys();
+    std.debug.assert(keys.len <= std.math.maxInt(u32));
+    if (keys.len == 0) return null;
     for (objects) |object| {
-        if (object.count() != first_keys.len) return null;
-        for (first_keys) |key| {
-            if (!object.contains(key)) return null;
+        if (object.count() != keys.len) return null;
+        for (keys) |key| {
+            if (object.getPtr(key) == null) return null;
         }
     }
-
-    const column_values = try allocator.alloc(*const std.json.Value, objects.len);
-    defer allocator.free(column_values);
-
-    const fields = try allocator.alloc(FieldNode, first_keys.len);
-    var built: usize = 0;
-    errdefer {
-        for (fields[0..built]) |*field| {
-            field.deinit(allocator);
-        }
-        allocator.free(fields);
-    }
-
-    for (first_keys) |key| {
-        for (objects, 0..) |object, index| {
-            column_values[index] = object.getPtr(key).?;
-        }
-
-        const column = try classifyColumn(allocator, key, column_values, depth);
-        if (column == null) {
-            for (fields[0..built]) |*field| {
-                field.deinit(allocator);
-            }
-            allocator.free(fields);
-            return null;
-        }
-
-        fields[built] = column.?;
-        built += 1;
-    }
-
-    return fields;
+    const fields = try allocator.alloc(FieldNode, keys.len);
+    return .{
+        .fields = fields,
+        .keys = keys,
+        .objects = objects,
+        .depth = depth,
+        .built = 0,
+        .owns_objects = owns_objects,
+        .parent_field = parent_field,
+    };
 }
 
-fn classifyColumn(
+fn buildNextField(
     allocator: std.mem.Allocator,
-    name: []const u8,
-    values: []const *const std.json.Value,
-    depth: usize,
-) RenderError!?FieldNode {
+    stack: *[MAX_DEPTH + 1]BuildFrame,
+    stack_len: *usize,
+) RenderError!bool {
+    const frame = &stack[stack_len.* - 1];
+    std.debug.assert(stack_len.* > 0);
+    std.debug.assert(stack_len.* <= stack.len);
+    std.debug.assert(frame.built < frame.keys.len);
+    const key = frame.keys[frame.built];
+
+    const values = try allocator.alloc(*const std.json.Value, frame.objects.len);
+    defer allocator.free(values);
+    for (frame.objects, 0..) |object, index| {
+        const value = object.getPtr(key) orelse return false;
+        values[index] = value;
+    }
+
     var all_primitive = true;
     for (values) |value| {
         if (!isPrimitive(value.*)) {
@@ -544,28 +789,96 @@ fn classifyColumn(
         }
     }
     if (all_primitive) {
-        return FieldNode{ .name = name, .children = null };
+        frame.fields[frame.built] = .{ .name = key, .children = null };
+        frame.built += 1;
+        return true;
     }
+    if (frame.depth >= MAX_DEPTH) return false;
 
-    if (depth >= MAX_DEPTH) return null;
-
-    const objects = try allocator.alloc(*const std.json.ObjectMap, values.len);
-    defer allocator.free(objects);
-
+    const child_objects = try allocator.alloc(*const std.json.ObjectMap, values.len);
+    var child_objects_owned = true;
+    defer if (child_objects_owned) allocator.free(child_objects);
     for (values, 0..) |value, index| {
         switch (value.*) {
             .object => |*object| {
-                if (object.count() == 0) return null;
-                objects[index] = object;
+                if (object.count() == 0) return false;
+                child_objects[index] = object;
             },
-            else => return null,
+            else => return false,
         }
     }
 
-    const children = try extractFieldsFromObjects(allocator, objects, depth + 1);
-    if (children == null) return null;
+    std.debug.assert(stack_len.* < stack.len);
+    frame.fields[frame.built] = .{ .name = key, .children = null };
+    const parent_field = &frame.fields[frame.built];
+    const child_optional = try startBuildFrame(
+        allocator,
+        child_objects,
+        frame.depth + 1,
+        true,
+        parent_field,
+    );
+    stack[stack_len.*] = child_optional orelse return false;
+    child_objects_owned = false;
+    stack_len.* += 1;
+    return true;
+}
 
-    return FieldNode{ .name = name, .children = children.? };
+fn freeBuildFrames(allocator: std.mem.Allocator, frames: []BuildFrame) void {
+    std.debug.assert(frames.len <= MAX_DEPTH + 1);
+    for (frames) |*frame| {
+        std.debug.assert(frame.built <= frame.fields.len);
+        for (frame.fields[0..frame.built]) |*field| {
+            field.deinit(allocator);
+        }
+        allocator.free(frame.fields);
+        if (frame.owns_objects) allocator.free(frame.objects);
+    }
+}
+
+fn extractFieldsFromObjects(
+    allocator: std.mem.Allocator,
+    objects: []const *const std.json.ObjectMap,
+    depth: usize,
+) RenderError!?[]FieldNode {
+    std.debug.assert(objects.len > 0);
+    std.debug.assert(depth <= MAX_DEPTH);
+    var stack: [MAX_DEPTH + 1]BuildFrame = undefined;
+    var stack_len: usize = 0;
+    std.debug.assert(stack.len == MAX_DEPTH + 1);
+    var result: ?[]FieldNode = null;
+    var cleanup = true;
+    defer if (cleanup) freeBuildFrames(allocator, stack[0..stack_len]);
+
+    const root_optional = try startBuildFrame(allocator, objects, depth, false, null);
+    stack[0] = root_optional orelse return null;
+    stack_len = 1;
+
+    while (stack_len > 0) {
+        const frame = &stack[stack_len - 1];
+        if (frame.built < frame.keys.len) {
+            if (!try buildNextField(allocator, &stack, &stack_len)) return null;
+            continue;
+        }
+
+        const parent_field = frame.parent_field;
+        const fields = frame.fields;
+        if (frame.owns_objects) allocator.free(frame.objects);
+        if (parent_field) |field| {
+            std.debug.assert(stack_len >= 2);
+            std.debug.assert(field.children == null);
+            field.children = fields;
+            const parent = &stack[stack_len - 2];
+            std.debug.assert(parent.built < parent.fields.len);
+            parent.built += 1;
+        } else {
+            result = fields;
+            cleanup = false;
+        }
+        stack_len -= 1;
+    }
+
+    return result;
 }
 
 fn collectRowLeaves(
@@ -574,12 +887,32 @@ fn collectRowLeaves(
     fields: []const FieldNode,
     leaves: *std.ArrayList(std.json.Value),
 ) RenderError!void {
-    for (fields) |field| {
-        const value = row.getPtr(field.name).?;
-
+    const Frame = struct {
+        row: *const std.json.ObjectMap,
+        fields: []const FieldNode,
+        index: usize,
+    };
+    var stack: [MAX_DEPTH]Frame = undefined;
+    var stack_len: usize = 1;
+    std.debug.assert(fields.len > 0);
+    std.debug.assert(stack.len == MAX_DEPTH);
+    stack[0] = .{ .row = row, .fields = fields, .index = 0 };
+    while (stack_len > 0) {
+        const frame = &stack[stack_len - 1];
+        if (frame.index >= frame.fields.len) {
+            stack_len -= 1;
+            continue;
+        }
+        const field = frame.fields[frame.index];
+        frame.index += 1;
+        const value = frame.row.getPtr(field.name).?;
         if (field.children) |children| {
             switch (value.*) {
-                .object => |*nested| try collectRowLeaves(allocator, nested, children, leaves),
+                .object => |*nested| {
+                    if (stack_len >= MAX_DEPTH) return RenderError.MaxDepthExceeded;
+                    stack[stack_len] = .{ .row = nested, .fields = children, .index = 0 };
+                    stack_len += 1;
+                },
                 else => unreachable,
             }
         } else {
@@ -589,6 +922,7 @@ fn collectRowLeaves(
 }
 
 fn allPrimitives(values: []const std.json.Value) bool {
+    std.debug.assert(values.len <= std.math.maxInt(u32));
     for (values) |value| {
         if (!isPrimitive(value)) return false;
     }
@@ -596,6 +930,7 @@ fn allPrimitives(values: []const std.json.Value) bool {
 }
 
 fn allObjects(values: []const std.json.Value) bool {
+    std.debug.assert(values.len <= std.math.maxInt(u32));
     for (values) |value| {
         if (value != .object) return false;
     }
@@ -610,12 +945,17 @@ fn isPrimitive(value: std.json.Value) bool {
 }
 
 fn writeCanonicalFloat(writer: *ToonWriter, value: f64) RenderError!void {
+    std.debug.assert(writer.line_count > 0);
+    std.debug.assert(writer.out.items.len <= std.math.maxInt(u32));
     if (!std.math.isFinite(value)) {
         try writer.out.appendSlice(writer.allocator, "null");
         return;
     }
 
-    if (@trunc(value) == value and value >= -9223372036854775808.0 and value < 9223372036854775808.0) {
+    if (@trunc(value) == value and
+        value >= -9223372036854775808.0 and
+        value < 9223372036854775808.0)
+    {
         const integer: i64 = @intFromFloat(value);
         try writer.out.print(writer.allocator, "{d}", .{integer});
         return;
@@ -625,6 +965,8 @@ fn writeCanonicalFloat(writer: *ToonWriter, value: f64) RenderError!void {
 }
 
 fn writeCanonicalNumberString(writer: *ToonWriter, value: []const u8) RenderError!void {
+    std.debug.assert(value.len <= std.math.maxInt(u32));
+    std.debug.assert(writer.line_count > 0);
     if (std.fmt.parseInt(i64, value, 10)) |integer| {
         try writer.out.print(writer.allocator, "{d}", .{integer});
         return;
@@ -644,7 +986,9 @@ fn writeCanonicalNumberString(writer: *ToonWriter, value: []const u8) RenderErro
 }
 
 pub fn isValidUnquotedKey(key: []const u8) bool {
+    std.debug.assert(key.len <= std.math.maxInt(u32));
     if (key.len == 0) return false;
+    std.debug.assert(key.len >= 1);
 
     const first = key[0];
     if (!std.ascii.isAlphabetic(first) and first != '_') return false;
@@ -656,12 +1000,14 @@ pub fn isValidUnquotedKey(key: []const u8) bool {
 }
 
 pub fn isKeyword(value: []const u8) bool {
+    std.debug.assert(value.len <= std.math.maxInt(u32));
     return std.mem.eql(u8, value, "null") or
         std.mem.eql(u8, value, "true") or
         std.mem.eql(u8, value, "false");
 }
 
 pub fn isNumericLike(value: []const u8) bool {
+    std.debug.assert(value.len <= std.math.maxInt(u32));
     var index: usize = 0;
 
     if (index < value.len and (value[index] == '+' or value[index] == '-')) {
@@ -695,11 +1041,14 @@ pub fn isNumericLike(value: []const u8) bool {
         if (index == exponent_start) return false;
     }
 
+    std.debug.assert(index <= value.len);
     return index == value.len;
 }
 
 pub fn needsQuoting(value: []const u8) bool {
+    std.debug.assert(value.len <= std.math.maxInt(u32));
     if (value.len == 0) return true;
+    std.debug.assert(value.len >= 1);
 
     const first = value[0];
     const last = value[value.len - 1];
@@ -722,6 +1071,7 @@ pub fn needsQuoting(value: []const u8) bool {
 }
 
 pub fn renderJson(allocator: std.mem.Allocator, source: []const u8) ![]const u8 {
+    std.debug.assert(source.len <= std.math.maxInt(u32));
     var parsed = try std.json.parseFromSlice(std.json.Value, allocator, source, .{});
     defer parsed.deinit();
     return renderPlanToon(allocator, parsed.value);

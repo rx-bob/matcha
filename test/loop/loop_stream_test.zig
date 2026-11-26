@@ -34,7 +34,16 @@ test "raw stream preserves oversized invalid bytes and unterminated tail" {
     defer accumulator.deinit(std.testing.allocator);
     var capture: RawCapture = .{};
     defer capture.bytes.deinit(std.testing.allocator);
-    try readStreamRaw(std.testing.allocator, &reader, .codex, &accumulator, null, RawCapture.ignore, &capture, RawCapture.append);
+    try readStreamRaw(
+        std.testing.allocator,
+        &reader,
+        .codex,
+        &accumulator,
+        null,
+        RawCapture.ignore,
+        &capture,
+        RawCapture.append,
+    );
     try std.testing.expectEqualSlices(u8, input, capture.bytes.items);
 }
 
@@ -57,7 +66,10 @@ test "normalizes Codex session, tool, assistant, token, and ignored events" {
     try std.testing.expectEqual(@as(u64, 16), accumulator.tokens_used);
     try std.testing.expectEqualStrings("tests pass", accumulator.last_assistant_message.?);
     try std.testing.expect(capture.count(.session_id) == 1);
-    try std.testing.expectEqual(@as(std.meta.Tag(NormalizedEvent), .session_id), capture.events.items[0].kind);
+    try std.testing.expectEqual(
+        @as(std.meta.Tag(NormalizedEvent), .session_id),
+        capture.events.items[0].kind,
+    );
     try std.testing.expect(capture.count(.tool_call) == 1);
     try std.testing.expect(capture.count(.token_usage) == 1);
     try std.testing.expect(capture.count(.ignored) == 2);
@@ -65,11 +77,12 @@ test "normalizes Codex session, tool, assistant, token, and ignored events" {
 
 test "normalizes Droid final response, tool activity, session, and usage" {
     const input =
-        \\{"type":"system","subtype":"init","session_id":"droid-1"}
-        \\{"type":"tool_call","toolName":"Read","input":{"file_path":"a"}}
-        \\{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"working"}]}}
-        \\{"type":"completion","result":"finished","usage":{"input_tokens":9,"output_tokens":3},"session_id":"droid-1"}
-    ;
+        "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"droid-1\"}\n" ++
+        "{\"type\":\"tool_call\",\"toolName\":\"Read\",\"input\":{\"file_path\":\"a\"}}\n" ++
+        "{\"type\":\"message\",\"message\":{\"role\":\"assistant\"," ++
+        "\"content\":[{\"type\":\"text\",\"text\":\"working\"}]}}\n" ++
+        "{\"type\":\"completion\",\"result\":\"finished\",\"usage\":{\"input_tokens\":9," ++
+        "\"output_tokens\":3},\"session_id\":\"droid-1\"}";
     var reader: std.Io.Reader = .fixed(input);
     var accumulator: TurnAccumulator = .{};
     defer accumulator.deinit(std.testing.allocator);
@@ -84,12 +97,16 @@ test "normalizes Droid final response, tool activity, session, and usage" {
 
 test "normalizes Antigravity chunked text and cumulative terminal usage" {
     const input =
-        \\{"event":"init","conversation_id":"agy-1"}
-        \\{"event":"step_update","step_update":{"conversation_id":"agy-1","step_type":"tool","tool_info":{"name":"read_file"}}}
-        \\{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"hello "}}
-        \\{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"world"}}
-        \\{"event":"result","result":{"conversation_id":"agy-1","status":"SUCCESS","response":"hello world","usage":{"input_tokens":20,"output_tokens":2,"total_tokens":22}}}
-    ;
+        "{\"event\":\"init\",\"conversation_id\":\"agy-1\"}\n" ++
+        "{\"event\":\"step_update\",\"step_update\":{\"conversation_id\":\"agy-1\"," ++
+        "\"step_type\":\"tool\",\"tool_info\":{\"name\":\"read_file\"}}}\n" ++
+        "{\"event\":\"step_update\",\"step_update\":{\"step_type\":\"agent_response\"," ++
+        "\"text_delta\":\"hello \"}}\n" ++
+        "{\"event\":\"step_update\",\"step_update\":{\"step_type\":\"agent_response\"," ++
+        "\"text_delta\":\"world\"}}\n" ++
+        "{\"event\":\"result\",\"result\":{\"conversation_id\":\"agy-1\",\"status\":\"SUCCESS\"," ++
+        "\"response\":\"hello world\",\"usage\":{\"input_tokens\":20,\"output_tokens\":2," ++
+        "\"total_tokens\":22}}}";
     var reader: std.Io.Reader = .fixed(input);
     var accumulator: TurnAccumulator = .{};
     defer accumulator.deinit(std.testing.allocator);
@@ -105,7 +122,10 @@ test "normalizes Antigravity chunked text and cumulative terminal usage" {
 test "streams oversized JSON lines through a small reader buffer" {
     var input: std.ArrayList(u8) = .empty;
     defer input.deinit(std.testing.allocator);
-    try input.appendSlice(std.testing.allocator, "{\"type\":\"tool_result\",\"toolName\":\"Bash\",\"result\":\"");
+    try input.appendSlice(
+        std.testing.allocator,
+        "{\"type\":\"tool_result\",\"toolName\":\"Bash\",\"result\":\"",
+    );
     try input.appendNTimes(std.testing.allocator, 'x', 128 * 1024);
     try input.appendSlice(std.testing.allocator, "\"}\nnot json\n");
 
@@ -116,7 +136,14 @@ test "streams oversized JSON lines through a small reader buffer" {
     defer accumulator.deinit(std.testing.allocator);
     var capture = Capture.init(std.testing.allocator);
     defer capture.deinit();
-    try readStream(std.testing.allocator, &limited.interface, .droid, &accumulator, &capture, Capture.handle);
+    try readStream(
+        std.testing.allocator,
+        &limited.interface,
+        .droid,
+        &accumulator,
+        &capture,
+        Capture.handle,
+    );
     try std.testing.expect(capture.count(.tool_call) == 1);
     try std.testing.expect(capture.count(.ignored) == 1);
 }
@@ -130,14 +157,22 @@ test "live, quiet, and json presenters format same turn events" {
     const json = try renderPresenterForTest(.json);
     defer allocator.free(json);
 
-    try std.testing.expect(std.mem.indexOf(u8, live, "=== [loop loop-test | turn 2 | worker:codex | model=default | 100 tok] ===") != null);
+    try std.testing.expect(
+        std.mem.indexOf(
+            u8,
+            live,
+            "=== [loop loop-test | turn 2 | worker:codex | model=default | 100 tok] ===",
+        ) != null,
+    );
     try std.testing.expect(std.mem.indexOf(u8, live, "  -> Read: /repo/src/main.zig") == null);
     try std.testing.expect(std.mem.indexOf(u8, live, "  assistant: \"done\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, live, "| 112 tok | 35 ms]") != null);
     try std.testing.expect(std.mem.indexOf(u8, live, "\n  -> Read: /repo/other") == null);
 
     try std.testing.expect(std.mem.indexOf(u8, quiet, "[turn 2]\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, quiet, "status=verifying tokens=112 elapsed=35ms") != null);
+    try std.testing.expect(
+        std.mem.indexOf(u8, quiet, "status=verifying tokens=112 elapsed=35ms") != null,
+    );
     try std.testing.expect(std.mem.indexOf(u8, quiet, "status: active -> verifying") != null);
     try std.testing.expect(std.mem.indexOf(u8, quiet, "finished status=complete") != null);
     try std.testing.expect(std.mem.indexOf(u8, quiet, "-> Read") == null);
@@ -165,12 +200,21 @@ test "live, quiet, and json presenters format same turn events" {
 }
 
 test "shell launcher wrappers are stripped from displayed commands" {
-    try std.testing.expectEqualStrings("zig build test", stripShellWrapper("/bin/zsh -lc \"zig build test\""));
+    try std.testing.expectEqualStrings(
+        "zig build test",
+        stripShellWrapper("/bin/zsh -lc \"zig build test\""),
+    );
     try std.testing.expectEqualStrings("ls -la", stripShellWrapper("bash -c 'ls -la'"));
     try std.testing.expectEqualStrings("echo hi", stripShellWrapper("/bin/sh -c echo hi"));
-    try std.testing.expectEqualStrings("rg foo src", stripShellWrapper("/bin/bash --noprofile -lc \"rg foo src\""));
+    try std.testing.expectEqualStrings(
+        "rg foo src",
+        stripShellWrapper("/bin/bash --noprofile -lc \"rg foo src\""),
+    );
     try std.testing.expectEqualStrings("zig build", stripShellWrapper("zig build"));
-    try std.testing.expectEqualStrings("/bin/zsh script.sh", stripShellWrapper("/bin/zsh script.sh"));
+    try std.testing.expectEqualStrings(
+        "/bin/zsh script.sh",
+        stripShellWrapper("/bin/zsh script.sh"),
+    );
 }
 
 test "scroll navigation accepts arrows pages and SGR wheel reports" {
@@ -198,20 +242,20 @@ test "scroll history wraps text and preserves blank lines without a trailing pha
 test "scroll viewport stays on older logs as new output arrives and End resumes following" {
     var output = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer output.deinit();
-    var presenter = Presenter.init(std.testing.allocator, &output.writer, .live, "scroll", .codex);
-    defer presenter.deinit();
+    var presenter = Presenter.init(&output.writer, .live, "scroll", .codex);
+    defer presenter.deinit(std.testing.allocator);
     presenter.history = std.Io.Writer.Allocating.init(std.testing.allocator);
     presenter.terminal_ui = true;
     presenter.terminal_rows = 5;
     try presenter.bodyWriter().writeAll("one\ntwo\nthree\nfour\nfive\nsix\n");
-    try presenter.navigate(.up);
+    try presenter.navigate(std.testing.allocator, .up);
     try std.testing.expectEqual(@as(?usize, 0), presenter.view_top);
     try presenter.bodyWriter().writeAll("seven\neight\n");
-    try presenter.flush();
+    try presenter.flush(std.testing.allocator);
     try std.testing.expectEqual(@as(?usize, 0), presenter.view_top);
-    try presenter.navigate(.page_down);
+    try presenter.navigate(std.testing.allocator, .page_down);
     try std.testing.expectEqual(@as(?usize, 3), presenter.view_top);
-    try presenter.navigate(.end);
+    try presenter.navigate(std.testing.allocator, .end);
     try std.testing.expect(presenter.view_top == null);
     try std.testing.expect(std.mem.indexOf(u8, output.written(), "eight") != null);
 }
@@ -219,96 +263,171 @@ test "scroll viewport stays on older logs as new output arrives and End resumes 
 test "pinned activity bar updates on turn lifecycle and tool events" {
     var output = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer output.deinit();
-    var presenter = Presenter.init(std.testing.allocator, &output.writer, .live, "activity", .codex);
-    defer presenter.deinit();
+    var presenter = Presenter.init(&output.writer, .live, "activity", .codex);
+    defer presenter.deinit(std.testing.allocator);
     presenter.history = std.Io.Writer.Allocating.init(std.testing.allocator);
     presenter.terminal_ui = true;
     presenter.terminal_rows = 6;
 
-    try presenter.turnStarted(1, .worker, 0);
+    try presenter.turnStarted(std.testing.allocator, 1, .worker, 0);
     try std.testing.expectEqual(ActivityState.thinking, presenter.activity);
-    try std.testing.expect(std.mem.indexOf(u8, output.written(), "\x1b[5;1H\x1b[2K\x1b[38;2;144;238;144m ⠋ Thinking...\x1b[0m") != null);
+    try std.testing.expect(
+        std.mem.indexOf(
+            u8,
+            output.written(),
+            "\x1b[5;1H\x1b[2K\x1b[38;2;144;238;144m ⠋ Thinking...\x1b[0m",
+        ) != null,
+    );
 
     output.clearRetainingCapacity();
     presenter.spinner_frame = 1;
-    try presenter.handleEvent(.{ .tool_call = .{ .name = "command_execution", .detail = "zig build test" } });
+    try presenter.handleEvent(
+        std.testing.allocator,
+        .{ .tool_call = .{ .name = "command_execution", .detail = "zig build test" } },
+    );
     try std.testing.expectEqual(ActivityState.running_command, presenter.activity);
-    try std.testing.expect(std.mem.indexOf(u8, output.written(), "⠙ Running command...\x1b[0m\x1b[38;2;130;148;135m — zig build test\x1b[0m") != null);
+    try std.testing.expect(
+        std.mem.indexOf(
+            u8,
+            output.written(),
+            "⠙ Running command...\x1b[0m\x1b[38;2;130;148;135m — zig build test\x1b[0m",
+        ) != null,
+    );
 
     output.clearRetainingCapacity();
-    try presenter.handleEvent(.{ .tool_call = .{ .name = "read_file", .detail = "src/loop_stream.zig" } });
+    try presenter.handleEvent(
+        std.testing.allocator,
+        .{ .tool_call = .{ .name = "read_file", .detail = "src/loop_stream.zig" } },
+    );
     try std.testing.expectEqual(ActivityState.reading_files, presenter.activity);
-    try std.testing.expect(std.mem.indexOf(u8, output.written(), "⠙ Reading files...\x1b[0m\x1b[38;2;130;148;135m — src/loop_stream.zig\x1b[0m") != null);
+    try std.testing.expect(
+        std.mem.indexOf(
+            u8,
+            output.written(),
+            "⠙ Reading files...\x1b[0m\x1b[38;2;130;148;135m — src/loop_stream.zig\x1b[0m",
+        ) != null,
+    );
 
     output.clearRetainingCapacity();
-    try presenter.handleEvent(.{ .tool_call = .{ .name = "edit_file", .detail = "src/loop_stream.zig" } });
+    try presenter.handleEvent(
+        std.testing.allocator,
+        .{ .tool_call = .{ .name = "edit_file", .detail = "src/loop_stream.zig" } },
+    );
     try std.testing.expectEqual(ActivityState.editing_files, presenter.activity);
-    try std.testing.expect(std.mem.indexOf(u8, output.written(), "⠙ Editing files...\x1b[0m\x1b[38;2;130;148;135m — src/loop_stream.zig\x1b[0m") != null);
+    try std.testing.expect(
+        std.mem.indexOf(
+            u8,
+            output.written(),
+            "⠙ Editing files...\x1b[0m\x1b[38;2;130;148;135m — src/loop_stream.zig\x1b[0m",
+        ) != null,
+    );
 
     output.clearRetainingCapacity();
-    try presenter.handleEvent(.{ .tool_call = .{ .name = "web_search", .detail = "zig io writer" } });
+    try presenter.handleEvent(
+        std.testing.allocator,
+        .{ .tool_call = .{ .name = "web_search", .detail = "zig io writer" } },
+    );
     try std.testing.expectEqual(ActivityState.searching, presenter.activity);
-    try std.testing.expect(std.mem.indexOf(u8, output.written(), "⠙ Searching...\x1b[0m\x1b[38;2;130;148;135m — zig io writer\x1b[0m") != null);
+    try std.testing.expect(
+        std.mem.indexOf(
+            u8,
+            output.written(),
+            "⠙ Searching...\x1b[0m\x1b[38;2;130;148;135m — zig io writer\x1b[0m",
+        ) != null,
+    );
 
     output.clearRetainingCapacity();
-    try presenter.handleEvent(.thinking);
+    try presenter.handleEvent(std.testing.allocator, .thinking);
     try std.testing.expectEqual(ActivityState.thinking, presenter.activity);
     try std.testing.expect(std.mem.indexOf(u8, output.written(), "⠙ Thinking...") != null);
 
     output.clearRetainingCapacity();
-    try presenter.handleEvent(.{ .assistant_text = "All tests pass\n" });
+    try presenter.handleEvent(std.testing.allocator, .{ .assistant_text = "All tests pass\n" });
     try std.testing.expectEqual(ActivityState.responding, presenter.activity);
     try std.testing.expect(std.mem.indexOf(u8, output.written(), "⠙ Responding...") != null);
 
     output.clearRetainingCapacity();
-    try presenter.turnStarted(2, .verifier, 10);
+    try presenter.turnStarted(std.testing.allocator, 2, .verifier, 10);
     try std.testing.expectEqual(ActivityState.verifying, presenter.activity);
     try std.testing.expect(std.mem.indexOf(u8, output.written(), "⠙ Verifying...") != null);
 
     output.clearRetainingCapacity();
-    try presenter.turnCompleted(.complete, 20, 50);
+    try presenter.turnCompleted(std.testing.allocator, .complete, 20, 50);
     try std.testing.expectEqual(ActivityState.completed, presenter.activity);
-    try std.testing.expect(std.mem.indexOf(u8, output.written(), "\x1b[38;2;144;238;144m ✓ Turn completed\x1b[0m\x1b[38;2;130;148;135m — complete\x1b[0m") != null);
+    try std.testing.expect(
+        std.mem.indexOf(
+            u8,
+            output.written(),
+            "\x1b[38;2;144;238;144m ✓ Turn completed\x1b[0m\x1b[38;2;130;148;135m — " ++
+                "complete\x1b[0m",
+        ) != null,
+    );
 }
 
 test "assistant label and quotes have independent colors from message text" {
     var output = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer output.deinit();
-    var presenter = Presenter.init(std.testing.allocator, &output.writer, .live, "colors", .codex);
-    defer presenter.deinit();
+    var presenter = Presenter.init(&output.writer, .live, "colors", .codex);
+    defer presenter.deinit(std.testing.allocator);
     presenter.history = std.Io.Writer.Allocating.init(std.testing.allocator);
     presenter.terminal_ui = true;
     presenter.terminal_rows = 4;
-    try presenter.handleEvent(.{ .assistant_text = "hello\n" });
+    try presenter.handleEvent(std.testing.allocator, .{ .assistant_text = "hello\n" });
     try std.testing.expectEqualStrings("  assistant: \"hello\"\n", presenter.history.?.written());
-    try std.testing.expect(std.mem.indexOf(u8, output.written(), "\x1b[38;2;130;148;135m  assistant: \x1b[0m\x1b[38;2;144;238;144m\"\x1b[0m\x1b[38;2;242;247;243mhello\x1b[0m\x1b[38;2;144;238;144m\"\x1b[0m") != null);
+    try std.testing.expect(
+        std.mem.indexOf(
+            u8,
+            output.written(),
+            "\x1b[38;2;130;148;135m  " ++
+                "assistant: \x1b[0m\x1b[38;2;144;238;144m\"\x1b[0m\x1b[38;2;242;247;" ++
+                "243mhello\x1b[0m\x1b[38;2;144;238;144m\"\x1b[0m",
+        ) != null,
+    );
 }
 
 test "command groups retain only three executions and preserve older groups" {
     const allocator = std.testing.allocator;
     var output = std.Io.Writer.Allocating.init(allocator);
     defer output.deinit();
-    var presenter = Presenter.init(allocator, &output.writer, .live, "commands", .codex);
-    defer presenter.deinit();
+    var presenter = Presenter.init(&output.writer, .live, "commands", .codex);
+    defer presenter.deinit(std.testing.allocator);
     presenter.history = std.Io.Writer.Allocating.init(allocator);
     presenter.terminal_ui = true;
     presenter.terminal_rows = 12;
     for ([_][]const u8{ "cmd-a", "cmd-b", "cmd-c", "cmd-d" }) |command| {
-        try presenter.handleEvent(.{ .tool_call = .{ .name = "command_execution", .detail = command, .id = command } });
+        try presenter.handleEvent(
+            std.testing.allocator,
+            .{ .tool_call = .{ .name = "command_execution", .detail = command, .id = command } },
+        );
     }
-    try presenter.handleEvent(.{ .tool_call = .{ .name = "command_execution", .detail = "cmd-d", .id = "cmd-d" } });
+    try presenter.handleEvent(
+        std.testing.allocator,
+        .{ .tool_call = .{ .name = "command_execution", .detail = "cmd-d", .id = "cmd-d" } },
+    );
     try std.testing.expectEqual(@as(usize, 3), presenter.command_count);
-    try std.testing.expectEqual(TextStyle.command_old, presenter.style_spans.items[presenter.command_spans[0]].style);
-    try std.testing.expectEqual(TextStyle.command_old, presenter.style_spans.items[presenter.command_spans[1]].style);
-    try std.testing.expectEqual(TextStyle.command_latest, presenter.style_spans.items[presenter.command_spans[2]].style);
-    var rows = try presenter.visibleHistoryRows();
+    try std.testing.expectEqual(
+        TextStyle.command_old,
+        presenter.style_spans.items[presenter.command_spans[0]].style,
+    );
+    try std.testing.expectEqual(
+        TextStyle.command_old,
+        presenter.style_spans.items[presenter.command_spans[1]].style,
+    );
+    try std.testing.expectEqual(
+        TextStyle.command_latest,
+        presenter.style_spans.items[presenter.command_spans[2]].style,
+    );
+    var rows = try presenter.visibleHistoryRows(std.testing.allocator);
     defer rows.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 3), rows.items.len);
     try std.testing.expectEqualStrings("Ran cmd-b", rows.items[0]);
     try std.testing.expectEqualStrings("Ran cmd-d", rows.items[2]);
-    try presenter.handleEvent(.{ .assistant_text = "Continuing" });
-    try presenter.handleEvent(.{ .tool_call = .{ .name = "Bash", .detail = "cmd-e" } });
-    var next = try presenter.visibleHistoryRows();
+    try presenter.handleEvent(std.testing.allocator, .{ .assistant_text = "Continuing" });
+    try presenter.handleEvent(
+        std.testing.allocator,
+        .{ .tool_call = .{ .name = "Bash", .detail = "cmd-e" } },
+    );
+    var next = try presenter.visibleHistoryRows(std.testing.allocator);
     defer next.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 5), next.items.len);
     try std.testing.expectEqualStrings("Ran cmd-b", next.items[0]);
@@ -318,13 +437,19 @@ test "command groups retain only three executions and preserve older groups" {
 test "plain live command output flushes only the last three before assistant response" {
     var output = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer output.deinit();
-    var presenter = Presenter.init(std.testing.allocator, &output.writer, .live, "commands", .codex);
-    defer presenter.deinit();
+    var presenter = Presenter.init(&output.writer, .live, "commands", .codex);
+    defer presenter.deinit(std.testing.allocator);
     for ([_][]const u8{ "a", "b", "c", "d" }) |command| {
-        try presenter.handleEvent(.{ .tool_call = .{ .name = "Execute", .detail = command } });
+        try presenter.handleEvent(
+            std.testing.allocator,
+            .{ .tool_call = .{ .name = "Execute", .detail = command } },
+        );
     }
-    try presenter.handleEvent(.{ .assistant_text = "done" });
-    try std.testing.expectEqualStrings("Ran b\nRan c\nRan d\n  assistant: \"done\"\n", output.written());
+    try presenter.handleEvent(std.testing.allocator, .{ .assistant_text = "done" });
+    try std.testing.expectEqualStrings(
+        "Ran b\nRan c\nRan d\n  assistant: \"done\"\n",
+        output.written(),
+    );
 }
 
 test "presenter reflects role backend model and owns changing model text" {
@@ -332,18 +457,24 @@ test "presenter reflects role backend model and owns changing model text" {
     for ([_]options.OutputMode{ .live, .json }) |mode| {
         var output: std.Io.Writer.Allocating = .init(a);
         defer output.deinit();
-        var presenter = Presenter.init(a, &output.writer, mode, "roles", .codex);
-        defer presenter.deinit();
-        try presenter.configureExecution(.worker, .codex, "worker-model");
-        try presenter.turnStarted(1, .worker, 0);
+        var presenter = Presenter.init(&output.writer, mode, "roles", .codex);
+        defer presenter.deinit(std.testing.allocator);
+        try presenter.configureExecution(std.testing.allocator, .worker, .codex, "worker-model");
+        try presenter.turnStarted(std.testing.allocator, 1, .worker, 0);
         const model = try a.dupe(u8, "verifier-model");
-        try presenter.configureExecution(.verifier, .agy, model);
+        try presenter.configureExecution(std.testing.allocator, .verifier, .agy, model);
         @memset(model, 'x');
         a.free(model);
-        try presenter.turnStarted(2, .verifier, 1);
-        try presenter.turnCompleted(.complete, 2, 10);
+        try presenter.turnStarted(std.testing.allocator, 2, .verifier, 1);
+        try presenter.turnCompleted(std.testing.allocator, .complete, 2, 10);
         try std.testing.expect(std.mem.indexOf(u8, output.written(), "verifier-model") != null);
-        try std.testing.expect(std.mem.indexOf(u8, output.written(), if (mode == .json) "\"backend\":\"agy\"" else "verifier:agy") != null);
+        try std.testing.expect(
+            std.mem.indexOf(
+                u8,
+                output.written(),
+                if (mode == .json) "\"backend\":\"agy\"" else "verifier:agy",
+            ) != null,
+        );
     }
 }
 
@@ -412,17 +543,23 @@ pub fn renderPresenterForTest(mode: options.OutputMode) ![]u8 {
     const allocator = std.testing.allocator;
     var output = std.Io.Writer.Allocating.init(allocator);
     defer output.deinit();
-    var presenter = Presenter.init(allocator, &output.writer, mode, "loop-test", .codex);
-    defer presenter.deinit();
+    var presenter = Presenter.init(&output.writer, mode, "loop-test", .codex);
+    defer presenter.deinit(std.testing.allocator);
     var long_detail: [4096]u8 = @splat('x');
-    try presenter.loopStarted();
-    try presenter.turnStarted(2, .worker, 100);
-    try presenter.handleEvent(.{ .session_id = "session-1" });
-    try presenter.handleEvent(.{ .tool_call = .{ .name = "Read", .detail = "/repo/src/main.zig\n" ++ &long_detail } });
-    try presenter.handleEvent(.{ .assistant_text = "done\n" });
-    try presenter.handleEvent(.{ .token_usage = .{ .input_tokens = 100, .output_tokens = 12, .total_tokens = 112 } });
-    try presenter.turnCompleted(.verifying, 112, 35);
-    try presenter.statusChanged(.active, .verifying);
-    try presenter.loopFinished(.complete, 2, 112, "verified");
+    try presenter.loopStarted(std.testing.allocator);
+    try presenter.turnStarted(std.testing.allocator, 2, .worker, 100);
+    try presenter.handleEvent(std.testing.allocator, .{ .session_id = "session-1" });
+    try presenter.handleEvent(
+        std.testing.allocator,
+        .{ .tool_call = .{ .name = "Read", .detail = "/repo/src/main.zig\n" ++ &long_detail } },
+    );
+    try presenter.handleEvent(std.testing.allocator, .{ .assistant_text = "done\n" });
+    try presenter.handleEvent(
+        std.testing.allocator,
+        .{ .token_usage = .{ .input_tokens = 100, .output_tokens = 12, .total_tokens = 112 } },
+    );
+    try presenter.turnCompleted(std.testing.allocator, .verifying, 112, 35);
+    try presenter.statusChanged(std.testing.allocator, .active, .verifying);
+    try presenter.loopFinished(std.testing.allocator, .complete, 2, 112, "verified");
     return allocator.dupe(u8, output.written());
 }

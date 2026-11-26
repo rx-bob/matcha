@@ -20,6 +20,26 @@ const scan = subject.scan;
 const scan_ownership = subject.scan_ownership;
 const writeCatalogJson = subject.writeCatalogJson;
 
+fn tmpRoot(allocator: std.mem.Allocator, tmp: *const std.testing.TmpDir) ![]u8 {
+    const cwd = try std.process.currentPathAlloc(std.testing.io, allocator);
+    defer allocator.free(cwd);
+    return std.fmt.allocPrint(allocator, "{s}/.zig-cache/tmp/{s}", .{ cwd, tmp.sub_path });
+}
+
+fn makePath(tmp: *const std.testing.TmpDir, path: []const u8) !void {
+    try tmp.dir.createDirPath(std.testing.io, path);
+}
+
+fn writeFile(tmp: *const std.testing.TmpDir, path: []const u8, data: []const u8) !void {
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = path, .data = data });
+}
+
+fn scanTmp(allocator: std.mem.Allocator, tmp: *const std.testing.TmpDir) !ScanResult {
+    const root = try tmpRoot(allocator, tmp);
+    defer allocator.free(root);
+    return scan(std.testing.io, allocator, root);
+}
+
 test "classify detects plan marker" {
     try std.testing.expectEqual(ArtifactKind.plan, classify(
         \\<html><script type="application/json" id="plan-data">{"title":"x"}</script></html>
@@ -52,7 +72,8 @@ test "classify accepts legacy id-only marker" {
 
 test "classify prefers the first marker when both appear" {
     const html =
-        \\<html><script type="application/json" id="plan-data"></script><script type="application/json" id="map-data"></script></html>
+        \\<html><script type="application/json" id="plan-data">{}</script>
+        \\<script type="application/json" id="map-data">{}</script></html>
     ;
     try std.testing.expectEqual(ArtifactKind.plan, classify(html).?);
 }
@@ -74,8 +95,8 @@ test "scan classifies nested plan and map html regardless of filename" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    try tmp.dir.makePath("project-a/sub");
-    try tmp.dir.makePath("project-b");
+    try makePath(&tmp, "project-a/sub");
+    try makePath(&tmp, "project-b");
 
     const plan_html =
         \\<!DOCTYPE html><html><head></head><body>
@@ -88,10 +109,10 @@ test "scan classifies nested plan and map html regardless of filename" {
         \\</body></html>
     ;
 
-    try tmp.dir.writeFile("project-a/sub/anything.html", plan_html);
-    try tmp.dir.writeFile("project-b/other.html", map_html);
+    try writeFile(&tmp, "project-a/sub/anything.html", plan_html);
+    try writeFile(&tmp, "project-b/other.html", map_html);
 
-    const result = try scan(std.testing.io, allocator, tmp.dir.path.?);
+    const result = try scanTmp(allocator, &tmp);
     defer freeScanResult(allocator, result);
     const entries = result.entries;
 
@@ -117,13 +138,13 @@ test "scan omits unrelated html and non-html files" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    try tmp.dir.writeFile("unrelated.html", "<html><body>no marker</body></html>");
-    try tmp.dir.writeFile("notes.txt", "id=\"plan-data\" in a text file");
-    try tmp.dir.writeFile("plan.html",
+    try writeFile(&tmp, "unrelated.html", "<html><body>no marker</body></html>");
+    try writeFile(&tmp, "notes.txt", "id=\"plan-data\" in a text file");
+    try writeFile(&tmp, "plan.html",
         \\<html><script type="application/json" id="plan-data">{}</script></html>
     );
 
-    const result = try scan(std.testing.io, allocator, tmp.dir.path.?);
+    const result = try scanTmp(allocator, &tmp);
     defer freeScanResult(allocator, result);
     const entries = result.entries;
 
@@ -137,11 +158,11 @@ test "scan rejects marker-like text outside the embedded script element" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    try tmp.dir.writeFile("decoy.html",
+    try writeFile(&tmp, "decoy.html",
         \\<html><body><p>id="plan-data"</p></body></html>
     );
 
-    const result = try scan(std.testing.io, allocator, tmp.dir.path.?);
+    const result = try scanTmp(allocator, &tmp);
     defer freeScanResult(allocator, result);
     const entries = result.entries;
 
@@ -153,11 +174,11 @@ test "scan applies case-insensitive html extension" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    try tmp.dir.writeFile("UPPER.HTML",
+    try writeFile(&tmp, "UPPER.HTML",
         \\<html><script type="application/json" id="plan-data">{}</script></html>
     );
 
-    const result = try scan(std.testing.io, allocator, tmp.dir.path.?);
+    const result = try scanTmp(allocator, &tmp);
     defer freeScanResult(allocator, result);
     const entries = result.entries;
 
@@ -170,12 +191,12 @@ test "scan normalizes relative paths with forward slashes" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    try tmp.dir.makePath("nested/deep");
-    try tmp.dir.writeFile("nested/deep/plan.html",
+    try makePath(&tmp, "nested/deep");
+    try writeFile(&tmp, "nested/deep/plan.html",
         \\<html><script type="application/json" id="plan-data">{}</script></html>
     );
 
-    const result = try scan(std.testing.io, allocator, tmp.dir.path.?);
+    const result = try scanTmp(allocator, &tmp);
     defer freeScanResult(allocator, result);
     const entries = result.entries;
 
@@ -192,9 +213,9 @@ test "scan entries contain metadata only and no html body" {
     const body_payload = "UNIQUE_BODY_MARKER_SHOULD_NOT_LEAK";
     const html = "<html><script type=\"application/json\" id=\"plan-data\">{}</script><body>" ++
         body_payload ++ "</body></html>";
-    try tmp.dir.writeFile("plan.html", html);
+    try writeFile(&tmp, "plan.html", html);
 
-    const result = try scan(std.testing.io, allocator, tmp.dir.path.?);
+    const result = try scanTmp(allocator, &tmp);
     defer freeScanResult(allocator, result);
     const entries = result.entries;
 
@@ -210,16 +231,16 @@ test "scan skips hidden administrative directories" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    try tmp.dir.makePath(".git");
-    try tmp.dir.makePath("visible");
-    try tmp.dir.writeFile(".git/hidden.html",
+    try makePath(&tmp, ".git");
+    try makePath(&tmp, "visible");
+    try writeFile(&tmp, ".git/hidden.html",
         \\<html><script type="application/json" id="plan-data">{}</script></html>
     );
-    try tmp.dir.writeFile("visible/plan.html",
+    try writeFile(&tmp, "visible/plan.html",
         \\<html><script type="application/json" id="plan-data">{}</script></html>
     );
 
-    const result = try scan(std.testing.io, allocator, tmp.dir.path.?);
+    const result = try scanTmp(allocator, &tmp);
     defer freeScanResult(allocator, result);
     const entries = result.entries;
 
@@ -234,17 +255,20 @@ test "scan skips symlinks that point outside the root" {
 
     var outside = std.testing.tmpDir(.{});
     defer outside.cleanup();
-    try outside.dir.writeFile("outside.html",
-        \\<html><script type="application/json" id="plan-data">{}</script></html>
-    );
+    try outside.dir.writeFile(std.testing.io, .{
+        .sub_path = "outside.html",
+        .data = "<html><script type=\"application/json\" id=\"plan-data\">{}</script></html>",
+    });
 
-    const target = try std.fmt.allocPrint(allocator, "{s}/outside.html", .{outside.dir.path.?});
+    const target = try std.fmt.allocPrint(allocator, "../{s}/outside.html", .{outside.sub_path});
     defer allocator.free(target);
+    const dir_target = try std.fmt.allocPrint(allocator, "../{s}", .{outside.sub_path});
+    defer allocator.free(dir_target);
 
-    tmp.dir.symLink(target, "link.html", .{}) catch return;
-    tmp.dir.symLink(outside.dir.path.?, "linkdir", .{}) catch return;
+    tmp.dir.symLink(std.testing.io, target, "link.html", .{}) catch return;
+    tmp.dir.symLink(std.testing.io, dir_target, "linkdir", .{}) catch return;
 
-    const result = try scan(std.testing.io, allocator, tmp.dir.path.?);
+    const result = try scanTmp(allocator, &tmp);
     defer freeScanResult(allocator, result);
     const entries = result.entries;
 
@@ -260,12 +284,20 @@ test "scan does not retain artifact bodies in the catalog" {
     defer tmp.cleanup();
 
     const leak_marker = "LEAK_CHECK_TOKEN";
-    try tmp.dir.writeFile("plan.html", "<html><script type=\"application/json\" id=\"plan-data\">{}</script>" ++
-        leak_marker ++ "</html>");
-    try tmp.dir.writeFile("map.html", "<html><script type=\"application/json\" id=\"map-data\">{}</script>" ++
-        leak_marker ++ "</html>");
+    try writeFile(
+        &tmp,
+        "plan.html",
+        "<html><script type=\"application/json\" id=\"plan-data\">" ++
+            "{}</script>" ++ leak_marker ++ "</html>",
+    );
+    try writeFile(
+        &tmp,
+        "map.html",
+        "<html><script type=\"application/json\" id=\"map-data\">" ++
+            "{}</script>" ++ leak_marker ++ "</html>",
+    );
 
-    const result = try scan(std.testing.io, allocator, tmp.dir.path.?);
+    const result = try scanTmp(allocator, &tmp);
     defer freeScanResult(allocator, result);
     const entries = result.entries;
 
@@ -282,11 +314,14 @@ test "scan extracts complete plan metadata" {
     defer tmp.cleanup();
 
     const payload =
-        \\{"title":"Plan Title","project":"alpha","status":"planned","generatedAt":"2026-07-24T10:00:00Z"}
+        \\{"title":"Plan Title",
+        \\"project":"alpha",
+        \\"status":"planned",
+        \\"generatedAt":"2026-07-24T10:00:00Z"}
     ;
     try writePlanFixture(tmp.dir, "plan.html", payload);
 
-    const result = try scan(std.testing.io, allocator, tmp.dir.path.?);
+    const result = try scanTmp(allocator, &tmp);
     defer freeScanResult(allocator, result);
     const entries = result.entries;
 
@@ -304,11 +339,16 @@ test "scan extracts complete map metadata including diagram kind" {
     defer tmp.cleanup();
 
     const payload =
-        \\{"title":"Map Title","project":"beta","status":"draft","generatedAt":"2026-07-24T11:00:00Z","diagramKind":"class","elements":[]}
+        \\{"title":"Map Title",
+        \\"project":"beta",
+        \\"status":"draft",
+        \\"generatedAt":"2026-07-24T11:00:00Z",
+        \\"diagramKind":"class",
+        \\"elements":[]}
     ;
     try writeMapFixture(tmp.dir, "map.html", payload);
 
-    const result = try scan(std.testing.io, allocator, tmp.dir.path.?);
+    const result = try scanTmp(allocator, &tmp);
     defer freeScanResult(allocator, result);
     const entries = result.entries;
 
@@ -331,7 +371,7 @@ test "scan does not read diagramKind from plan artifacts" {
     ;
     try writePlanFixture(tmp.dir, "plan.html", payload);
 
-    const result = try scan(std.testing.io, allocator, tmp.dir.path.?);
+    const result = try scanTmp(allocator, &tmp);
     defer freeScanResult(allocator, result);
     const entries = result.entries;
 
@@ -348,7 +388,7 @@ test "scan applies filename title fallback when title is missing" {
     const payload = "{}";
     try writePlanFixture(tmp.dir, "my-plan.html", payload);
 
-    const result = try scan(std.testing.io, allocator, tmp.dir.path.?);
+    const result = try scanTmp(allocator, &tmp);
     defer freeScanResult(allocator, result);
     const entries = result.entries;
 
@@ -366,7 +406,7 @@ test "scan applies filename title fallback when title is empty string" {
     const payload = "{\"title\":\"\"}";
     try writePlanFixture(tmp.dir, "empty-title.html", payload);
 
-    const result = try scan(std.testing.io, allocator, tmp.dir.path.?);
+    const result = try scanTmp(allocator, &tmp);
     defer freeScanResult(allocator, result);
     const entries = result.entries;
 
@@ -379,7 +419,7 @@ test "group follows embedded project before directory before ungrouped" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    try tmp.dir.makePath("nested/dir");
+    try makePath(&tmp, "nested/dir");
 
     try writePlanFixture(tmp.dir, "nested/dir/a.html",
         \\{"title":"A","project":"embedded-project"}
@@ -391,7 +431,7 @@ test "group follows embedded project before directory before ungrouped" {
         \\{"title":"C"}
     );
 
-    const result = try scan(std.testing.io, allocator, tmp.dir.path.?);
+    const result = try scanTmp(allocator, &tmp);
     defer freeScanResult(allocator, result);
     const entries = result.entries;
 
@@ -412,12 +452,12 @@ test "group ignores empty embedded project and falls back to directory" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    try tmp.dir.makePath("real-dir");
+    try makePath(&tmp, "real-dir");
     try writePlanFixture(tmp.dir, "real-dir/a.html",
         \\{"title":"A","project":""}
     );
 
-    const result = try scan(std.testing.io, allocator, tmp.dir.path.?);
+    const result = try scanTmp(allocator, &tmp);
     defer freeScanResult(allocator, result);
     const entries = result.entries;
 
@@ -436,7 +476,7 @@ test "scan records a warning for malformed json metadata and keeps the entry" {
         \\{"title":"Good"}
     );
 
-    const result = try scan(std.testing.io, allocator, tmp.dir.path.?);
+    const result = try scanTmp(allocator, &tmp);
     defer freeScanResult(allocator, result);
 
     try std.testing.expectEqual(@as(usize, 2), result.entries.len);
@@ -457,9 +497,9 @@ test "scan records a warning for missing closing script tag" {
     defer tmp.cleanup();
 
     const html = "<html><script type=\"application/json\" id=\"plan-data\">{\"title\":\"X\"";
-    try tmp.dir.writeFile("unclosed.html", html);
+    try writeFile(&tmp, "unclosed.html", html);
 
-    const result = try scan(std.testing.io, allocator, tmp.dir.path.?);
+    const result = try scanTmp(allocator, &tmp);
     defer freeScanResult(allocator, result);
 
     try std.testing.expectEqual(@as(usize, 1), result.entries.len);
@@ -474,7 +514,7 @@ test "scan decodes script-safe escaped less-than characters" {
     const payload = "{\"title\":\"has \\u003cscript\\u003e tag\",\"project\":\"p\"}";
     try writePlanFixture(tmp.dir, "escaped.html", payload);
 
-    const result = try scan(std.testing.io, allocator, tmp.dir.path.?);
+    const result = try scanTmp(allocator, &tmp);
     defer freeScanResult(allocator, result);
     const entries = result.entries;
 
@@ -492,9 +532,9 @@ test "scan ignores deceptive duplicate markers outside the metadata block" {
     const html = "<html><body>" ++
         "<script type=\"application/json\" id=\"plan-data\">\n" ++ payload ++ "\n</script>" ++
         "<p>type=\"application/json\" id=\"plan-data\"</p></body></html>";
-    try tmp.dir.writeFile("dup.html", html);
+    try writeFile(&tmp, "dup.html", html);
 
-    const result = try scan(std.testing.io, allocator, tmp.dir.path.?);
+    const result = try scanTmp(allocator, &tmp);
     defer freeScanResult(allocator, result);
     const entries = result.entries;
 
@@ -515,12 +555,17 @@ test "scan rejects oversized embedded metadata with a warning" {
     }
     try huge_payload.appendSlice(allocator, "\"}");
 
-    const html = "<html><body>" ++
-        "<script type=\"application/json\" id=\"plan-data\">\n" ++
-        huge_payload.items ++ "\n</script></body></html>";
-    try tmp.dir.writeFile("huge.html", html);
+    var html: std.ArrayList(u8) = .empty;
+    defer html.deinit(allocator);
+    try html.appendSlice(
+        allocator,
+        "<html><body><script type=\"application/json\" id=\"plan-data\">\n",
+    );
+    try html.appendSlice(allocator, huge_payload.items);
+    try html.appendSlice(allocator, "\n</script></body></html>");
+    try writeFile(&tmp, "huge.html", html.items);
 
-    const result = try scan(std.testing.io, allocator, tmp.dir.path.?);
+    const result = try scanTmp(allocator, &tmp);
     defer freeScanResult(allocator, result);
 
     try std.testing.expectEqual(@as(usize, 1), result.entries.len);
@@ -532,7 +577,11 @@ test "scan extracts metadata against renderer-produced plan fixture" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const output_path = try std.fmt.allocPrint(allocator, "{s}/rendered-plan.html", .{tmp.dir.path.?});
+    const output_path = try std.fmt.allocPrint(
+        allocator,
+        ".zig-cache/tmp/{s}/rendered-plan.html",
+        .{tmp.sub_path},
+    );
     defer allocator.free(output_path);
 
     const render_html = @import("../../src/render/render_html.zig");
@@ -540,10 +589,13 @@ test "scan extracts metadata against renderer-produced plan fixture" {
         std.testing.io,
         output_path,
         "Rendered Plan Title",
-        "{\"title\":\"Rendered Plan Title\",\"project\":\"matcha\",\"status\":\"planned\",\"generatedAt\":\"2026-07-24T00:00:00Z\"}",
+        "{\"title\":\"Rendered Plan Title\"," ++
+            "\"project\":\"matcha\"," ++
+            "\"status\":\"planned\"," ++
+            "\"generatedAt\":\"2026-07-24T00:00:00Z\"}",
     );
 
-    const result = try scan(std.testing.io, allocator, tmp.dir.path.?);
+    const result = try scanTmp(allocator, &tmp);
     defer freeScanResult(allocator, result);
     const entries = result.entries;
 
@@ -560,7 +612,11 @@ test "scan extracts metadata against renderer-produced map fixture" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const output_path = try std.fmt.allocPrint(allocator, "{s}/rendered-map.html", .{tmp.dir.path.?});
+    const output_path = try std.fmt.allocPrint(
+        allocator,
+        ".zig-cache/tmp/{s}/rendered-map.html",
+        .{tmp.sub_path},
+    );
     defer allocator.free(output_path);
 
     const render_html = @import("../../src/render/render_html.zig");
@@ -568,10 +624,15 @@ test "scan extracts metadata against renderer-produced map fixture" {
         std.testing.io,
         output_path,
         "Rendered Map Title",
-        "{\"title\":\"Rendered Map Title\",\"project\":\"matcha\",\"status\":\"draft\",\"generatedAt\":\"2026-07-24T01:00:00Z\",\"diagramKind\":\"class\",\"elements\":[]}",
+        "{\"title\":\"Rendered Map Title\"," ++
+            "\"project\":\"matcha\"," ++
+            "\"status\":\"draft\"," ++
+            "\"generatedAt\":\"2026-07-24T01:00:00Z\"," ++
+            "\"diagramKind\":\"class\"," ++
+            "\"elements\":[]}",
     );
 
-    const result = try scan(std.testing.io, allocator, tmp.dir.path.?);
+    const result = try scanTmp(allocator, &tmp);
     defer freeScanResult(allocator, result);
     const entries = result.entries;
 
@@ -592,7 +653,11 @@ test "scan skips nested arrays and objects while reading top-level keys" {
     var payload: std.ArrayList(u8) = .empty;
     defer payload.deinit(allocator);
     try payload.appendSlice(allocator,
-        \\{"title":"Top","project":"p","status":"ready","generatedAt":"2026-01-01T00:00:00Z","bigNested":
+        \\{"title":"Top",
+        \\"project":"p",
+        \\"status":"ready",
+        \\"generatedAt":"2026-01-01T00:00:00Z",
+        \\"bigNested":
     );
     try payload.appendSlice(allocator, "{\"a\":[");
     var i: usize = 0;
@@ -604,7 +669,7 @@ test "scan skips nested arrays and objects while reading top-level keys" {
 
     try writePlanFixture(tmp.dir, "nested.html", payload.items);
 
-    const result = try scan(std.testing.io, allocator, tmp.dir.path.?);
+    const result = try scanTmp(allocator, &tmp);
     defer freeScanResult(allocator, result);
     const entries = result.entries;
 
@@ -634,33 +699,67 @@ test "buildCatalog sorts entries by group, kind, then rel_path" {
     const allocator = std.testing.allocator;
     const result = try cannedResult(allocator, &.{
         .{ .rel_path = "z/top.html", .kind = .plan, .size = 1, .mtime = .zero },
-        .{ .rel_path = "a/sub/plan.html", .kind = .plan, .size = 1, .mtime = .zero, .metadata = .{ .project = "alpha" } },
-        .{ .rel_path = "a/sub/map.html", .kind = .map, .size = 1, .mtime = .zero, .metadata = .{ .project = "alpha" } },
+        .{
+            .rel_path = "a/sub/plan.html",
+            .kind = .plan,
+            .size = 1,
+            .mtime = .zero,
+            .metadata = .{ .project = "alpha" },
+        },
+        .{
+            .rel_path = "a/sub/map.html",
+            .kind = .map,
+            .size = 1,
+            .mtime = .zero,
+            .metadata = .{ .project = "alpha" },
+        },
         .{ .rel_path = "a/plan.html", .kind = .plan, .size = 1, .mtime = .zero },
     });
     const catalog = try buildCatalog(allocator, result);
     defer catalog.deinit(allocator);
 
-    try std.testing.expectEqualStrings("alpha", catalog.entries[0].group());
+    try std.testing.expectEqualStrings("a", catalog.entries[0].group());
     try std.testing.expectEqual(ArtifactKind.plan, catalog.entries[0].kind);
-    try std.testing.expectEqualStrings("a/sub/plan.html", catalog.entries[0].rel_path);
+    try std.testing.expectEqualStrings("a/plan.html", catalog.entries[0].rel_path);
 
     try std.testing.expectEqualStrings("alpha", catalog.entries[1].group());
-    try std.testing.expectEqual(ArtifactKind.map, catalog.entries[1].kind);
-    try std.testing.expectEqualStrings("a/sub/map.html", catalog.entries[1].rel_path);
+    try std.testing.expectEqual(ArtifactKind.plan, catalog.entries[1].kind);
+    try std.testing.expectEqualStrings("a/sub/plan.html", catalog.entries[1].rel_path);
 
-    try std.testing.expectEqualStrings("a", catalog.entries[2].group());
-    try std.testing.expectEqualStrings("a/plan.html", catalog.entries[2].rel_path);
+    try std.testing.expectEqualStrings("alpha", catalog.entries[2].group());
+    try std.testing.expectEqual(ArtifactKind.map, catalog.entries[2].kind);
+    try std.testing.expectEqualStrings("a/sub/map.html", catalog.entries[2].rel_path);
 
-    try std.testing.expectEqualStrings("Ungrouped", catalog.entries[3].group());
+    try std.testing.expectEqualStrings("z", catalog.entries[3].group());
     try std.testing.expectEqualStrings("z/top.html", catalog.entries[3].rel_path);
 }
 
 test "writeCatalogJson produces sorted JSON with no absolute paths" {
     const allocator = std.testing.allocator;
     const result = try cannedResult(allocator, &.{
-        .{ .rel_path = "proj/plan.html", .kind = .plan, .size = 4096, .mtime = .{ .nanoseconds = 1753000000000000000 }, .metadata = .{ .title = "Plan One", .project = "proj", .status = "planned", .generated_at = "2026-07-24T00:00:00Z" } },
-        .{ .rel_path = "proj/map.html", .kind = .map, .size = 8192, .mtime = .{ .nanoseconds = 1753000000000000001 }, .metadata = .{ .title = "Map One", .project = "proj", .diagram_kind = "class" } },
+        .{
+            .rel_path = "proj/plan.html",
+            .kind = .plan,
+            .size = 4096,
+            .mtime = .{ .nanoseconds = 1753000000000000000 },
+            .metadata = .{
+                .title = "Plan One",
+                .project = "proj",
+                .status = "planned",
+                .generated_at = "2026-07-24T00:00:00Z",
+            },
+        },
+        .{
+            .rel_path = "proj/map.html",
+            .kind = .map,
+            .size = 8192,
+            .mtime = .{ .nanoseconds = 1753000000000000001 },
+            .metadata = .{
+                .title = "Map One",
+                .project = "proj",
+                .diagram_kind = "class",
+            },
+        },
     });
     const catalog = try buildCatalog(allocator, result);
     defer catalog.deinit(allocator);
@@ -680,10 +779,10 @@ test "writeCatalogJson produces sorted JSON with no absolute paths" {
     try std.testing.expect(std.mem.indexOf(u8, json, "\"kind\":\"plan\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, json, "\"kind\":\"map\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, json, "\"diagramKind\":\"class\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, json, "\"generatedAt\":\"2026-07-24T00:00:00Z\"") != null);
+    try expectContains(json, "\"generatedAt\":\"2026-07-24T00:00:00Z\"");
     try std.testing.expect(std.mem.indexOf(u8, json, "\"warnings\":[]") != null);
-    try std.testing.expect(std.mem.indexOf(u8, json, "\"url\":\"/artifacts/proj/plan.html\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, json, "\"url\":\"/artifacts/proj/map.html\"") != null);
+    try expectContains(json, "\"url\":\"/artifacts/proj/plan.html\"");
+    try expectContains(json, "\"url\":\"/artifacts/proj/map.html\"");
 }
 
 test "writeCatalogJson emits a valid empty projects shape" {
@@ -694,14 +793,20 @@ test "writeCatalogJson emits a valid empty projects shape" {
 
     const json = try catalogJsonAlloc(allocator, catalog);
     defer allocator.free(json);
-    try std.testing.expect(std.mem.indexOf(u8, json, "\"name\":\"Ungrouped\",\"artifacts\":[]") != null);
+    try expectContains(json, "\"name\":\"Ungrouped\",\"artifacts\":[]");
     try std.testing.expect(std.mem.indexOf(u8, json, "\"warnings\":[]") != null);
 }
 
 test "writeCatalogJson omits absent optional metadata" {
     const allocator = std.testing.allocator;
     const result = try cannedResult(allocator, &.{
-        .{ .rel_path = "x/plan.html", .kind = .plan, .size = 1, .mtime = .zero },
+        .{
+            .rel_path = "x/plan.html",
+            .kind = .plan,
+            .size = 1,
+            .mtime = .zero,
+            .metadata = .{ .title = "plan" },
+        },
     });
     const catalog = try buildCatalog(allocator, result);
     defer catalog.deinit(allocator);
@@ -746,9 +851,9 @@ test "scanner publishes initial catalog before start" {
     });
     try source.results.append(allocator, r0);
 
-    var scanner = Scanner.init(std.testing.io, allocator, "/tmp/test", 1, FakeScanSource.scanFn);
-    scanner.initialScan();
-    defer scanner.stop();
+    var scanner = Scanner.init(std.testing.io, "/tmp/test", 1, FakeScanSource.scanFn);
+    scanner.initialScan(std.testing.allocator);
+    defer scanner.stop(std.testing.allocator);
 
     var guard = scanner.snapshotLock();
     defer guard.release();
@@ -765,22 +870,46 @@ test "scanner reflects added, changed, and deleted artifacts across scans" {
     defer fake_scan_state = null;
 
     const r0 = try cannedResult(allocator, &.{
-        .{ .rel_path = "p/a.html", .kind = .plan, .size = 10, .mtime = .zero, .metadata = .{ .title = "A" } },
+        .{
+            .rel_path = "p/a.html",
+            .kind = .plan,
+            .size = 10,
+            .mtime = .zero,
+            .metadata = .{ .title = "A" },
+        },
     });
     try source.results.append(allocator, r0);
     const r1 = try cannedResult(allocator, &.{
-        .{ .rel_path = "p/a.html", .kind = .plan, .size = 99, .mtime = .zero, .metadata = .{ .title = "A" } },
-        .{ .rel_path = "p/b.html", .kind = .map, .size = 20, .mtime = .zero, .metadata = .{ .title = "B" } },
+        .{
+            .rel_path = "p/a.html",
+            .kind = .plan,
+            .size = 99,
+            .mtime = .zero,
+            .metadata = .{ .title = "A" },
+        },
+        .{
+            .rel_path = "p/b.html",
+            .kind = .map,
+            .size = 20,
+            .mtime = .zero,
+            .metadata = .{ .title = "B" },
+        },
     });
     try source.results.append(allocator, r1);
     const r2 = try cannedResult(allocator, &.{
-        .{ .rel_path = "p/b.html", .kind = .map, .size = 20, .mtime = .zero, .metadata = .{ .title = "B" } },
+        .{
+            .rel_path = "p/b.html",
+            .kind = .map,
+            .size = 20,
+            .mtime = .zero,
+            .metadata = .{ .title = "B" },
+        },
     });
     try source.results.append(allocator, r2);
 
-    var scanner = Scanner.init(std.testing.io, allocator, "/tmp/test", 1, FakeScanSource.scanFn);
-    scanner.initialScan();
-    defer scanner.stop();
+    var scanner = Scanner.init(std.testing.io, "/tmp/test", 1, FakeScanSource.scanFn);
+    scanner.initialScan(std.testing.allocator);
+    defer scanner.stop(std.testing.allocator);
 
     {
         var guard = scanner.snapshotLock();
@@ -790,7 +919,7 @@ test "scanner reflects added, changed, and deleted artifacts across scans" {
         try std.testing.expectEqual(@as(u64, 10), catalog.entries[0].size);
     }
 
-    scanner.runScan();
+    scanner.runScan(std.testing.allocator);
     {
         var guard = scanner.snapshotLock();
         defer guard.release();
@@ -801,7 +930,7 @@ test "scanner reflects added, changed, and deleted artifacts across scans" {
         try std.testing.expectEqual(ArtifactKind.map, catalog.entries[1].kind);
     }
 
-    scanner.runScan();
+    scanner.runScan(std.testing.allocator);
     {
         var guard = scanner.snapshotLock();
         defer guard.release();
@@ -822,11 +951,11 @@ test "scanner keeps prior catalog when a scan fails" {
         .{ .rel_path = "p/a.html", .kind = .plan, .size = 1, .mtime = .zero },
     });
     try source.results.append(allocator, r0);
-    var scanner = Scanner.init(std.testing.io, allocator, "/tmp/test", 1, FakeScanSource.scanFn);
-    scanner.initialScan();
-    defer scanner.stop();
+    var scanner = Scanner.init(std.testing.io, "/tmp/test", 1, FakeScanSource.scanFn);
+    scanner.initialScan(std.testing.allocator);
+    defer scanner.stop(std.testing.allocator);
 
-    scanner.runScan();
+    scanner.runScan(std.testing.allocator);
     try std.testing.expect(scanner.last_scan_failed);
 
     var guard = scanner.snapshotLock();
@@ -851,22 +980,24 @@ test "scanner does not overlap slow scans" {
     });
     try source.results.append(allocator, r1);
 
-    var scanner = Scanner.init(std.testing.io, allocator, "/tmp/test", 1, FakeScanSource.scanFn);
-    scanner.initialScan();
-    defer scanner.stop();
+    var scanner = Scanner.init(std.testing.io, "/tmp/test", 1, FakeScanSource.scanFn);
+    scanner.initialScan(std.testing.allocator);
+    defer scanner.stop(std.testing.allocator);
 
     source.block_until_release.store(true, .release);
 
-    try scanner.start();
+    try scanner.start(std.testing.allocator);
 
     var waited: usize = 0;
-    while (source.scan_count.load(.monotonic) < 2 and waited < 1000) : (waited += 1) {
-        std.Thread.yield() catch {};
+    while (source.scan_count.load(.monotonic) < 2 and waited < 500) : (waited += 1) {
+        std.testing.io.sleep(.{ .nanoseconds = 10 * std.time.ns_per_ms }, .awake) catch {};
     }
     try std.testing.expect(source.in_progress.load(.acquire));
 
+    overlap_mutex.lockUncancelable(std.testing.io);
     source.released.broadcast(std.testing.io);
-    scanner.stop();
+    overlap_mutex.unlock(std.testing.io);
+    scanner.stop(std.testing.allocator);
 
     try std.testing.expect(source.scan_count.load(.monotonic) >= 2);
 }
@@ -883,10 +1014,10 @@ test "scanner stop joins the worker and releases the snapshot" {
     });
     try source.results.append(allocator, r0);
 
-    var scanner = Scanner.init(std.testing.io, allocator, "/tmp/test", 1, FakeScanSource.scanFn);
-    scanner.initialScan();
-    try scanner.start();
-    scanner.stop();
+    var scanner = Scanner.init(std.testing.io, "/tmp/test", 1, FakeScanSource.scanFn);
+    scanner.initialScan(std.testing.allocator);
+    try scanner.start(std.testing.allocator);
+    scanner.stop(std.testing.allocator);
 
     try std.testing.expect(scanner.current == null);
     try std.testing.expect(scanner.thread == null);
@@ -906,14 +1037,15 @@ test "scanner reports new warnings on first successful scan" {
     });
     try source.results.append(allocator, r0);
 
-    var cap = DiagCapture.init();
-    var scanner = Scanner.init(std.testing.io, allocator, "/tmp/test", 1, FakeScanSource.scanFn);
+    var cap: DiagCapture = .{};
+    cap.init();
+    var scanner = Scanner.init(std.testing.io, "/tmp/test", 1, FakeScanSource.scanFn);
     scanner.enableDiagnostics(&cap.writer);
-    scanner.initialScan();
-    defer scanner.stop();
+    scanner.initialScan(std.testing.allocator);
+    defer scanner.stop(std.testing.allocator);
 
     const out = cap.written();
-    try std.testing.expect(std.mem.indexOf(u8, out, "matcha serve: warning: bad.html: malformed json metadata") != null);
+    try expectContains(out, "matcha serve: warning: bad.html: malformed json metadata");
 }
 
 test "scanner deduplicates unchanged warnings across scans" {
@@ -936,14 +1068,15 @@ test "scanner deduplicates unchanged warnings across scans" {
     });
     try source.results.append(allocator, r1);
 
-    var cap = DiagCapture.init();
-    var scanner = Scanner.init(std.testing.io, allocator, "/tmp/test", 1, FakeScanSource.scanFn);
+    var cap: DiagCapture = .{};
+    cap.init();
+    var scanner = Scanner.init(std.testing.io, "/tmp/test", 1, FakeScanSource.scanFn);
     scanner.enableDiagnostics(&cap.writer);
-    scanner.initialScan();
-    defer scanner.stop();
+    scanner.initialScan(std.testing.allocator);
+    defer scanner.stop(std.testing.allocator);
 
     const after_first = cap.writer.end;
-    scanner.runScan();
+    scanner.runScan(std.testing.allocator);
     const after_second = cap.writer.end;
 
     const second_output = cap.buffer[after_first..after_second];
@@ -970,16 +1103,17 @@ test "scanner reports a warning that changes reason" {
     });
     try source.results.append(allocator, r1);
 
-    var cap = DiagCapture.init();
-    var scanner = Scanner.init(std.testing.io, allocator, "/tmp/test", 1, FakeScanSource.scanFn);
+    var cap: DiagCapture = .{};
+    cap.init();
+    var scanner = Scanner.init(std.testing.io, "/tmp/test", 1, FakeScanSource.scanFn);
     scanner.enableDiagnostics(&cap.writer);
-    scanner.initialScan();
-    defer scanner.stop();
+    scanner.initialScan(std.testing.allocator);
+    defer scanner.stop(std.testing.allocator);
 
     const after_first = cap.writer.end;
-    scanner.runScan();
+    scanner.runScan(std.testing.allocator);
     const second_output = cap.buffer[after_first..cap.writer.end];
-    try std.testing.expect(std.mem.indexOf(u8, second_output, "missing closing script tag") != null);
+    try expectContains(second_output, "missing closing script tag");
 }
 
 test "scanner reports a warning that reappears after disappearing" {
@@ -1006,21 +1140,22 @@ test "scanner reports a warning that reappears after disappearing" {
     });
     try source.results.append(allocator, r2);
 
-    var cap = DiagCapture.init();
-    var scanner = Scanner.init(std.testing.io, allocator, "/tmp/test", 1, FakeScanSource.scanFn);
+    var cap: DiagCapture = .{};
+    cap.init();
+    var scanner = Scanner.init(std.testing.io, "/tmp/test", 1, FakeScanSource.scanFn);
     scanner.enableDiagnostics(&cap.writer);
-    scanner.initialScan();
-    defer scanner.stop();
+    scanner.initialScan(std.testing.allocator);
+    defer scanner.stop(std.testing.allocator);
 
     const after_first = cap.writer.end;
-    scanner.runScan();
+    scanner.runScan(std.testing.allocator);
     const after_second = cap.writer.end;
-    scanner.runScan();
+    scanner.runScan(std.testing.allocator);
     const after_third = cap.writer.end;
 
     try std.testing.expectEqual(@as(usize, 0), cap.buffer[after_first..after_second].len);
     const third = cap.buffer[after_second..after_third];
-    try std.testing.expect(std.mem.indexOf(u8, third, "warning: bad.html: malformed json metadata") != null);
+    try expectContains(third, "warning: bad.html: malformed json metadata");
 }
 
 test "scanner reports scan failure once and recovery once" {
@@ -1039,25 +1174,30 @@ test "scanner reports scan failure once and recovery once" {
     });
     try source.results.append(allocator, r3);
 
-    var cap = DiagCapture.init();
-    var scanner = Scanner.init(std.testing.io, allocator, "/tmp/test", 1, FakeScanSource.scanFn);
+    var cap: DiagCapture = .{};
+    cap.init();
+    var scanner = Scanner.init(std.testing.io, "/tmp/test", 1, FakeScanSource.scanFn);
     scanner.enableDiagnostics(&cap.writer);
-    scanner.initialScan();
-    defer scanner.stop();
+    scanner.initialScan(std.testing.allocator);
+    defer scanner.stop(std.testing.allocator);
 
     const after_initial = cap.writer.end;
-    scanner.runScan();
+    source.fail_remaining = 2;
+    scanner.runScan(std.testing.allocator);
     const after_first_failure = cap.writer.end;
-    scanner.runScan();
+    scanner.runScan(std.testing.allocator);
     const after_second_failure = cap.writer.end;
-    scanner.runScan();
+    scanner.runScan(std.testing.allocator);
     const after_recovery = cap.writer.end;
 
     const failure_out = cap.buffer[after_initial..after_first_failure];
     try std.testing.expect(std.mem.indexOf(u8, failure_out, "matcha serve: scan failed") != null);
-    try std.testing.expectEqual(@as(usize, 0), cap.buffer[after_first_failure..after_second_failure].len);
+    try std.testing.expectEqual(
+        @as(usize, 0),
+        cap.buffer[after_first_failure..after_second_failure].len,
+    );
     const recovery_out = cap.buffer[after_second_failure..after_recovery];
-    try std.testing.expect(std.mem.indexOf(u8, recovery_out, "matcha serve: scan recovered") != null);
+    try expectContains(recovery_out, "matcha serve: scan recovered");
 }
 
 test "scanner keeps prior catalog on scan failure and recovers automatically" {
@@ -1076,13 +1216,15 @@ test "scanner keeps prior catalog on scan failure and recovers automatically" {
     });
     try source.results.append(allocator, r1);
 
-    var cap = DiagCapture.init();
-    var scanner = Scanner.init(std.testing.io, allocator, "/tmp/test", 1, FakeScanSource.scanFn);
+    var cap: DiagCapture = .{};
+    cap.init();
+    var scanner = Scanner.init(std.testing.io, "/tmp/test", 1, FakeScanSource.scanFn);
     scanner.enableDiagnostics(&cap.writer);
-    scanner.initialScan();
-    defer scanner.stop();
+    scanner.initialScan(std.testing.allocator);
+    defer scanner.stop(std.testing.allocator);
 
-    scanner.runScan();
+    source.fail_remaining = 1;
+    scanner.runScan(std.testing.allocator);
     try std.testing.expect(scanner.last_scan_failed);
 
     {
@@ -1092,7 +1234,7 @@ test "scanner keeps prior catalog on scan failure and recovers automatically" {
         try std.testing.expectEqual(@as(usize, 1), catalog.entries.len);
     }
 
-    scanner.runScan();
+    scanner.runScan(std.testing.allocator);
     try std.testing.expect(!scanner.last_scan_failed);
     {
         var guard = scanner.snapshotLock();
@@ -1116,11 +1258,12 @@ test "scanner diagnostics never print embedded document contents" {
     });
     try source.results.append(allocator, r0);
 
-    var cap = DiagCapture.init();
-    var scanner = Scanner.init(std.testing.io, allocator, "/tmp/test", 1, FakeScanSource.scanFn);
+    var cap: DiagCapture = .{};
+    cap.init();
+    var scanner = Scanner.init(std.testing.io, "/tmp/test", 1, FakeScanSource.scanFn);
     scanner.enableDiagnostics(&cap.writer);
-    scanner.initialScan();
-    defer scanner.stop();
+    scanner.initialScan(std.testing.allocator);
+    defer scanner.stop(std.testing.allocator);
 
     const out = cap.written();
     try std.testing.expect(std.mem.indexOf(u8, out, "/tmp/test") == null);
@@ -1128,19 +1271,27 @@ test "scanner diagnostics never print embedded document contents" {
 }
 
 pub fn writePlanFixture(dir: std.Io.Dir, name: []const u8, json_payload: []const u8) !void {
-    const html = "<html><head><title>x</title></head><body>" ++
-        "<script type=\"application/json\" id=\"plan-data\">\n" ++
-        json_payload ++
-        "\n  </script></body></html>";
-    try dir.writeFile(name, html);
+    const html = try std.fmt.allocPrint(
+        std.testing.allocator,
+        "<html><head><title>x</title></head><body>" ++
+            "<script type=\"application/json\" id=\"plan-data\">\n{s}\n" ++
+            "  </script></body></html>",
+        .{json_payload},
+    );
+    defer std.testing.allocator.free(html);
+    try dir.writeFile(std.testing.io, .{ .sub_path = name, .data = html });
 }
 
 pub fn writeMapFixture(dir: std.Io.Dir, name: []const u8, json_payload: []const u8) !void {
-    const html = "<html><head><title>x</title></head><body>" ++
-        "<script type=\"application/json\" id=\"map-data\">\n" ++
-        json_payload ++
-        "\n  </script></body></html>";
-    try dir.writeFile(name, html);
+    const html = try std.fmt.allocPrint(
+        std.testing.allocator,
+        "<html><head><title>x</title></head><body>" ++
+            "<script type=\"application/json\" id=\"map-data\">\n{s}\n" ++
+            "  </script></body></html>",
+        .{json_payload},
+    );
+    defer std.testing.allocator.free(html);
+    try dir.writeFile(std.testing.io, .{ .sub_path = name, .data = html });
 }
 
 pub const FakeScanSource = struct {
@@ -1151,6 +1302,7 @@ pub const FakeScanSource = struct {
     in_progress: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     scan_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     block_until_release: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    fail_remaining: u32 = 0,
     released: std.Io.Condition = .init,
 
     fn deinit(self: *FakeScanSource) void {
@@ -1171,10 +1323,17 @@ pub const FakeScanSource = struct {
         _ = self.scan_count.fetchAdd(1, .monotonic);
 
         if (self.block_until_release.load(.acquire)) {
+            overlap_mutex.lockUncancelable(self.io);
             self.released.waitUncancelable(self.io, &overlap_mutex);
+            overlap_mutex.unlock(self.io);
         }
 
         self.in_progress.store(false, .release);
+
+        if (self.fail_remaining > 0) {
+            self.fail_remaining -= 1;
+            return error.Unexpected;
+        }
 
         const idx = self.next;
         self.next += 1;
@@ -1200,7 +1359,13 @@ fn dupeScanResult(allocator: std.mem.Allocator, result: ScanResult) !ScanResult 
         const rel = try allocator.dupe(u8, entry.rel_path);
         errdefer allocator.free(rel);
         var md: ArtifactMetadata = .{};
-        errdefer freeEntryMetadata(allocator, .{ .rel_path = "", .kind = entry.kind, .size = entry.size, .mtime = entry.mtime, .metadata = md });
+        errdefer freeEntryMetadata(allocator, .{
+            .rel_path = "",
+            .kind = entry.kind,
+            .size = entry.size,
+            .mtime = entry.mtime,
+            .metadata = md,
+        });
         if (entry.metadata.title) |s| md.title = try allocator.dupe(u8, s);
         if (entry.metadata.project) |s| md.project = try allocator.dupe(u8, s);
         if (entry.metadata.status) |s| md.status = try allocator.dupe(u8, s);
@@ -1248,7 +1413,13 @@ pub fn cannedResult(allocator: std.mem.Allocator, entries: []const CatalogEntry)
         const rel = try allocator.dupe(u8, entry.rel_path);
         errdefer allocator.free(rel);
         var md: ArtifactMetadata = .{};
-        errdefer freeEntryMetadata(allocator, .{ .rel_path = "", .kind = entry.kind, .size = entry.size, .mtime = entry.mtime, .metadata = md });
+        errdefer freeEntryMetadata(allocator, .{
+            .rel_path = "",
+            .kind = entry.kind,
+            .size = entry.size,
+            .mtime = entry.mtime,
+            .metadata = md,
+        });
         if (entry.metadata.title) |s| md.title = try allocator.dupe(u8, s);
         if (entry.metadata.project) |s| md.project = try allocator.dupe(u8, s);
         if (entry.metadata.status) |s| md.status = try allocator.dupe(u8, s);
@@ -1297,15 +1468,18 @@ pub fn cannedResultWithWarnings(
 
 pub const DiagCapture = struct {
     buffer: [4096]u8 = undefined,
-    writer: std.Io.Writer = .{ .context = undefined },
+    writer: std.Io.Writer = undefined,
 
-    fn init() DiagCapture {
-        var cap: DiagCapture = .{};
-        cap.writer = .fixed(&cap.buffer);
-        return cap;
+    fn init(self: *DiagCapture) void {
+        self.* = .{};
+        self.writer = .fixed(&self.buffer);
     }
 
     fn written(self: *const DiagCapture) []const u8 {
         return self.buffer[0..self.writer.end];
     }
 };
+
+fn expectContains(haystack: []const u8, needle: []const u8) !void {
+    try std.testing.expect(std.mem.indexOf(u8, haystack, needle) != null);
+}

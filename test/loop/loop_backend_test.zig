@@ -20,46 +20,211 @@ const validatePolicy = subject.validatePolicy;
 test "Codex argv orders sandbox flags before resume and forwards options" {
     const allocator = std.testing.allocator;
     const extra = [_][]const u8{ "--experimental", "value" };
-    var first = try buildArgv(allocator, .{ .backend = .codex, .model = "o3", .extra_args = &extra }, "/loops/id", null, "prompt.md");
+    var first = try buildArgv(
+        allocator,
+        .{ .backend = .codex, .model = "o3", .extra_args = &extra },
+        "/loops/id",
+        null,
+        "prompt.md",
+    );
     defer first.deinit();
-    try expectArgv(&first, &.{ "codex", "exec", "-s", "workspace-write", "--add-dir", "/loops/id", "--model", "o3", "--experimental", "value", "--json", "-" });
+    try expectArgv(
+        &first,
+        &.{
+            "codex",
+            "exec",
+            "-s",
+            "workspace-write",
+            "--add-dir",
+            "/loops/id",
+            "--model",
+            "o3",
+            "--experimental",
+            "value",
+            "--json",
+            "-",
+        },
+    );
 
-    var resumed = try buildArgv(allocator, .{ .backend = .codex, .yolo = true, .extra_args = &extra }, "/loops/id", "sid", "prompt.md");
+    var resumed = try buildArgv(
+        allocator,
+        .{ .backend = .codex, .yolo = true, .extra_args = &extra },
+        "/loops/id",
+        "sid",
+        "prompt.md",
+    );
     defer resumed.deinit();
-    try expectArgv(&resumed, &.{ "codex", "exec", "--dangerously-bypass-approvals-and-sandbox", "--experimental", "value", "resume", "--json", "sid", "-" });
+    try expectArgv(
+        &resumed,
+        &.{
+            "codex",
+            "exec",
+            "--dangerously-bypass-approvals-and-sandbox",
+            "--experimental",
+            "value",
+            "resume",
+            "--json",
+            "sid",
+            "-",
+        },
+    );
 
-    const sandbox_override = [_][]const u8{ "-s", "danger-full-access", "--model_reasoning_effort", "high" };
-    var overridden = try buildArgv(allocator, .{ .backend = .codex, .extra_args = &sandbox_override }, "/loops/id", null, "prompt.md");
+    const sandbox_override = [_][]const u8{
+        "-s",
+        "danger-full-access",
+        "--model_reasoning_effort",
+        "high",
+    };
+    var overridden = try buildArgv(
+        allocator,
+        .{ .backend = .codex, .extra_args = &sandbox_override },
+        "/loops/id",
+        null,
+        "prompt.md",
+    );
     defer overridden.deinit();
-    try expectArgv(&overridden, &.{ "codex", "exec", "--add-dir", "/loops/id", "-s", "danger-full-access", "--model_reasoning_effort", "high", "--json", "-" });
+    try expectArgv(
+        &overridden,
+        &.{
+            "codex",
+            "exec",
+            "--add-dir",
+            "/loops/id",
+            "-s",
+            "danger-full-access",
+            "--model_reasoning_effort",
+            "high",
+            "--json",
+            "-",
+        },
+    );
 }
 
 test "Droid and Agy argv cover initial, resumed, and yolo modes" {
     const allocator = std.testing.allocator;
     const extra = [_][]const u8{"--extra"};
-    var droid = try buildArgv(allocator, .{ .backend = .droid, .model = "sonnet", .extra_args = &extra }, "/loops/id", "sid", "/loops/id/current_prompt.md");
+    var droid = try buildArgv(
+        allocator,
+        .{ .backend = .droid, .model = "sonnet", .extra_args = &extra },
+        "/loops/id",
+        "sid",
+        "/loops/id/current_prompt.md",
+    );
     defer droid.deinit();
-    try expectArgv(&droid, &.{ "droid", "exec", "--auto", "high", "-s", "sid", "-m", "sonnet", "--extra", "-o", "stream-json", "-f", "/loops/id/current_prompt.md" });
+    try expectArgv(
+        &droid,
+        &.{
+            "droid",
+            "exec",
+            "--auto",
+            "high",
+            "-s",
+            "sid",
+            "-m",
+            "sonnet",
+            "--extra",
+            "-o",
+            "stream-json",
+            "-f",
+            "/loops/id/current_prompt.md",
+        },
+    );
 
-    var droid_fresh = try buildArgv(allocator, .{ .backend = .droid }, "/loops/id", null, "/loops/id/current_prompt.md");
+    var droid_fresh = try buildArgv(
+        allocator,
+        .{ .backend = .droid },
+        "/loops/id",
+        null,
+        "/loops/id/current_prompt.md",
+    );
     defer droid_fresh.deinit();
-    try expectArgv(&droid_fresh, &.{ "droid", "exec", "--auto", "high", "-o", "stream-json", "-f", "/loops/id/current_prompt.md" });
+    try expectArgv(
+        &droid_fresh,
+        &.{
+            "droid",
+            "exec",
+            "--auto",
+            "high",
+            "-o",
+            "stream-json",
+            "-f",
+            "/loops/id/current_prompt.md",
+        },
+    );
 
-    var droid_yolo = try buildArgv(allocator, .{ .backend = .droid, .yolo = true }, "/loops/id", null, "/loops/id/current_prompt.md");
+    var droid_yolo = try buildArgv(
+        allocator,
+        .{ .backend = .droid, .yolo = true },
+        "/loops/id",
+        null,
+        "/loops/id/current_prompt.md",
+    );
     defer droid_yolo.deinit();
-    try expectArgv(&droid_yolo, &.{ "droid", "exec", "--skip-permissions-unsafe", "-o", "stream-json", "-f", "/loops/id/current_prompt.md" });
+    try expectArgv(
+        &droid_yolo,
+        &.{
+            "droid",
+            "exec",
+            "--skip-permissions-unsafe",
+            "-o",
+            "stream-json",
+            "-f",
+            "/loops/id/current_prompt.md",
+        },
+    );
 
-    var agy = try buildArgv(allocator, .{ .backend = .agy, .model = "gemini", .extra_args = &extra }, "/loops/id", "sid", "prompt.md");
+    var agy = try buildArgv(
+        allocator,
+        .{ .backend = .agy, .model = "gemini", .extra_args = &extra },
+        "/loops/id",
+        "sid",
+        "prompt.md",
+    );
     defer agy.deinit();
-    try expectArgv(&agy, &.{ "agy", "--mode", "auto", "--add-dir", "/loops/id", "--conversation", "sid", "--model", "gemini", "--extra", "--output-format", "stream-json" });
+    try expectArgv(
+        &agy,
+        &.{
+            "agy",
+            "--mode",
+            "auto",
+            "--add-dir",
+            "/loops/id",
+            "--conversation",
+            "sid",
+            "--model",
+            "gemini",
+            "--extra",
+            "--output-format",
+            "stream-json",
+        },
+    );
 
     var agy_fresh = try buildArgv(allocator, .{ .backend = .agy }, "/loops/id", null, "prompt.md");
     defer agy_fresh.deinit();
-    try expectArgv(&agy_fresh, &.{ "agy", "--mode", "auto", "--add-dir", "/loops/id", "--output-format", "stream-json" });
+    try expectArgv(
+        &agy_fresh,
+        &.{ "agy", "--mode", "auto", "--add-dir", "/loops/id", "--output-format", "stream-json" },
+    );
 
-    var agy_yolo = try buildArgv(allocator, .{ .backend = .agy, .yolo = true }, "/loops/id", null, "prompt.md");
+    var agy_yolo = try buildArgv(
+        allocator,
+        .{ .backend = .agy, .yolo = true },
+        "/loops/id",
+        null,
+        "prompt.md",
+    );
     defer agy_yolo.deinit();
-    try expectArgv(&agy_yolo, &.{ "agy", "--dangerously-skip-permissions", "--add-dir", "/loops/id", "--output-format", "stream-json" });
+    try expectArgv(
+        &agy_yolo,
+        &.{
+            "agy",
+            "--dangerously-skip-permissions",
+            "--add-dir",
+            "/loops/id",
+            "--output-format",
+            "stream-json",
+        },
+    );
 }
 
 test "environment builder clones parent and prepends binary directory" {
@@ -69,10 +234,19 @@ test "environment builder clones parent and prepends binary directory" {
     try parent.put("PATH", "/usr/bin:/bin");
     try parent.put("KEEP_ME", "present");
 
-    var child = try buildChildEnvironmentWithBinaryDir(allocator, &parent, "loop-123", "/opt/matcha/bin");
+    var child = try buildChildEnvironmentWithBinaryDir(
+        allocator,
+        &parent,
+        "loop-123",
+        "/opt/matcha/bin",
+    );
     defer child.deinit();
     const separator: u8 = if (@import("builtin").os.tag == .windows) ';' else ':';
-    const expected_path = try std.mem.concat(allocator, u8, &.{ "/opt/matcha/bin", &.{separator}, "/usr/bin:/bin" });
+    const expected_path = try std.mem.concat(
+        allocator,
+        u8,
+        &.{ "/opt/matcha/bin", &.{separator}, "/usr/bin:/bin" },
+    );
     defer allocator.free(expected_path);
     try std.testing.expectEqualStrings("loop-123", child.map.get("MATCHA_LOOP_ID").?);
     try std.testing.expectEqualStrings(expected_path, child.map.get("PATH").?);
@@ -87,14 +261,38 @@ test "configured child environment preserves override and prefix order" {
     defer parent.deinit();
     try parent.put("PATH", "/ambient");
     try parent.put("UNRELATED", "ambient-value");
-    var child = try buildChildEnvironmentWithSettings(a, &parent, "current-id", "/matcha", &.{ .{ .key = "PATH", .value = "/literal" }, .{ .key = "JAVA_HOME", .value = "/jdk" } }, &.{ "/first", "/second" });
+    var child = try buildChildEnvironmentWithSettings(
+        a,
+        &parent,
+        "current-id",
+        "/matcha",
+        &.{ .{ .key = "PATH", .value = "/literal" }, .{ .key = "JAVA_HOME", .value = "/jdk" } },
+        &.{ "/first", "/second" },
+    );
     defer child.deinit();
     try std.testing.expectEqualStrings("/matcha:/first:/second:/literal", child.map.get("PATH").?);
     try std.testing.expectEqualStrings("/jdk", child.map.get("JAVA_HOME").?);
     try std.testing.expectEqualStrings("ambient-value", child.map.get("UNRELATED").?);
     try std.testing.expectEqualStrings("/ambient", parent.get("PATH").?);
-    try std.testing.expectError(error.InvalidEnvironmentKey, buildChildEnvironmentWithSettings(a, &parent, "current-id", "/matcha", &.{.{ .key = "MATCHA_LOOP_ID", .value = "wrong" }}, &.{}));
-    var empty = try buildChildEnvironmentWithSettings(a, &parent, "current-id", "/matcha", &.{.{ .key = "PATH", .value = "" }}, &.{});
+    try std.testing.expectError(
+        error.InvalidEnvironmentKey,
+        buildChildEnvironmentWithSettings(
+            a,
+            &parent,
+            "current-id",
+            "/matcha",
+            &.{.{ .key = "MATCHA_LOOP_ID", .value = "wrong" }},
+            &.{},
+        ),
+    );
+    var empty = try buildChildEnvironmentWithSettings(
+        a,
+        &parent,
+        "current-id",
+        "/matcha",
+        &.{.{ .key = "PATH", .value = "" }},
+        &.{},
+    );
     defer empty.deinit();
     try std.testing.expectEqualStrings("/matcha", empty.map.get("PATH").?);
 }
@@ -102,7 +300,13 @@ test "configured child environment preserves override and prefix order" {
 test "reasoning efforts reach each backend and resumed codex turns" {
     const a = std.testing.allocator;
     for ([_]BackendKind{ .codex, .droid, .agy }) |kind| {
-        var argv = try buildArgv(a, .{ .backend = kind, .reasoning_effort = "high" }, "/loops/id", null, "prompt.md");
+        var argv = try buildArgv(
+            a,
+            .{ .backend = kind, .reasoning_effort = "high" },
+            "/loops/id",
+            null,
+            "prompt.md",
+        );
         defer argv.deinit();
         const flag: []const u8 = switch (kind) {
             .codex => "model_reasoning_effort=\"high\"",
@@ -116,7 +320,13 @@ test "reasoning efforts reach each backend and resumed codex turns" {
         };
         try std.testing.expect(found);
     }
-    var resumed = try buildArgv(a, .{ .backend = .codex, .reasoning_effort = "xhigh" }, "/loops/id", "saved-session", "prompt.md");
+    var resumed = try buildArgv(
+        a,
+        .{ .backend = .codex, .reasoning_effort = "xhigh" },
+        "/loops/id",
+        "saved-session",
+        "prompt.md",
+    );
     defer resumed.deinit();
     var resume_effort_found = false;
     for (resumed.items) |item| if (std.mem.eql(u8, item, "model_reasoning_effort=\"xhigh\"")) {
@@ -124,8 +334,30 @@ test "reasoning efforts reach each backend and resumed codex turns" {
         break;
     };
     try std.testing.expect(resume_effort_found);
-    try std.testing.expectError(error.UnsupportedReasoningEffort, buildArgv(a, .{ .backend = .codex, .reasoning_effort = "none" }, "/loops/id", null, "prompt.md"));
-    try std.testing.expectError(error.ConflictingNativeReasoning, buildArgv(a, .{ .backend = .codex, .reasoning_effort = "high", .extra_args = &.{ "-c", "model_reasoning_effort=\"low\"" } }, "/loops/id", null, "prompt.md"));
+    try std.testing.expectError(
+        error.UnsupportedReasoningEffort,
+        buildArgv(
+            a,
+            .{ .backend = .codex, .reasoning_effort = "none" },
+            "/loops/id",
+            null,
+            "prompt.md",
+        ),
+    );
+    try std.testing.expectError(
+        error.ConflictingNativeReasoning,
+        buildArgv(
+            a,
+            .{
+                .backend = .codex,
+                .reasoning_effort = "high",
+                .extra_args = &.{ "-c", "model_reasoning_effort=\"low\"" },
+            },
+            "/loops/id",
+            null,
+            "prompt.md",
+        ),
+    );
 }
 
 test "native resume command uses backend attach syntax" {
@@ -177,7 +409,7 @@ test "real runner streams events, captures early session, stdin, stderr, and exi
     defer if (callbacks.session_id) |id| allocator.free(id);
     var runner_impl: RealBackendRunner = .{};
     var pair = try loop_log.open(allocator, std.testing.io, absolute_loop_dir, "loop-1");
-    defer pair.deinit(std.testing.io);
+    defer pair.deinit(std.testing.allocator, std.testing.io);
     const request = TurnRequest{
         .allocator = allocator,
         .io = std.testing.io,
@@ -204,21 +436,42 @@ test "real runner streams events, captures early session, stdin, stderr, and exi
     try std.testing.expectEqual(@as(i32, 7), result.exit_code);
     try std.testing.expect(!result.was_interrupted);
     try std.testing.expectEqualStrings("sid-early", callbacks.session_id.?);
-    try std.testing.expect(callbacks.child_started and callbacks.child_cleared and callbacks.session_arrived_while_running);
+    try std.testing.expect(
+        callbacks.child_started and callbacks.child_cleared and
+            callbacks.session_arrived_while_running,
+    );
     try std.testing.expectEqualStrings("answer", result.last_assistant_text.?);
     try std.testing.expectEqual(@as(u64, 6), result.tokens_used);
     try std.testing.expect(events.session_count == 1 and events.assistant_count == 1);
     try std.testing.expect(result.stderr_tail.len <= stderr_tail_capacity);
     try std.testing.expect(std.mem.endsWith(u8, result.stderr_tail, "-stderr-tail-marker\n"));
-    const log_path = try std.fmt.allocPrint(allocator, "{s}/{s}.log", .{ absolute_loop_dir, pair.invocation_id });
+    const log_path = try std.fmt.allocPrint(
+        allocator,
+        "{s}/{s}.log",
+        .{ absolute_loop_dir, pair.invocation_id },
+    );
     defer allocator.free(log_path);
-    const readable = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, log_path, allocator, .unlimited);
+    const readable = try std.Io.Dir.cwd().readFileAlloc(
+        std.testing.io,
+        log_path,
+        allocator,
+        .unlimited,
+    );
     defer allocator.free(readable);
     try std.testing.expect(std.mem.indexOf(u8, readable, "assistant: answer") != null);
     try std.testing.expect(std.mem.indexOf(u8, readable, "-stderr-tail-marker") != null);
-    const jsonl_path = try std.fmt.allocPrint(allocator, "{s}/{s}.jsonl", .{ absolute_loop_dir, pair.invocation_id });
+    const jsonl_path = try std.fmt.allocPrint(
+        allocator,
+        "{s}/{s}.jsonl",
+        .{ absolute_loop_dir, pair.invocation_id },
+    );
     defer allocator.free(jsonl_path);
-    const jsonl = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, jsonl_path, allocator, .unlimited);
+    const jsonl = try std.Io.Dir.cwd().readFileAlloc(
+        std.testing.io,
+        jsonl_path,
+        allocator,
+        .unlimited,
+    );
     defer allocator.free(jsonl);
     var stdout_bytes: std.ArrayList(u8) = .empty;
     defer stdout_bytes.deinit(allocator);
@@ -231,22 +484,43 @@ test "real runner streams events, captures early session, stdin, stderr, and exi
         const value = parsed.value;
         if (!std.mem.eql(u8, value.object.get("kind").?.string, "raw")) continue;
         const encoded = value.object.get("payload").?.string;
-        const decoded = try allocator.alloc(u8, try std.base64.standard.Decoder.calcSizeForSlice(encoded));
+        const decoded = try allocator.alloc(
+            u8,
+            try std.base64.standard.Decoder.calcSizeForSlice(encoded),
+        );
         defer allocator.free(decoded);
         try std.base64.standard.Decoder.decode(decoded, encoded);
-        const target = if (std.mem.eql(u8, value.object.get("stream").?.string, "stdout")) &stdout_bytes else &stderr_bytes;
+        const target = if (std.mem.eql(
+            u8,
+            value.object.get("stream").?.string,
+            "stdout",
+        )) &stdout_bytes else &stderr_bytes;
         try target.appendSlice(allocator, decoded);
         try std.testing.expectEqual(@as(i64, 1), value.object.get("attempt").?.integer);
     }
-    try std.testing.expect(std.mem.startsWith(u8, stdout_bytes.items, "{\"type\":\"thread.started\""));
+    try std.testing.expect(
+        std.mem.startsWith(u8, stdout_bytes.items, "{\"type\":\"thread.started\""),
+    );
     const stdout_padding: [9000]u8 = @splat('x');
     try std.testing.expect(std.mem.endsWith(u8, stdout_bytes.items, "begin-" ++ &stdout_padding));
-    try std.testing.expectEqual(@as(usize, 9000 + "-stderr-tail-marker\n".len), stderr_bytes.items.len);
+    try std.testing.expectEqual(
+        @as(usize, 9000 + "-stderr-tail-marker\n".len),
+        stderr_bytes.items.len,
+    );
     const stderr_padding: [9000]u8 = @splat('y');
     try std.testing.expect(std.mem.startsWith(u8, stderr_bytes.items, &stderr_padding));
-    const prompt_path = try std.fmt.allocPrint(allocator, "{s}/current_prompt.md", .{absolute_loop_dir});
+    const prompt_path = try std.fmt.allocPrint(
+        allocator,
+        "{s}/current_prompt.md",
+        .{absolute_loop_dir},
+    );
     defer allocator.free(prompt_path);
-    const saved_prompt = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, prompt_path, allocator, .limited(20000));
+    const saved_prompt = try std.Io.Dir.cwd().readFileAlloc(
+        std.testing.io,
+        prompt_path,
+        allocator,
+        .limited(20000),
+    );
     defer allocator.free(saved_prompt);
     try std.testing.expect(saved_prompt.len == 12000);
 
@@ -288,8 +562,14 @@ test "audit stream failure kills child before blocked stdin and stderr joins" {
     @memset(prompt, 'p');
     for ([_]loop_log.Pair.FaultPhase{ .stdout_write, .stderr_write }) |phase| {
         var fault = Fault{ .phase = phase };
-        var pair = try loop_log.openWithFault(allocator, std.testing.io, loop_dir, "stream-fault", .{ .context = &fault, .check = Fault.check });
-        defer pair.deinit(std.testing.io);
+        var pair = try loop_log.openWithFault(
+            allocator,
+            std.testing.io,
+            loop_dir,
+            "stream-fault",
+            .{ .context = &fault, .check = Fault.check },
+        );
+        defer pair.deinit(std.testing.allocator, std.testing.io);
         const script = if (phase == .stdout_write)
             "i=0; while [ $i -lt 100000 ]; do printf x; i=$((i+1)); done; cat >/dev/null"
         else
@@ -342,17 +622,37 @@ test "real runner diagnoses a missing backend executable" {
 
 test "custom executable changes only argv zero for every adapter and session form" {
     const a = std.testing.allocator;
-    const bins = [_][]const u8{ "custom-wrapper", "./relative-wrapper", "/tmp/path with spaces/agent" };
+    const bins = [_][]const u8{
+        "custom-wrapper",
+        "./relative-wrapper",
+        "/tmp/path with spaces/agent",
+    };
     for ([_]BackendKind{ .codex, .droid, .agy }) |backend| {
         for ([_]?[]const u8{ null, "saved-session" }) |session| {
-            var standard = try buildArgv(a, .{ .backend = backend }, "/loops/id", session, "/loops/id/prompt.md");
+            var standard = try buildArgv(
+                a,
+                .{ .backend = backend },
+                "/loops/id",
+                session,
+                "/loops/id/prompt.md",
+            );
             defer standard.deinit();
             for (bins) |bin| {
-                var custom = try buildArgv(a, .{ .backend = backend, .backend_bin = bin }, "/loops/id", session, "/loops/id/prompt.md");
+                var custom = try buildArgv(
+                    a,
+                    .{ .backend = backend, .backend_bin = bin },
+                    "/loops/id",
+                    session,
+                    "/loops/id/prompt.md",
+                );
                 defer custom.deinit();
                 try std.testing.expectEqualStrings(bin, custom.items[0]);
                 try std.testing.expectEqual(standard.items.len, custom.items.len);
-                for (standard.items[1..], custom.items[1..]) |expected, actual| try std.testing.expectEqualStrings(expected, actual);
+                for (standard.items[1..], custom.items[1..]) |expected, actual|
+                    try std.testing.expectEqualStrings(
+                        expected,
+                        actual,
+                    );
             }
         }
     }
@@ -360,12 +660,20 @@ test "custom executable changes only argv zero for every adapter and session for
 
 test "native attach quotes executable and session as single literal shell words" {
     const a = std.testing.allocator;
-    const command = try formatNativeResumeCommand(a, .codex, "/tmp/agent's $(literal)", "session; echo unsafe");
+    const command = try formatNativeResumeCommand(
+        a,
+        .codex,
+        "/tmp/agent's $(literal)",
+        "session; echo unsafe",
+    );
     defer a.free(command);
-    try std.testing.expectEqualStrings("'/tmp/agent'\\''s $(literal)' resume 'session; echo unsafe'", command);
+    try std.testing.expectEqualStrings(
+        "'/tmp/agent'\\''s $(literal)' resume 'session; echo unsafe'",
+        command,
+    );
 }
 
-test "custom wrapper launches literally through effective child PATH and reports permission errors" {
+test "custom wrapper launches through effective child PATH and reports permission errors" {
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -378,12 +686,14 @@ test "custom wrapper launches literally through effective child PATH and reports
     {
         const file = try tmp.dir.createFile(io, filename, .{ .permissions = .executable_file });
         defer file.close(io);
-        try file.writeStreamingAll(io,
-            \\#!/bin/sh
-            \\cat >/dev/null
-            \\printf '%s\n' "$0" "$@" > "$RECORD_PATH"
-            \\printf '{"type":"item.completed","item":{"type":"agent_message","text":"custom wrapper ran"}}\n'
-            \\printf '{"type":"turn.completed"}\n'
+        try file.writeStreamingAll(
+            io,
+            "#!/bin/sh\n" ++
+                "cat >/dev/null\n" ++
+                "printf '%s\\n' \"$0\" \"$@\" > \"$RECORD_PATH\"\n" ++
+                "printf '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\"," ++
+                "\"text\":\"custom wrapper ran\"}}\\n'\n" ++
+                "printf '{\"type\":\"turn.completed\"}\\n'",
         );
     }
     const binary = try std.fs.path.join(a, &.{ dir, filename });
@@ -399,9 +709,27 @@ test "custom wrapper launches literally through effective child PATH and reports
     var diag: std.Io.Writer.Allocating = .init(a);
     defer diag.deinit();
     for ([_][]const u8{ filename, binary }) |selection| {
-        var argv = try buildArgv(a, .{ .backend = .codex, .backend_bin = selection }, dir, null, "prompt.md");
+        var argv = try buildArgv(
+            a,
+            .{ .backend = .codex, .backend_bin = selection },
+            dir,
+            null,
+            "prompt.md",
+        );
         defer argv.deinit();
-        var result = try executeTurn(.{ .allocator = a, .io = io, .backend = .codex, .argv = argv.items, .environ_map = &env, .loop_id = "fixture", .loop_dir = dir, .prompt = "literal prompt", .diagnostics = &diag.writer });
+        var result = try executeTurn(
+            .{
+                .allocator = a,
+                .io = io,
+                .backend = .codex,
+                .argv = argv.items,
+                .environ_map = &env,
+                .loop_id = "fixture",
+                .loop_dir = dir,
+                .prompt = "literal prompt",
+                .diagnostics = &diag.writer,
+            },
+        );
         defer result.deinit();
         try std.testing.expectEqual(@as(i32, 0), result.exit_code);
         try std.testing.expectEqualStrings("custom wrapper ran", result.last_assistant_text.?);
@@ -414,9 +742,26 @@ test "custom wrapper launches literally through effective child PATH and reports
     const saved_cwd = try std.fs.path.join(a, &.{ dir, "saved-cwd" });
     defer a.free(saved_cwd);
     try env.put("PATH", "..:/bin:/usr/bin");
-    var relative_argv = try buildArgv(a, .{ .backend = .codex, .backend_bin = filename }, dir, "saved-session", "prompt.md");
+    var relative_argv = try buildArgv(
+        a,
+        .{ .backend = .codex, .backend_bin = filename },
+        dir,
+        "saved-session",
+        "prompt.md",
+    );
     defer relative_argv.deinit();
-    const relative_request: TurnRequest = .{ .allocator = a, .io = io, .backend = .codex, .argv = relative_argv.items, .environ_map = &env, .loop_id = "fixture", .loop_dir = dir, .prompt = "resumed prompt", .cwd = .{ .path = saved_cwd }, .diagnostics = &diag.writer };
+    const relative_request: TurnRequest = .{
+        .allocator = a,
+        .io = io,
+        .backend = .codex,
+        .argv = relative_argv.items,
+        .environ_map = &env,
+        .loop_id = "fixture",
+        .loop_dir = dir,
+        .prompt = "resumed prompt",
+        .cwd = .{ .path = saved_cwd },
+        .diagnostics = &diag.writer,
+    };
     var relative_result = try executeTurn(relative_request);
     defer relative_result.deinit();
     try std.testing.expectEqual(@as(i32, 0), relative_result.exit_code);
@@ -425,18 +770,50 @@ test "custom wrapper launches literally through effective child PATH and reports
     const relative_prefix = try std.fmt.allocPrint(a, "../{s}\n", .{filename});
     defer a.free(relative_prefix);
     try std.testing.expect(std.mem.startsWith(u8, relative_record, relative_prefix));
-    try std.testing.expect(std.mem.indexOf(u8, relative_record, "\nresume\n--json\nsaved-session\n") != null);
+    try std.testing.expect(
+        std.mem.indexOf(u8, relative_record, "\nresume\n--json\nsaved-session\n") != null,
+    );
     try env.put("PATH", "/bin:/usr/bin");
     try std.testing.expectError(error.BackendNotFound, executeTurn(relative_request));
     try tmp.dir.writeFile(io, .{ .sub_path = "not executable", .data = "#!/bin/sh\nexit 0\n" });
     const denied = try std.fs.path.join(a, &.{ dir, "not executable" });
     defer a.free(denied);
     const denied_argv = [_][]const u8{denied};
-    try std.testing.expectError(error.AccessDenied, executeTurn(.{ .allocator = a, .io = io, .backend = .codex, .argv = &denied_argv, .environ_map = &env, .loop_id = "fixture", .loop_dir = dir, .prompt = "prompt", .diagnostics = &diag.writer }));
+    try std.testing.expectError(
+        error.AccessDenied,
+        executeTurn(
+            .{
+                .allocator = a,
+                .io = io,
+                .backend = .codex,
+                .argv = &denied_argv,
+                .environ_map = &env,
+                .loop_id = "fixture",
+                .loop_dir = dir,
+                .prompt = "prompt",
+                .diagnostics = &diag.writer,
+            },
+        ),
+    );
     try std.testing.expect(std.mem.indexOf(u8, diag.written(), denied) != null);
     try env.put("PATH", dir);
     const missing_argv = [_][]const u8{"sh"};
-    try std.testing.expectError(error.BackendNotFound, executeTurn(.{ .allocator = a, .io = io, .backend = .codex, .argv = &missing_argv, .environ_map = &env, .loop_id = "fixture", .loop_dir = dir, .prompt = "prompt", .diagnostics = &diag.writer }));
+    try std.testing.expectError(
+        error.BackendNotFound,
+        executeTurn(
+            .{
+                .allocator = a,
+                .io = io,
+                .backend = .codex,
+                .argv = &missing_argv,
+                .environ_map = &env,
+                .loop_id = "fixture",
+                .loop_dir = dir,
+                .prompt = "prompt",
+                .diagnostics = &diag.writer,
+            },
+        ),
+    );
 }
 
 test "preflight checks selected executable without running it" {
@@ -448,7 +825,11 @@ test "preflight checks selected executable without running it" {
     defer a.free(cwd);
     const root = try std.fs.path.resolve(a, &.{ cwd, ".zig-cache/tmp", &tmp.sub_path });
     defer a.free(root);
-    const file = try tmp.dir.createFile(io, "verifier wrapper", .{ .permissions = .executable_file });
+    const file = try tmp.dir.createFile(
+        io,
+        "verifier wrapper",
+        .{ .permissions = .executable_file },
+    );
     try file.writeStreamingAll(io, "#!/bin/sh\ntouch should-not-run\n");
     file.close(io);
     var env = std.process.Environ.Map.init(a);
@@ -457,7 +838,14 @@ test "preflight checks selected executable without running it" {
     var diagnostics: std.Io.Writer.Allocating = .init(a);
     defer diagnostics.deinit();
     var real: RealBackendRunner = .{};
-    var request: PreflightRequest = .{ .allocator = a, .io = io, .config = .{ .backend = .codex, .backend_bin = "verifier wrapper" }, .environ_map = &env, .cwd = root, .diagnostics = &diagnostics.writer };
+    var request: PreflightRequest = .{
+        .allocator = a,
+        .io = io,
+        .config = .{ .backend = .codex, .backend_bin = "verifier wrapper" },
+        .environ_map = &env,
+        .cwd = root,
+        .diagnostics = &diagnostics.writer,
+    };
     try real.runner().preflight(request);
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "should-not-run", .{}));
     request.config.backend_bin = "missing verifier";
@@ -470,27 +858,44 @@ test "preflight checks selected executable without running it" {
 
 test "sandbox capability table covers initial and resumed argv without approval bypass" {
     const a = std.testing.allocator;
-    const policies = [_]options.SandboxPolicy{ .@"read-only", .@"workspace-write", .@"danger-full-access", .@"backend-default" };
+    const policies = [_]options.SandboxPolicy{
+        .@"read-only",
+        .@"workspace-write",
+        .@"danger-full-access",
+        .@"backend-default",
+    };
     for ([_]BackendKind{ .codex, .droid, .agy }) |kind| {
         for (policies) |policy| {
             for ([_]?[]const u8{ null, "saved-session" }) |session| {
                 const config: BackendOptions = .{ .backend = kind, .sandbox = policy };
                 if (policy == .@"read-only") {
-                    try std.testing.expectError(error.ReadOnlyPreventsCallbacks, buildArgv(a, config, "/loop/store", session, "prompt.md"));
+                    try std.testing.expectError(
+                        error.ReadOnlyPreventsCallbacks,
+                        buildArgv(a, config, "/loop/store", session, "prompt.md"),
+                    );
                 } else if (kind != .codex and policy != .@"backend-default") {
-                    try std.testing.expectError(error.UnsupportedSandboxPolicy, buildArgv(a, config, "/loop/store", session, "prompt.md"));
+                    try std.testing.expectError(
+                        error.UnsupportedSandboxPolicy,
+                        buildArgv(a, config, "/loop/store", session, "prompt.md"),
+                    );
                 } else {
                     var argv = try buildArgv(a, config, "/loop/store", session, "prompt.md");
                     defer argv.deinit();
                     for (argv.items) |arg| {
-                        try std.testing.expect(!std.mem.eql(u8, arg, "--dangerously-bypass-approvals-and-sandbox"));
+                        try std.testing.expect(
+                            !std.mem.eql(u8, arg, "--dangerously-bypass-approvals-and-sandbox"),
+                        );
                         try std.testing.expect(!std.mem.eql(u8, arg, "--skip-permissions-unsafe"));
-                        try std.testing.expect(!std.mem.eql(u8, arg, "--dangerously-skip-permissions"));
+                        try std.testing.expect(
+                            !std.mem.eql(u8, arg, "--dangerously-skip-permissions"),
+                        );
                         try std.testing.expect(!std.mem.eql(u8, arg, "--auto"));
                         try std.testing.expect(!std.mem.eql(u8, arg, "--mode"));
                     }
                     if (policy == .@"backend-default") {
-                        for (argv.items) |arg| try std.testing.expect(!std.mem.eql(u8, arg, "--sandbox"));
+                        for (argv.items) |arg| try std.testing.expect(
+                            !std.mem.eql(u8, arg, "--sandbox"),
+                        );
                     } else {
                         try std.testing.expectEqualStrings("--sandbox", argv.items[2]);
                         try std.testing.expectEqualStrings(@tagName(policy), argv.items[3]);
@@ -526,28 +931,112 @@ test "structured permission choices reject known native conflicts and preserve u
         .{ .kind = .agy, .args = &.{"--dangerously-skip-permissions"} },
     };
     for (cases) |case| {
-        try std.testing.expectError(error.ConflictingNativePolicy, validatePolicy(.{ .backend = case.kind, .sandbox = .@"backend-default", .extra_args = case.args }, null));
-        try std.testing.expectError(error.ConflictingNativePolicy, validatePolicy(.{ .backend = case.kind, .yolo = true, .extra_args = case.args }, null));
+        try std.testing.expectError(
+            error.ConflictingNativePolicy,
+            validatePolicy(
+                .{ .backend = case.kind, .sandbox = .@"backend-default", .extra_args = case.args },
+                null,
+            ),
+        );
+        try std.testing.expectError(
+            error.ConflictingNativePolicy,
+            validatePolicy(.{ .backend = case.kind, .yolo = true, .extra_args = case.args }, null),
+        );
         try validatePolicy(.{ .backend = case.kind, .extra_args = case.args }, null);
     }
-    try std.testing.expectError(error.ConflictingPolicy, validatePolicy(.{ .backend = .codex, .yolo = true, .sandbox = .@"workspace-write" }, null));
-    var safe = try buildArgv(a, .{ .backend = .codex, .sandbox = .@"workspace-write", .extra_args = &.{ "-c", "model_reasoning_effort=\"high\"" } }, "/loop", null, "prompt");
+    try std.testing.expectError(
+        error.ConflictingPolicy,
+        validatePolicy(.{ .backend = .codex, .yolo = true, .sandbox = .@"workspace-write" }, null),
+    );
+    var safe = try buildArgv(
+        a,
+        .{
+            .backend = .codex,
+            .sandbox = .@"workspace-write",
+            .extra_args = &.{ "-c", "model_reasoning_effort=\"high\"" },
+        },
+        "/loop",
+        null,
+        "prompt",
+    );
     defer safe.deinit();
     var diagnostic: std.Io.Writer.Allocating = .init(a);
     defer diagnostic.deinit();
-    try std.testing.expectError(error.ReadOnlyPreventsCallbacks, validatePolicy(.{ .backend = .codex, .sandbox = .@"read-only" }, &diagnostic.writer));
+    try std.testing.expectError(
+        error.ReadOnlyPreventsCallbacks,
+        validatePolicy(.{ .backend = .codex, .sandbox = .@"read-only" }, &diagnostic.writer),
+    );
     try std.testing.expect(std.mem.indexOf(u8, diagnostic.written(), "callbacks") != null);
-    try std.testing.expectError(error.UnsupportedSandboxPolicy, validatePolicy(.{ .backend = .droid, .sandbox = .@"danger-full-access" }, &diagnostic.writer));
-    try std.testing.expect(std.mem.indexOf(u8, diagnostic.written(), "Supported sandbox choices: backend-default") != null);
+    try std.testing.expectError(
+        error.UnsupportedSandboxPolicy,
+        validatePolicy(
+            .{ .backend = .droid, .sandbox = .@"danger-full-access" },
+            &diagnostic.writer,
+        ),
+    );
+    try std.testing.expect(
+        std.mem.indexOf(
+            u8,
+            diagnostic.written(),
+            "Supported sandbox choices: backend-default",
+        ) != null,
+    );
 }
 
 test "legacy yolo passthrough remains unchanged until an explicit policy override" {
     const a = std.testing.allocator;
-    var legacy = try buildArgv(a, .{ .backend = .codex, .yolo = true, .legacy_policy_passthrough = true, .extra_args = &.{ "-s", "workspace-write" } }, "/loop", "saved", "prompt");
+    var legacy = try buildArgv(
+        a,
+        .{
+            .backend = .codex,
+            .yolo = true,
+            .legacy_policy_passthrough = true,
+            .extra_args = &.{ "-s", "workspace-write" },
+        },
+        "/loop",
+        "saved",
+        "prompt",
+    );
     defer legacy.deinit();
-    try expectArgv(&legacy, &.{ "codex", "exec", "--dangerously-bypass-approvals-and-sandbox", "-s", "workspace-write", "resume", "--json", "saved", "-" });
-    try std.testing.expectError(error.ConflictingNativePolicy, buildArgv(a, .{ .backend = .codex, .yolo = true, .extra_args = &.{ "-s", "workspace-write" } }, "/loop", "saved", "prompt"));
-    try std.testing.expectError(error.ConflictingNativePolicy, buildArgv(a, .{ .backend = .codex, .sandbox = .@"workspace-write", .legacy_policy_passthrough = true, .extra_args = &.{ "-s", "workspace-write" } }, "/loop", "saved", "prompt"));
+    try expectArgv(
+        &legacy,
+        &.{
+            "codex",
+            "exec",
+            "--dangerously-bypass-approvals-and-sandbox",
+            "-s",
+            "workspace-write",
+            "resume",
+            "--json",
+            "saved",
+            "-",
+        },
+    );
+    try std.testing.expectError(
+        error.ConflictingNativePolicy,
+        buildArgv(
+            a,
+            .{ .backend = .codex, .yolo = true, .extra_args = &.{ "-s", "workspace-write" } },
+            "/loop",
+            "saved",
+            "prompt",
+        ),
+    );
+    try std.testing.expectError(
+        error.ConflictingNativePolicy,
+        buildArgv(
+            a,
+            .{
+                .backend = .codex,
+                .sandbox = .@"workspace-write",
+                .legacy_policy_passthrough = true,
+                .extra_args = &.{ "-s", "workspace-write" },
+            },
+            "/loop",
+            "saved",
+            "prompt",
+        ),
+    );
 }
 
 pub const RunnerEventCapture = struct {

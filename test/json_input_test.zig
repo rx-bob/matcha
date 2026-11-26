@@ -9,10 +9,17 @@ test "reads JSON and extracts title" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const input_path = try std.fmt.allocPrint(allocator, "{s}/plan.json", .{tmp.dir.path.?});
+    const input_path = try std.fmt.allocPrint(
+        allocator,
+        ".zig-cache/tmp/{s}/plan.json",
+        .{tmp.sub_path},
+    );
     defer allocator.free(input_path);
 
-    try tmp.dir.writeFile("plan.json", "{\"title\":\"Input Fixture\",\"extra\":true}\n");
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "plan.json",
+        .data = "{\"title\":\"Input Fixture\",\"extra\":true}\n",
+    });
 
     var parsed = try readJsonDocument(std.testing.io, allocator, input_path);
     defer parsed.deinit(allocator);
@@ -28,10 +35,17 @@ test "reads map JSON and extracts title" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const input_path = try std.fmt.allocPrint(allocator, "{s}/map.json", .{tmp.dir.path.?});
+    const input_path = try std.fmt.allocPrint(
+        allocator,
+        ".zig-cache/tmp/{s}/map.json",
+        .{tmp.sub_path},
+    );
     defer allocator.free(input_path);
 
-    try tmp.dir.writeFile("map.json", "{\"title\":\"Map Fixture\",\"elements\":[]}\n");
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "map.json",
+        .data = "{\"title\":\"Map Fixture\",\"elements\":[]}\n",
+    });
 
     var parsed = try readJsonDocument(std.testing.io, allocator, input_path);
     defer parsed.deinit(allocator);
@@ -47,10 +61,14 @@ test "returns error for malformed JSON" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const input_path = try std.fmt.allocPrint(allocator, "{s}/bad.json", .{tmp.dir.path.?});
+    const input_path = try std.fmt.allocPrint(
+        allocator,
+        ".zig-cache/tmp/{s}/bad.json",
+        .{tmp.sub_path},
+    );
     defer allocator.free(input_path);
 
-    try tmp.dir.writeFile("bad.json", "not json");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "bad.json", .data = "not json" });
 
     try std.testing.expectError(
         DocumentParseError.InvalidJson,

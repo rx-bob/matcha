@@ -5,18 +5,27 @@ test {
     _ = @import("etiquette/etiquette_hooks_test.zig");
     _ = @import("etiquette/etiquette_install_test.zig");
     _ = @import("etiquette/etiquette_test.zig");
+    _ = @import("json_input_test.zig");
     _ = @import("loop/loop_backend_test.zig");
     _ = @import("loop/loop_config_test.zig");
     _ = @import("loop/loop_log_test.zig");
     _ = @import("loop/loop_models_test.zig");
     _ = @import("loop/loop_options_test.zig");
+    _ = @import("loop/loop_prompts_test.zig");
+    _ = @import("loop/loop_test.zig");
     _ = @import("loop/loop_store_test.zig");
     _ = @import("loop/loop_stream_test.zig");
     _ = @import("loop/loop_summary_test.zig");
     _ = @import("module_root_test.zig");
     _ = @import("path_test.zig");
+    _ = @import("plan_read_test.zig");
     _ = @import("root_test.zig");
+    _ = @import("render/render_html_test.zig");
     _ = @import("render/render_toon_test.zig");
     _ = @import("serve/scan_ownership_test.zig");
+    _ = @import("serve/serve_catalog_test.zig");
+    _ = @import("serve/serve_integration_test.zig");
+    _ = @import("serve/serve_test.zig");
+    _ = @import("serve/serve_options_test.zig");
     _ = @import("serve/serve_routes_test.zig");
 }

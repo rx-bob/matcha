@@ -120,6 +120,8 @@ pub const themes = [_]ThemeAsset{
 };
 
 pub fn assetByName(name: []const u8) ?TextAsset {
+    std.debug.assert(name.len <= std.math.maxInt(u32));
+    std.debug.assert(required_assets.len > 0);
     for (required_assets) |asset| {
         if (std.mem.eql(u8, asset.name, name)) {
             return asset;
@@ -130,6 +132,8 @@ pub fn assetByName(name: []const u8) ?TextAsset {
 }
 
 pub fn themeByName(name: []const u8) ?ThemeAsset {
+    std.debug.assert(name.len <= std.math.maxInt(u32));
+    std.debug.assert(themes.len > 0);
     for (themes) |theme_asset| {
         if (std.mem.eql(u8, theme_asset.name, name)) {
             return theme_asset;
@@ -140,6 +144,8 @@ pub fn themeByName(name: []const u8) ?ThemeAsset {
 }
 
 pub fn optionalMapCss() ?*const TextAsset {
+    std.debug.assert(map_css.name.len > 0);
+    std.debug.assert(map_css.contents.len <= std.math.maxInt(u32));
     if (map_css.contents.len == 0) {
         return null;
     }
@@ -148,6 +154,8 @@ pub fn optionalMapCss() ?*const TextAsset {
 }
 
 pub fn optionalMapJs() ?*const TextAsset {
+    std.debug.assert(map_js.name.len > 0);
+    std.debug.assert(map_js.contents.len <= std.math.maxInt(u32));
     if (map_js.contents.len == 0) {
         return null;
     }
@@ -156,6 +164,8 @@ pub fn optionalMapJs() ?*const TextAsset {
 }
 
 pub fn optionalServeJs() ?*const TextAsset {
+    std.debug.assert(serve_js.name.len > 0);
+    std.debug.assert(serve_js.contents.len <= std.math.maxInt(u32));
     if (serve_js.contents.len == 0) {
         return null;
     }
@@ -164,6 +174,8 @@ pub fn optionalServeJs() ?*const TextAsset {
 }
 
 pub fn optionalServeCss() ?*const TextAsset {
+    std.debug.assert(serve_css.name.len > 0);
+    std.debug.assert(serve_css.contents.len <= std.math.maxInt(u32));
     if (serve_css.contents.len == 0) {
         return null;
     }
@@ -172,6 +184,8 @@ pub fn optionalServeCss() ?*const TextAsset {
 }
 
 pub fn writeThemeCss(writer: *std.Io.Writer) std.Io.Writer.Error!void {
+    std.debug.assert(themes.len > 0);
+    std.debug.assert(themes.len <= std.math.maxInt(u32));
     for (themes) |theme_asset| {
         try writer.writeAll(theme_asset.css);
         try writer.writeByte('\n');
@@ -183,12 +197,16 @@ pub fn themeCssByteLength() usize {
 
     for (themes) |theme_asset| {
         total += theme_asset.css.len + 1;
+        std.debug.assert(total >= theme_asset.css.len);
     }
 
+    std.debug.assert(total >= themes.len);
     return total;
 }
 
 pub fn theme(comptime name: []const u8) ThemeAsset {
+    std.debug.assert(name.len > 0);
+    std.debug.assert(name.len <= std.math.maxInt(u32));
     return .{
         .name = name,
         .path = "themes/" ++ name ++ ".css",

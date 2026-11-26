@@ -66,8 +66,8 @@ fn requestStatus(
 
 test "handleConnection answers a normal request with headers" {
     const io = std.testing.io;
-    var scanner = matcha.serve_catalog.Scanner.init(io, std.testing.allocator, "/", 5, matcha.serve_catalog.scan);
-    defer scanner.stop();
+    var scanner = matcha.serve_catalog.Scanner.init(io, "/", 5, matcha.serve_catalog.scan);
+    defer scanner.stop(std.testing.allocator);
 
     var status_buffer: [64]u8 = undefined;
     const status = try requestStatus(
@@ -81,8 +81,8 @@ test "handleConnection answers a normal request with headers" {
 
 test "handleConnection drains request headers" {
     const io = std.testing.io;
-    var scanner = matcha.serve_catalog.Scanner.init(io, std.testing.allocator, "/", 5, matcha.serve_catalog.scan);
-    defer scanner.stop();
+    var scanner = matcha.serve_catalog.Scanner.init(io, "/", 5, matcha.serve_catalog.scan);
+    defer scanner.stop(std.testing.allocator);
 
     const prefix = "GET / HTTP/1.1\r\nHost: localhost\r\nX-Long: ";
     const suffix = "\r\n\r\n";

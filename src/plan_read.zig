@@ -20,6 +20,8 @@ pub const ParsedPlanDocument = struct {
     data: std.json.Value,
 
     pub fn deinit(self: *ParsedPlanDocument, allocator: std.mem.Allocator) void {
+        std.debug.assert(self.raw.len <= std.math.maxInt(u32));
+        std.debug.assert(self.title.len <= std.math.maxInt(u32));
         allocator.free(self.raw);
         allocator.free(self.title);
         self.arena.deinit();
@@ -31,9 +33,13 @@ pub fn parsePlanReadInput(
     allocator: std.mem.Allocator,
     args: []const []const u8,
 ) PlanReadError!ParsedPlanDocument {
+    std.debug.assert(args.len <= std.math.maxInt(u32));
     const resolved = parsePlanReadArgument(allocator, args) catch |err| switch (err) {
         error.MissingHome => return PlanReadError.missing_home,
         error.OutOfMemory => return PlanReadError.out_of_memory,
+        error.missing_path => return PlanReadError.missing_path,
+        error.extra_arguments => return PlanReadError.extra_arguments,
+        error.invalid_argument => return PlanReadError.invalid_argument,
         else => return PlanReadError.cannot_read_input,
     };
     defer if (resolved.owned_path) allocator.free(resolved.path);
@@ -51,6 +57,7 @@ pub fn parsePlanReadInput(
         }
     };
     defer allocator.free(raw_input);
+    std.debug.assert(raw_input.len <= 16 * 1024 * 1024);
 
     const plan_payload = detectPlanPayload(raw_input) orelse {
         return PlanReadError.unsupported_input;
@@ -59,12 +66,18 @@ pub fn parsePlanReadInput(
     var arena = std.heap.ArenaAllocator.init(allocator);
     errdefer arena.deinit();
 
-    const parsed = std.json.parseFromSlice(std.json.Value, arena.allocator(), plan_payload, .{}) catch |err| {
+    const parsed = std.json.parseFromSlice(
+        std.json.Value,
+        arena.allocator(),
+        plan_payload,
+        .{},
+    ) catch |err| {
         return switch (err) {
             error.OutOfMemory => PlanReadError.out_of_memory,
             else => PlanReadError.invalid_json,
         };
     };
+    std.debug.assert(plan_payload.len <= raw_input.len);
     const raw_output = allocator.dupe(u8, plan_payload) catch return PlanReadError.out_of_memory;
     errdefer allocator.free(raw_output);
     const title = extractTitle(parsed.value);
@@ -87,6 +100,7 @@ fn parsePlanReadArgument(
     allocator: std.mem.Allocator,
     args: []const []const u8,
 ) (PlanReadError || path.PathError)!ResolvedPlanReadPath {
+    std.debug.assert(args.len <= std.math.maxInt(u32));
     if (args.len == 0) {
         return PlanReadError.missing_path;
     }
@@ -94,6 +108,8 @@ fn parsePlanReadArgument(
     if (args.len > 1) {
         return PlanReadError.extra_arguments;
     }
+    std.debug.assert(args.len == 1);
+    std.debug.assert(args[0].len <= std.math.maxInt(u32));
 
     if (std.mem.startsWith(u8, args[0], "-")) {
         return PlanReadError.invalid_argument;
@@ -113,7 +129,9 @@ fn parsePlanReadArgument(
 }
 
 fn detectPlanPayload(raw_input: []const u8) ?[]const u8 {
+    std.debug.assert(raw_input.len <= std.math.maxInt(u32));
     const trimmed = trimLeadingWhitespace(raw_input);
+    std.debug.assert(trimmed.len <= raw_input.len);
     if (trimmed.len == 0) {
         return null;
     }
@@ -126,6 +144,7 @@ fn detectPlanPayload(raw_input: []const u8) ?[]const u8 {
 }
 
 fn trimLeadingWhitespace(text: []const u8) []const u8 {
+    std.debug.assert(text.len <= std.math.maxInt(u32));
     var index: usize = 0;
 
     while (index < text.len) : (index += 1) {
@@ -135,10 +154,12 @@ fn trimLeadingWhitespace(text: []const u8) []const u8 {
         }
     }
 
+    std.debug.assert(index <= text.len);
     return text[index..];
 }
 
 fn extractPlanDataFromHtml(raw_input: []const u8) ?[]const u8 {
+    std.debug.assert(raw_input.len <= std.math.maxInt(u32));
     const marker_double = std.mem.indexOf(u8, raw_input, "id=\"plan-data\"");
     const marker_single = if (marker_double == null)
         std.mem.indexOf(u8, raw_input, "id='plan-data'")
@@ -146,26 +167,34 @@ fn extractPlanDataFromHtml(raw_input: []const u8) ?[]const u8 {
         null;
 
     const marker = marker_double orelse marker_single orelse return null;
+    std.debug.assert(marker_double != null or marker_single != null);
 
     const tag_start = std.mem.lastIndexOfAny(u8, raw_input[0..marker], "<");
     if (tag_start == null) {
         return null;
     }
+    std.debug.assert(tag_start.? < marker);
 
     if (!std.mem.startsWith(u8, raw_input[tag_start.?..], "<script")) {
         return null;
     }
 
-    const open_tag_end = if (tag_start) |start| std.mem.indexOfScalar(u8, raw_input[start..], '>') else null;
+    const open_tag_end = if (tag_start) |start|
+        std.mem.indexOfScalar(u8, raw_input[start..], '>')
+    else
+        null;
     if (open_tag_end == null) {
         return null;
     }
+    std.debug.assert(tag_start.? + open_tag_end.? < raw_input.len);
 
     const body_start = tag_start.? + open_tag_end.? + 1;
+    std.debug.assert(body_start <= raw_input.len);
     const close_tag = std.mem.indexOf(u8, raw_input[body_start..], "</script>");
     if (close_tag == null) {
         return null;
     }
+    std.debug.assert(close_tag.? <= raw_input.len - body_start);
 
     return std.mem.trim(u8, raw_input[body_start..][0..close_tag.?], " \t\r\n");
 }
@@ -174,6 +203,7 @@ fn extractTitle(value: std.json.Value) []const u8 {
     if (value == .object) {
         if (value.object.get("title")) |title| {
             if (title == .string) {
+                std.debug.assert(title.string.len <= std.math.maxInt(u32));
                 return title.string;
             }
         }

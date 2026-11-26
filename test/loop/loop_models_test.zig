@@ -7,10 +7,14 @@ const options = subject.options;
 const parseCodex = subject.parseCodex;
 
 test "codex model parsing releases partial allocations" {
-    const json = "{\"models\":[{\"slug\":\"model-a\",\"display_name\":\"Model A\"},{\"slug\":\"model-b\",\"display_name\":\"Model B\"}]}";
+    const json = "{\"models\":[{\"slug\":\"model-a\",\"display_name\":\"Model " ++
+        "A\"},{\"slug\":\"model-b\",\"display_name\":\"Model B\"}]}";
     var saw_success = false;
     for (0..32) |fail_index| {
-        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
+        var failing = std.testing.FailingAllocator.init(
+            std.testing.allocator,
+            .{ .fail_index = fail_index },
+        );
         var catalog: Catalog = .{};
         parseCodex(failing.allocator(), &catalog, json) catch {};
         catalog.deinit(failing.allocator());
@@ -45,7 +49,11 @@ test "custom executable model discovery preserves literal path and adapter argum
             \\
         );
     }
-    const executable = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/{s}", .{ tmp.sub_path, filename });
+    const executable = try std.fmt.allocPrint(
+        allocator,
+        ".zig-cache/tmp/{s}/{s}",
+        .{ tmp.sub_path, filename },
+    );
     defer allocator.free(executable);
     const cases = [_]struct { backend: options.BackendKind, expected: []const u8 }{
         .{ .backend = .codex, .expected = "custom-codex" },

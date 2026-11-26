@@ -8,21 +8,27 @@ pub const RenderTarget = enum {
 };
 
 pub fn defaultInput(target: RenderTarget) []const u8 {
-    return switch (target) {
+    const input = switch (target) {
         .plan => "examples/sample_plan.json",
         .map => "examples/sample_map.json",
     };
+    std.debug.assert(input.len > 0);
+    return input;
 }
 
 pub fn defaultOutput(target: RenderTarget) []const u8 {
-    return switch (target) {
+    const output = switch (target) {
         .plan => "dist/plan.html",
         .map => "dist/map.html",
     };
+    std.debug.assert(output.len > 0);
+    return output;
 }
 
 fn faviconDataUrl(comptime png: []const u8) []const u8 {
     return comptime blk: {
+        std.debug.assert(png.len > 0);
+        std.debug.assert(png.len <= std.math.maxInt(u32));
         @setEvalBranchQuota(100_000);
         var encoded: [std.base64.standard.Encoder.calcSize(png.len)]u8 = undefined;
         break :blk "data:image/png;base64," ++ std.base64.standard.Encoder.encode(&encoded, png);
@@ -39,14 +45,16 @@ const plan_boot_script =
     \\  (function() {
     \\    try {
     \\      var root = document.documentElement;
-    \\      var savedDesign = root.dataset.initialDesign || localStorage.getItem('matcha-plan-design');
-    \\      if (savedDesign === 'matcha') savedDesign = 'uji';
+    \\      var pick = root.dataset.initialDesign || localStorage.getItem('matcha-plan-design');
+    \\      if (pick === 'matcha') pick = 'uji';
     \\      var designs = ['coral', 'chonk', 'eva-01', 'uji'];
-    \\      var design = (savedDesign && designs.indexOf(savedDesign) !== -1) ? savedDesign : 'uji';
+    \\      var design = (pick && designs.indexOf(pick) !== -1) ? pick : 'uji';
     \\      root.dataset.design = design;
-    \\      var savedTheme = localStorage.getItem(root.dataset.evaThemeStorageKey || 'matcha-eva-theme');
-    \\      if (savedTheme !== 'light' && savedTheme !== 'dark') savedTheme = root.dataset.initialEvaTheme;
-    \\      var theme = (design === 'coral' || design === 'uji') ? 'light' : design === 'chonk' ? 'dark' : (savedTheme === 'light' || savedTheme === 'dark' ? savedTheme : 'dark');
+    \\      var st = localStorage.getItem(root.dataset.evaThemeStorageKey || 'matcha-eva-theme');
+    \\      if (st !== 'light' && st !== 'dark') st = root.dataset.initialEvaTheme;
+    \\      var theme = st === 'light' || st === 'dark' ? st : 'dark';
+    \\      if (design === 'coral' || design === 'uji') theme = 'light';
+    \\      if (design === 'chonk') theme = 'dark';
     \\      root.dataset.theme = theme;
     \\      var fav = document.getElementById('dynamic-favicon');
     \\      if (fav) {
@@ -57,7 +65,15 @@ const plan_boot_script =
     \\</script>
 ;
 
-pub fn writePlanHtml(io: std.Io, output_path: []const u8, title: []const u8, payload: []const u8) !void {
+pub fn writePlanHtml(
+    io: std.Io,
+    output_path: []const u8,
+    title: []const u8,
+    payload: []const u8,
+) !void {
+    std.debug.assert(output_path.len > 0);
+    std.debug.assert(title.len <= std.math.maxInt(u32));
+    std.debug.assert(payload.len <= std.math.maxInt(u32));
     const file = try std.Io.Dir.cwd().createFile(io, output_path, .{ .truncate = true });
     defer file.close(io);
 
@@ -65,18 +81,21 @@ pub fn writePlanHtml(io: std.Io, output_path: []const u8, title: []const u8, pay
     try file.writeStreamingAll(io, "<html lang=\"en\" data-design=\"uji\" data-theme=\"light\">\n");
     try file.writeStreamingAll(io, "<head>\n");
     try file.writeStreamingAll(io, "  <title>");
-    try file.writeStreamingAll(io, title);
+    try writeEscapedHtmlText(io, file, title);
     try file.writeStreamingAll(io, "</title>\n");
     try file.writeStreamingAll(io, "  <meta charset=\"UTF-8\">\n");
-    try file.writeStreamingAll(io, "  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n");
+    try file.writeStreamingAll(io, "  <meta name=\"viewport\" content=");
+    try file.writeStreamingAll(io, "\"width=device-width, initial-scale=1.0\">\n");
     try file.writeStreamingAll(io, "  <script type=\"application/json\" id=\"plan-data\">\n");
     try writeEmbeddedJson(io, file, payload);
     try file.writeStreamingAll(io, "\n  </script>\n");
     try file.writeStreamingAll(io, "  <script>\n");
-    try file.writeStreamingAll(io, "    window.PLAN_DATA = JSON.parse(document.getElementById(\"plan-data\").textContent);\n");
+    try file.writeStreamingAll(io, "    window.PLAN_DATA = JSON.parse(");
+    try file.writeStreamingAll(io, "document.getElementById(\"plan-data\").textContent);\n");
     try file.writeStreamingAll(io, "  </script>\n");
 
-    try file.writeStreamingAll(io, "  <link rel=\"icon\" id=\"dynamic-favicon\" type=\"image/png\" href=\"");
+    try file.writeStreamingAll(io, "  <link rel=\"icon\" id=\"dynamic-favicon\" ");
+    try file.writeStreamingAll(io, "type=\"image/png\" href=\"");
     try file.writeStreamingAll(io, uji_favicon_url);
     try file.writeStreamingAll(io, "\" data-favicon-coral=\"");
     try file.writeStreamingAll(io, coral_favicon_url);
@@ -110,7 +129,14 @@ pub fn writePlanHtml(io: std.Io, output_path: []const u8, title: []const u8, pay
     try file.writeStreamingAll(io, "</html>\n");
 }
 
-pub fn writeMapHtml(io: std.Io, output_path: []const u8, title: []const u8, payload: []const u8) !void {
+pub fn writeMapHtml(
+    io: std.Io,
+    output_path: []const u8,
+    title: []const u8,
+    payload: []const u8,
+) !void {
+    std.debug.assert(output_path.len > 0);
+    std.debug.assert(payload.len <= std.math.maxInt(u32));
     try writeMapHtmlWithAssets(
         io,
         output_path,
@@ -129,6 +155,9 @@ pub fn writeMapHtmlWithAssets(
     map_css: ?*const assets.TextAsset,
     map_js: ?*const assets.TextAsset,
 ) !void {
+    std.debug.assert(output_path.len > 0);
+    std.debug.assert(title.len <= std.math.maxInt(u32));
+    std.debug.assert(payload.len <= std.math.maxInt(u32));
     const file = try std.Io.Dir.cwd().createFile(io, output_path, .{ .truncate = true });
     defer file.close(io);
 
@@ -136,10 +165,11 @@ pub fn writeMapHtmlWithAssets(
     try file.writeStreamingAll(io, "<html lang=\"en\" data-theme=\"catppuccin-latte\">\n");
     try file.writeStreamingAll(io, "<head>\n");
     try file.writeStreamingAll(io, "  <title>");
-    try file.writeStreamingAll(io, title);
+    try writeEscapedHtmlText(io, file, title);
     try file.writeStreamingAll(io, "</title>\n");
     try file.writeStreamingAll(io, "  <meta charset=\"UTF-8\">\n");
-    try file.writeStreamingAll(io, "  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n");
+    try file.writeStreamingAll(io, "  <meta name=\"viewport\" content=");
+    try file.writeStreamingAll(io, "\"width=device-width, initial-scale=1.0\">\n");
     try writeThemeBootScript(io, file, "matcha-map-theme");
     try file.writeStreamingAll(io, "\n  <style>");
     for (assets.themes) |theme_asset| {
@@ -162,7 +192,8 @@ pub fn writeMapHtmlWithAssets(
     try writeEmbeddedJson(io, file, payload);
     try file.writeStreamingAll(io, "\n  </script>\n");
     try file.writeStreamingAll(io, "  <script>\n");
-    try file.writeStreamingAll(io, "    window.MAP_DATA = JSON.parse(document.getElementById(\"map-data\").textContent);\n");
+    try file.writeStreamingAll(io, "    window.MAP_DATA = JSON.parse(");
+    try file.writeStreamingAll(io, "document.getElementById(\"map-data\").textContent);\n");
     try file.writeStreamingAll(io, "    ;\n");
     if (map_js) |js| {
         if (js.contents.len > 0) {
@@ -174,8 +205,22 @@ pub fn writeMapHtmlWithAssets(
     try file.writeStreamingAll(io, "</html>\n");
 }
 
+fn writeEscapedHtmlText(io: std.Io, file: std.Io.File, text: []const u8) !void {
+    std.debug.assert(text.len <= std.math.maxInt(u32));
+    for (text) |byte| switch (byte) {
+        '&' => try file.writeStreamingAll(io, "&amp;"),
+        '<' => try file.writeStreamingAll(io, "&lt;"),
+        '>' => try file.writeStreamingAll(io, "&gt;"),
+        '"' => try file.writeStreamingAll(io, "&quot;"),
+        '\'' => try file.writeStreamingAll(io, "&#39;"),
+        else => try file.writeStreamingAll(io, &[_]u8{byte}),
+    };
+}
+
 fn writeEmbeddedJson(io: std.Io, file: std.Io.File, payload: []const u8) !void {
+    std.debug.assert(payload.len <= std.math.maxInt(u32));
     for (payload, 0..) |byte, index| {
+        std.debug.assert(index < payload.len);
         if (byte == '<') {
             try file.writeStreamingAll(io, "\\u003c");
         } else {
@@ -185,10 +230,15 @@ fn writeEmbeddedJson(io: std.Io, file: std.Io.File, payload: []const u8) !void {
 }
 
 fn writeStyle(io: std.Io, file: std.Io.File, text_asset: *const assets.TextAsset) !void {
+    std.debug.assert(@intFromPtr(text_asset) != 0);
+    std.debug.assert(text_asset.contents.len <= std.math.maxInt(u32));
     try file.writeStreamingAll(io, text_asset.contents);
 }
 
 fn writeThemeBootScript(io: std.Io, file: std.Io.File, storage_key: []const u8) !void {
+    std.debug.assert(storage_key.len > 0);
+    std.debug.assert(storage_key.len <= std.math.maxInt(u32));
+    std.debug.assert(assets.themes.len > 0);
     try file.writeStreamingAll(io, "<script>\n");
     try file.writeStreamingAll(io, "  (function () {\n");
     try file.writeStreamingAll(io, "    var themes = new Set([");
@@ -206,7 +256,8 @@ fn writeThemeBootScript(io: std.Io, file: std.Io.File, storage_key: []const u8) 
     try file.writeStreamingAll(io, storage_key);
     try file.writeStreamingAll(io, "\");\n");
     try file.writeStreamingAll(io, "      if (themes.has(saved)) {\n");
-    try file.writeStreamingAll(io, "        document.documentElement.setAttribute(\"data-theme\", saved);\n");
+    try file.writeStreamingAll(io, "        document.documentElement.setAttribute(");
+    try file.writeStreamingAll(io, "\"data-theme\", saved);\n");
     try file.writeStreamingAll(io, "      }\n");
     try file.writeStreamingAll(io, "    } catch {}\n");
     try file.writeStreamingAll(io, "  })();\n");

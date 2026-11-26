@@ -34,7 +34,8 @@ test "second slice transfer failure frees the first transferred slice" {
                 .fail_index = fail_index,
                 .resize_fail_index = resize_fail_index,
             });
-            saw_second_transfer_failure = (exerciseTransfer(&failing) catch false) or saw_second_transfer_failure;
+            saw_second_transfer_failure =
+                (exerciseTransfer(&failing) catch false) or saw_second_transfer_failure;
             try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
         }
     }
@@ -48,7 +49,10 @@ test "warning duplication frees partial copies on allocation failure" {
     };
     var induced_failures: usize = 0;
     for (0..8) |fail_index| {
-        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
+        var failing = std.testing.FailingAllocator.init(
+            std.testing.allocator,
+            .{ .fail_index = fail_index },
+        );
         if (duplicateWarnings(failing.allocator(), &source)) |warnings| {
             freeWarnings(failing.allocator(), warnings);
         } else |_| {}

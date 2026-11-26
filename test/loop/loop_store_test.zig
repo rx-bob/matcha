@@ -12,18 +12,24 @@ test "listLoopIds frees allocations when ID collection fails" {
     for (fail_indices) |fail_index| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
-        const root = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+        const root = try std.fmt.allocPrint(
+            std.testing.allocator,
+            ".zig-cache/tmp/{s}",
+            .{tmp.sub_path},
+        );
         defer std.testing.allocator.free(root);
         try tmp.dir.createDir(std.testing.io, "aaa", .default_dir);
         try tmp.dir.createDir(std.testing.io, "bbb", .default_dir);
 
-        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
+        var failing = std.testing.FailingAllocator.init(
+            std.testing.allocator,
+            .{ .fail_index = fail_index },
+        );
         var store: Store = .{
-            .allocator = failing.allocator(),
             .io = std.testing.io,
             .root = root,
         };
-        try std.testing.expectError(error.OutOfMemory, store.listLoopIds());
+        try std.testing.expectError(error.OutOfMemory, store.listLoopIds(failing.allocator()));
         try std.testing.expect(failing.has_induced_failure);
         try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
     }
@@ -32,17 +38,27 @@ test "listLoopIds frees allocations when ID collection fails" {
 test "store creates and round-trips every state field with atomic overwrite" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const root = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const root = try std.fmt.allocPrint(
+        std.testing.allocator,
+        ".zig-cache/tmp/{s}",
+        .{tmp.sub_path},
+    );
     defer std.testing.allocator.free(root);
     var store = try Store.init(std.testing.allocator, std.testing.io, root);
-    defer store.deinit();
+    defer store.deinit(std.testing.allocator);
     const state: LoopState = .{
         .id = "6722c1a0-9f3b",
         .backend = .codex,
         .verifier_backend = .agy,
         .verifier_override_present = true,
         .separate_verifier_settings = true,
-        .verifier_options = .{ .model_explicit = true, .backend_bin = "/verifier tool", .backend_bin_explicit = true, .args = &.{"--verify-only"}, .args_explicit = true },
+        .verifier_options = .{
+            .model_explicit = true,
+            .backend_bin = "/verifier tool",
+            .backend_bin_explicit = true,
+            .args = &.{"--verify-only"},
+            .args_explicit = true,
+        },
         .backend_bin = "/tools/my backend",
         .model = "model \"quoted\"",
         .output_mode = .quiet,
@@ -68,19 +84,25 @@ test "store creates and round-trips every state field with atomic overwrite" {
         .completion_summary = "done",
         .extra_args = &.{ "--flag", "value with spaces" },
     };
-    try store.createLoop(state);
-    var loaded = try store.loadState(state.id);
+    try store.createLoop(std.testing.allocator, state);
+    var loaded = try store.loadState(std.testing.allocator, state.id);
     defer loaded.deinit();
     try std.testing.expectEqual(state.schema_version, loaded.value.schema_version);
     try std.testing.expectEqual(state.status, loaded.value.status);
     try std.testing.expectEqual(state.backend, loaded.value.backend);
     try std.testing.expectEqualStrings(state.backend_bin.?, loaded.value.backend_bin.?);
     try std.testing.expectEqual(state.verifier_backend, loaded.value.verifier_backend);
-    try std.testing.expectEqual(state.verifier_override_present, loaded.value.verifier_override_present);
+    try std.testing.expectEqual(
+        state.verifier_override_present,
+        loaded.value.verifier_override_present,
+    );
     try std.testing.expect(loaded.value.separate_verifier_settings);
     try std.testing.expect(loaded.value.verifier_options.model_explicit);
     try std.testing.expect(loaded.value.verifier_options.model == null);
-    try std.testing.expectEqualStrings("/verifier tool", loaded.value.verifier_options.backend_bin.?);
+    try std.testing.expectEqualStrings(
+        "/verifier tool",
+        loaded.value.verifier_options.backend_bin.?,
+    );
     try std.testing.expect(loaded.value.verifier_options.backend_bin_explicit);
     try std.testing.expectEqualStrings("--verify-only", loaded.value.verifier_options.args[0]);
     try std.testing.expect(loaded.value.verifier_options.args_explicit);
@@ -89,7 +111,10 @@ test "store creates and round-trips every state field with atomic overwrite" {
     try std.testing.expectEqualStrings(state.model.?, loaded.value.model.?);
     try std.testing.expectEqual(state.yolo, loaded.value.yolo);
     try std.testing.expectEqual(state.sandbox, loaded.value.sandbox);
-    try std.testing.expectEqual(state.policy_validation_enabled, loaded.value.policy_validation_enabled);
+    try std.testing.expectEqual(
+        state.policy_validation_enabled,
+        loaded.value.policy_validation_enabled,
+    );
     try std.testing.expectEqualStrings(state.cwd, loaded.value.cwd);
     try std.testing.expectEqualStrings(state.objective, loaded.value.objective);
     try std.testing.expectEqualStrings(state.worker_session_id.?, loaded.value.worker_session_id.?);
@@ -105,37 +130,60 @@ test "store creates and round-trips every state field with atomic overwrite" {
     try std.testing.expectEqual(state.started_at_ms, loaded.value.started_at_ms);
     try std.testing.expectEqual(state.updated_at_ms, loaded.value.updated_at_ms);
     try std.testing.expectEqual(state.blocked_strikes, loaded.value.blocked_strikes);
-    try std.testing.expectEqualStrings(state.last_blocker_summary.?, loaded.value.last_blocker_summary.?);
-    try std.testing.expectEqualStrings(state.last_verifier_feedback.?, loaded.value.last_verifier_feedback.?);
-    try std.testing.expectEqualStrings(state.completion_summary.?, loaded.value.completion_summary.?);
+    try std.testing.expectEqualStrings(
+        state.last_blocker_summary.?,
+        loaded.value.last_blocker_summary.?,
+    );
+    try std.testing.expectEqualStrings(
+        state.last_verifier_feedback.?,
+        loaded.value.last_verifier_feedback.?,
+    );
+    try std.testing.expectEqualStrings(
+        state.completion_summary.?,
+        loaded.value.completion_summary.?,
+    );
     try std.testing.expectEqual(@as(usize, state.extra_args.len), loaded.value.extra_args.len);
-    for (state.extra_args, loaded.value.extra_args) |expected, actual| try std.testing.expectEqualStrings(expected, actual);
+    for (state.extra_args, loaded.value.extra_args) |expected, actual|
+        try std.testing.expectEqualStrings(
+            expected,
+            actual,
+        );
 
     var updated = state;
     updated.status = .verifying;
     updated.updated_at_ms = 300;
-    try store.saveState(updated);
-    var reloaded = try store.loadState(state.id);
+    try store.saveState(std.testing.allocator, updated);
+    var reloaded = try store.loadState(std.testing.allocator, state.id);
     defer reloaded.deinit();
     try std.testing.expectEqual(LoopStatus.verifying, reloaded.value.status);
     try std.testing.expectEqual(@as(u64, 300), reloaded.value.updated_at_ms);
 
-    try std.testing.expectError(error.FileNotFound, tmp.dir.openFile(std.testing.io, "6722c1a0-9f3b/state.json.tmp", .{}));
+    try std.testing.expectError(
+        error.FileNotFound,
+        tmp.dir.openFile(std.testing.io, "6722c1a0-9f3b/state.json.tmp", .{}),
+    );
 }
 
 test "store reads legacy version one snapshots with historical shared execution fields" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const root = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const root = try std.fmt.allocPrint(
+        std.testing.allocator,
+        ".zig-cache/tmp/{s}",
+        .{tmp.sub_path},
+    );
     defer std.testing.allocator.free(root);
     var store = try Store.init(std.testing.allocator, std.testing.io, root);
-    defer store.deinit();
+    defer store.deinit(std.testing.allocator);
     try tmp.dir.createDir(std.testing.io, "legacy-0001", .default_dir);
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = "legacy-0001/state.json",
-        .data = "{\"id\":\"legacy-0001\",\"status\":\"paused\",\"backend\":\"codex\",\"verifier_backend\":\"agy\",\"model\":\"shared-model\",\"cwd\":\"/old/tree\",\"objective\":\"saved objective\",\"started_at_ms\":1,\"updated_at_ms\":2,\"extra_args\":[\"shared-arg\"]}",
+        .data = "{\"id\":\"legacy-0001\",\"status\":\"paused\",\"backend\":\"codex\",\"verifier_" ++
+            "backend\":\"agy\",\"model\":\"shared-model\",\"cwd\":\"/old/tree\",\"objective\":\"" ++
+            "saved objective\",\"started_at_ms\":1,\"updated_at_ms\":2,\"extra_args\":[\"shared" ++
+            "-arg\"]}",
     });
-    var legacy = try store.loadState("legacy-0001");
+    var legacy = try store.loadState(std.testing.allocator, "legacy-0001");
     defer legacy.deinit();
     try std.testing.expectEqual(@as(u32, 1), legacy.value.schema_version);
     try std.testing.expect(legacy.value.sandbox == null);
@@ -152,42 +200,83 @@ test "store reads legacy version one snapshots with historical shared execution 
     try std.testing.expectEqual(@as(u32, 0), legacy.value.etiquette_submissions);
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = "legacy-0001/state.json",
-        .data = "{\"schema_version\":99,\"id\":\"legacy-0001\",\"backend\":\"codex\",\"cwd\":\"/\",\"objective\":\"x\",\"started_at_ms\":1,\"updated_at_ms\":2}",
+        .data = "{\"schema_version\":99,\"id\":\"legacy-0001\",\"backend\":\"codex\",\"cwd\":\"" ++
+            "/\",\"objective\":\"x\",\"started_at_ms\":1,\"updated_at_ms\":2}",
     });
-    try std.testing.expectError(error.UnsupportedStateVersion, store.loadState("legacy-0001"));
+    try std.testing.expectError(
+        error.UnsupportedStateVersion,
+        store.loadState(std.testing.allocator, "legacy-0001"),
+    );
 }
 
 test "turn log appends worker and verifier records and latest id sorts lexically" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const root = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const root = try std.fmt.allocPrint(
+        std.testing.allocator,
+        ".zig-cache/tmp/{s}",
+        .{tmp.sub_path},
+    );
     defer std.testing.allocator.free(root);
     var store = try Store.init(std.testing.allocator, std.testing.io, root);
-    defer store.deinit();
+    defer store.deinit(std.testing.allocator);
     const first_dir = try std.fmt.allocPrint(std.testing.allocator, "{s}/6722c1a0-0001", .{root});
     defer std.testing.allocator.free(first_dir);
     const second_dir = try std.fmt.allocPrint(std.testing.allocator, "{s}/6722c1a0-0002", .{root});
     defer std.testing.allocator.free(second_dir);
     try std.Io.Dir.cwd().createDirPath(std.testing.io, first_dir);
     try std.Io.Dir.cwd().createDirPath(std.testing.io, second_dir);
-    try store.appendTurnLog("6722c1a0-0001", .{ .turn = 1, .role = .worker, .backend = .codex, .session_id = "s1", .tokens_delta = 40, .duration_ms = 80, .outcome = .continued, .summary = "worker" });
-    try store.appendTurnLog("6722c1a0-0001", .{ .turn = 1, .role = .verifier, .backend = .agy, .session_id = "v1", .outcome = .verifier_pass, .summary = "passed" });
-    const contents = try tmp.dir.readFileAlloc(std.testing.io, "6722c1a0-0001/turns.jsonl", std.testing.allocator, .unlimited);
+    try store.appendTurnLog(
+        std.testing.allocator,
+        "6722c1a0-0001",
+        .{
+            .turn = 1,
+            .role = .worker,
+            .backend = .codex,
+            .session_id = "s1",
+            .tokens_delta = 40,
+            .duration_ms = 80,
+            .outcome = .continued,
+            .summary = "worker",
+        },
+    );
+    try store.appendTurnLog(
+        std.testing.allocator,
+        "6722c1a0-0001",
+        .{
+            .turn = 1,
+            .role = .verifier,
+            .backend = .agy,
+            .session_id = "v1",
+            .outcome = .verifier_pass,
+            .summary = "passed",
+        },
+    );
+    const contents = try tmp.dir.readFileAlloc(
+        std.testing.io,
+        "6722c1a0-0001/turns.jsonl",
+        std.testing.allocator,
+        .unlimited,
+    );
     defer std.testing.allocator.free(contents);
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, contents, "\n"));
     try std.testing.expect(std.mem.indexOf(u8, contents, "\"role\":\"verifier\"") != null);
-    const tail = try store.readRecentTurnLog("6722c1a0-0001", 1);
+    const tail = try store.readRecentTurnLog(std.testing.allocator, "6722c1a0-0001", 1);
     defer std.testing.allocator.free(tail);
     try std.testing.expect(std.mem.indexOf(u8, tail, "passed") != null);
     try std.testing.expect(std.mem.indexOf(u8, tail, "worker") == null);
-    const ids = try store.listLoopIds();
+    const ids = try store.listLoopIds(
+        std.testing.allocator,
+    );
     defer {
         for (ids) |id| std.testing.allocator.free(id);
         std.testing.allocator.free(ids);
     }
     try std.testing.expectEqual(@as(usize, 2), ids.len);
     try std.testing.expectEqualStrings("6722c1a0-0001", ids[0]);
-    const latest = (try store.resolveLatestLoopId()).?;
+    const latest = (try store.resolveLatestLoopId(
+        std.testing.allocator,
+    )).?;
     defer std.testing.allocator.free(latest);
     try std.testing.expectEqualStrings("6722c1a0-0002", latest);
 }
@@ -195,13 +284,21 @@ test "turn log appends worker and verifier records and latest id sorts lexically
 test "loop IDs use sortable timestamp and random suffix" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const root = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const root = try std.fmt.allocPrint(
+        std.testing.allocator,
+        ".zig-cache/tmp/{s}",
+        .{tmp.sub_path},
+    );
     defer std.testing.allocator.free(root);
     var store = try Store.init(std.testing.allocator, std.testing.io, root);
-    defer store.deinit();
-    const first = try store.generateLoopId();
+    defer store.deinit(std.testing.allocator);
+    const first = try store.generateLoopId(
+        std.testing.allocator,
+    );
     defer std.testing.allocator.free(first);
-    const second = try store.generateLoopId();
+    const second = try store.generateLoopId(
+        std.testing.allocator,
+    );
     defer std.testing.allocator.free(second);
     try std.testing.expect(std.mem.indexOfScalar(u8, first, '-') != null);
     try std.testing.expect(validLoopId(first));
@@ -215,7 +312,7 @@ test "failed candidate saves leave durable snapshot readable and release allocat
     const root = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
     defer allocator.free(root);
     var store = try Store.init(allocator, std.testing.io, root);
-    defer store.deinit();
+    defer store.deinit(std.testing.allocator);
     const initial: LoopState = .{
         .schema_version = 2,
         .id = "durable-0001",
@@ -231,31 +328,37 @@ test "failed candidate saves leave durable snapshot readable and release allocat
         .updated_at_ms = 2,
         .extra_args = &.{ "--saved", "arg" },
     };
-    try store.createLoop(initial);
+    try store.createLoop(std.testing.allocator, initial);
     var candidate = initial;
     candidate.objective = "candidate objective";
     var succeeded = false;
     for (0..64) |fail_index| {
         var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = fail_index });
-        const failing_store: Store = .{ .allocator = failing.allocator(), .io = std.testing.io, .root = root };
-        if (failing_store.saveState(candidate)) |_| {
+        const failing_store: Store = .{ .io = std.testing.io, .root = root };
+        if (failing_store.saveState(failing.allocator(), candidate)) |_| {
             succeeded = true;
-            try store.saveState(initial);
+            try store.saveState(std.testing.allocator, initial);
         } else |err| {
             try std.testing.expectEqual(error.OutOfMemory, err);
         }
         try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
-        var durable = try store.loadState(initial.id);
+        var durable = try store.loadState(std.testing.allocator, initial.id);
         defer durable.deinit();
         try std.testing.expectEqualStrings(initial.objective, durable.value.objective);
-        try std.testing.expectEqualStrings(initial.worker_session_id.?, durable.value.worker_session_id.?);
+        try std.testing.expectEqualStrings(
+            initial.worker_session_id.?,
+            durable.value.worker_session_id.?,
+        );
         try std.testing.expectEqual(initial.turns_completed, durable.value.turns_completed);
         if (succeeded and !failing.has_induced_failure) break;
     }
     try std.testing.expect(succeeded);
     try tmp.dir.createDir(std.testing.io, "durable-0001/state.json.tmp", .default_dir);
-    if (store.saveState(candidate)) |_| return error.ExpectedCandidateSaveFailure else |_| {}
-    var durable = try store.loadState(initial.id);
+    if (store.saveState(
+        std.testing.allocator,
+        candidate,
+    )) |_| return error.ExpectedCandidateSaveFailure else |_| {}
+    var durable = try store.loadState(std.testing.allocator, initial.id);
     defer durable.deinit();
     try std.testing.expectEqualStrings(initial.objective, durable.value.objective);
     try std.testing.expectEqualStrings(initial.model.?, durable.value.model.?);
@@ -271,8 +374,8 @@ test "load snapshot releases all partial parsed allocations" {
     const root = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
     defer allocator.free(root);
     var store = try Store.init(allocator, std.testing.io, root);
-    defer store.deinit();
-    try store.createLoop(.{
+    defer store.deinit(std.testing.allocator);
+    try store.createLoop(std.testing.allocator, .{
         .id = "owned-0001",
         .backend = .droid,
         .model = "owned-model",
@@ -285,8 +388,8 @@ test "load snapshot releases all partial parsed allocations" {
     var succeeded = false;
     for (0..128) |fail_index| {
         var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = fail_index });
-        const failing_store: Store = .{ .allocator = failing.allocator(), .io = std.testing.io, .root = root };
-        if (failing_store.loadState("owned-0001")) |parsed| {
+        const failing_store: Store = .{ .io = std.testing.io, .root = root };
+        if (failing_store.loadState(failing.allocator(), "owned-0001")) |parsed| {
             var owned = parsed;
             try std.testing.expectEqualStrings("owned-model", owned.value.model.?);
             owned.deinit();

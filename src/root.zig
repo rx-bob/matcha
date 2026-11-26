@@ -26,3 +26,10 @@ pub const loop_store = @import("loop/loop_store.zig");
 pub const loop_stream = @import("loop/loop_stream.zig");
 
 pub const version = cli.version;
+
+comptime {
+    @import("std").debug.assert(version.len > 0);
+    @import("std").debug.assert(version.len <= @import("std").math.maxInt(u32));
+    @import("std").debug.assert(assets.required_assets.len > 0);
+    @import("std").debug.assert(assets.themes.len > 0);
+}

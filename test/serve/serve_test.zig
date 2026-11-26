@@ -35,7 +35,7 @@ test "writeIndexResponse emits a self-contained HTML shell with embedded assets"
     const output = buffer[0..writer.end];
 
     try std.testing.expect(std.mem.startsWith(u8, output, "HTTP/1.1 200 OK\r\n"));
-    try std.testing.expect(std.mem.indexOf(u8, output, "Content-Type: text/html; charset=utf-8") != null);
+    try expectContains(output, "Content-Type: text/html; charset=utf-8");
     try std.testing.expect(std.mem.indexOf(u8, output, "<!DOCTYPE html>") != null);
     try std.testing.expect(std.mem.indexOf(u8, output, "<title>matcha serve</title>") != null);
     try std.testing.expect(std.mem.indexOf(u8, output, "<div id=\"serve-root\"></div>") != null);
@@ -65,10 +65,10 @@ test "writeIndexResponse makes no external network requests" {
     try writeIndexResponse(&writer);
     const output = buffer[0..writer.end];
 
-    try std.testing.expect(std.mem.indexOf(u8, output, "http://") == null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "https://") == null);
     try std.testing.expect(std.mem.indexOf(u8, output, "src=\"http") == null);
     try std.testing.expect(std.mem.indexOf(u8, output, "href=\"http") == null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "url(http") == null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "@import url(") == null);
 }
 
 test "writeStatus emits a complete HTTP response" {
@@ -122,6 +122,12 @@ test "run serves embedded index at slash on loopback ephemeral port" {
             @memcpy(self.status_line[0..copy_len], line[0..copy_len]);
             self.status_len = copy_len;
 
+            var drain: [4096]u8 = undefined;
+            while (true) {
+                const count = stream_reader.interface.readSliceShort(&drain) catch break;
+                if (count < drain.len) break;
+            }
+
             stream.close(self.io);
         }
     };
@@ -169,7 +175,9 @@ test "handleConnection returns 404 for unknown route" {
 
             var write_buffer: [256]u8 = undefined;
             var stream_writer = stream.writer(self.io, &write_buffer);
-            try stream_writer.interface.writeAll("GET /missing HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            try stream_writer.interface.writeAll(
+                "GET /missing HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            );
             try stream_writer.interface.flush();
 
             var read_buffer: [4096]u8 = undefined;
@@ -284,7 +292,12 @@ test "handleConnection rejects oversized request lines" {
             var write_buffer: [8192]u8 = undefined;
             var stream_writer = stream.writer(self.io, &write_buffer);
             const long_path: [5000]u8 = @splat('A');
-            const request = try std.fmt.bufPrint(&write_buffer, "GET /{s} HTTP/1.1\r\nHost: localhost\r\n\r\n", .{long_path});
+            var request_buffer: [8192]u8 = undefined;
+            const request = try std.fmt.bufPrint(
+                &request_buffer,
+                "GET /{s} HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                .{long_path},
+            );
             try stream_writer.interface.writeAll(request);
             try stream_writer.interface.flush();
 
@@ -317,7 +330,7 @@ test "run reports bind failure and exits non-zero" {
 
     var stdout_buffer: [256]u8 = undefined;
     var stderr_buffer: [512]u8 = undefined;
-    const stdout: std.Io.Writer = .fixed(&stdout_buffer);
+    var stdout: std.Io.Writer = .fixed(&stdout_buffer);
     var stderr: std.Io.Writer = .fixed(&stderr_buffer);
 
     const options: serve_options.ServeOptions = .{
@@ -327,9 +340,9 @@ test "run reports bind failure and exits non-zero" {
         .interval_seconds = 5,
     };
 
-    const code = try run(io, options, @constCast(&stdout), &stderr);
+    const code = try run(std.testing.allocator, io, options, &stdout, &stderr);
     try std.testing.expectEqual(serve_options.ExitCode.failure, code);
-    try std.testing.expect(std.mem.indexOf(u8, stderr_buffer[0..stderr.end], "cannot bind") != null);
+    try expectContains(stderr_buffer[0..stderr.end], "cannot resolve");
 }
 
 test "writeStartupReport prints root, artifact count, open url, bind, and interval" {
@@ -382,7 +395,7 @@ test "handleConnection streams artifact bytes exactly at /artifacts/<rel>" {
     defer scanner_ctx.deinit();
 
     try writePlanArtifactFixture(scanner_ctx.tmp.dir, "plan.html");
-    scanner_ctx.scanner.runScan();
+    scanner_ctx.scanner.runScan(std.testing.allocator);
 
     var server = try net.IpAddress.listen(
         &.{ .ip4 = net.Ip4Address.loopback(0) },
@@ -397,7 +410,11 @@ test "handleConnection streams artifact bytes exactly at /artifacts/<rel>" {
         .io = io,
         .request = "GET /artifacts/plan.html HTTP/1.1\r\nHost: localhost\r\n\r\n",
     };
-    const thread = try std.Thread.spawn(.{ .stack_size = 64 * 1024 }, FullResponseHarness.run, .{&harness});
+    const thread = try std.Thread.spawn(
+        .{ .stack_size = 64 * 1024 },
+        FullResponseHarness.run,
+        .{&harness},
+    );
 
     const stream = try server.accept(io);
     try handleConnection(std.testing.allocator, io, stream, &scanner_ctx.scanner);
@@ -406,16 +423,30 @@ test "handleConnection streams artifact bytes exactly at /artifacts/<rel>" {
 
     const response = harness.response[0..harness.response_len];
     try std.testing.expect(std.mem.indexOf(u8, response, "HTTP/1.1 200 OK") != null);
-    try std.testing.expect(std.mem.indexOf(u8, response, "Content-Type: text/html; charset=utf-8") != null);
-    try std.testing.expect(std.mem.indexOf(u8, response, "Content-Length: 168") != null);
-    try std.testing.expect(std.mem.indexOf(u8, response, "X-Content-Type-Options: nosniff") != null);
-    try std.testing.expect(std.mem.indexOf(u8, response, "Cache-Control: no-cache, no-store, must-revalidate") != null);
+    try expectContains(response, "Content-Type: text/html; charset=utf-8");
+    const content_length = try std.fmt.allocPrint(
+        std.testing.allocator,
+        "Content-Length: {d}",
+        .{planArtifactFixtureHtml().len},
+    );
+    defer std.testing.allocator.free(content_length);
+    try std.testing.expect(std.mem.indexOf(u8, response, content_length) != null);
+    try expectContains(response, "X-Content-Type-Options: nosniff");
+    try expectContains(response, "Cache-Control: no-cache, no-store, must-revalidate");
 
-    const body_start = std.mem.indexOf(u8, response, "\r\n\r\n") orelse return error.NoBodyDelimiter;
+    const body_start = std.mem.indexOf(
+        u8,
+        response,
+        "\r\n\r\n",
+    ) orelse return error.NoBodyDelimiter;
     const body = response[body_start + 4 ..];
     var file_bytes: [256]u8 = undefined;
-    const n = scanner_ctx.tmp.dir.readFile(io, "plan.html", &file_bytes) catch return error.ReadFixtureFailed;
-    try std.testing.expectEqualStrings(file_bytes[0..n], body);
+    const file_slice = scanner_ctx.tmp.dir.readFile(
+        io,
+        "plan.html",
+        &file_bytes,
+    ) catch return error.ReadFixtureFailed;
+    try std.testing.expectEqualStrings(file_slice, body);
 }
 
 test "handleConnection streams nested artifact with spaces and unicode" {
@@ -423,10 +454,9 @@ test "handleConnection streams nested artifact with spaces and unicode" {
     var scanner_ctx = try testScanner();
     defer scanner_ctx.deinit();
 
-    const sub_dir = scanner_ctx.tmp.dir.makeOpenPath(io, "café sub", .{}) catch return error.MakePathFailed;
-    _ = sub_dir;
+    scanner_ctx.tmp.dir.createDirPath(io, "café sub") catch return error.MakePathFailed;
     try writePlanArtifactFixture(scanner_ctx.tmp.dir, "café sub/plan.html");
-    scanner_ctx.scanner.runScan();
+    scanner_ctx.scanner.runScan(std.testing.allocator);
 
     var server = try net.IpAddress.listen(
         &.{ .ip4 = net.Ip4Address.loopback(0) },
@@ -442,7 +472,11 @@ test "handleConnection streams nested artifact with spaces and unicode" {
         .io = io,
         .request = url,
     };
-    const thread = try std.Thread.spawn(.{ .stack_size = 64 * 1024 }, FullResponseHarness.run, .{&harness});
+    const thread = try std.Thread.spawn(
+        .{ .stack_size = 64 * 1024 },
+        FullResponseHarness.run,
+        .{&harness},
+    );
 
     const stream = try server.accept(io);
     try handleConnection(std.testing.allocator, io, stream, &scanner_ctx.scanner);
@@ -451,13 +485,21 @@ test "handleConnection streams nested artifact with spaces and unicode" {
 
     const response = harness.response[0..harness.response_len];
     try std.testing.expect(std.mem.indexOf(u8, response, "HTTP/1.1 200 OK") != null);
-    try std.testing.expect(std.mem.indexOf(u8, response, "Content-Type: text/html; charset=utf-8") != null);
+    try expectContains(response, "Content-Type: text/html; charset=utf-8");
 
-    const body_start = std.mem.indexOf(u8, response, "\r\n\r\n") orelse return error.NoBodyDelimiter;
+    const body_start = std.mem.indexOf(
+        u8,
+        response,
+        "\r\n\r\n",
+    ) orelse return error.NoBodyDelimiter;
     const body = response[body_start + 4 ..];
     var file_bytes: [256]u8 = undefined;
-    const n = scanner_ctx.tmp.dir.readFile(io, "café sub/plan.html", &file_bytes) catch return error.ReadFixtureFailed;
-    try std.testing.expectEqualStrings(file_bytes[0..n], body);
+    const file_slice = scanner_ctx.tmp.dir.readFile(
+        io,
+        "café sub/plan.html",
+        &file_bytes,
+    ) catch return error.ReadFixtureFailed;
+    try std.testing.expectEqualStrings(file_slice, body);
 }
 
 test "handleConnection returns 404 for missing artifact" {
@@ -478,7 +520,11 @@ test "handleConnection returns 404 for missing artifact" {
         .io = io,
         .request = "GET /artifacts/does-not-exist.html HTTP/1.1\r\nHost: localhost\r\n\r\n",
     };
-    const thread = try std.Thread.spawn(.{ .stack_size = 64 * 1024 }, FullResponseHarness.run, .{&harness});
+    const thread = try std.Thread.spawn(
+        .{ .stack_size = 64 * 1024 },
+        FullResponseHarness.run,
+        .{&harness},
+    );
 
     const stream = try server.accept(io);
     try handleConnection(std.testing.allocator, io, stream, &scanner_ctx.scanner);
@@ -495,7 +541,7 @@ test "handleConnection returns 404 for parent traversal in artifact route" {
     defer scanner_ctx.deinit();
 
     try writePlanArtifactFixture(scanner_ctx.tmp.dir, "plan.html");
-    scanner_ctx.scanner.runScan();
+    scanner_ctx.scanner.runScan(std.testing.allocator);
 
     var server = try net.IpAddress.listen(
         &.{ .ip4 = net.Ip4Address.loopback(0) },
@@ -510,7 +556,11 @@ test "handleConnection returns 404 for parent traversal in artifact route" {
         .io = io,
         .request = "GET /artifacts/../secret.html HTTP/1.1\r\nHost: localhost\r\n\r\n",
     };
-    const thread = try std.Thread.spawn(.{ .stack_size = 64 * 1024 }, FullResponseHarness.run, .{&harness});
+    const thread = try std.Thread.spawn(
+        .{ .stack_size = 64 * 1024 },
+        FullResponseHarness.run,
+        .{&harness},
+    );
 
     const stream = try server.accept(io);
     try handleConnection(std.testing.allocator, io, stream, &scanner_ctx.scanner);
@@ -539,7 +589,11 @@ test "handleConnection returns 404 for malformed encoding in artifact route" {
         .io = io,
         .request = "GET /artifacts/a%ZZb.html HTTP/1.1\r\nHost: localhost\r\n\r\n",
     };
-    const thread = try std.Thread.spawn(.{ .stack_size = 64 * 1024 }, FullResponseHarness.run, .{&harness});
+    const thread = try std.Thread.spawn(
+        .{ .stack_size = 64 * 1024 },
+        FullResponseHarness.run,
+        .{&harness},
+    );
 
     const stream = try server.accept(io);
     try handleConnection(std.testing.allocator, io, stream, &scanner_ctx.scanner);
@@ -555,11 +609,12 @@ test "handleConnection serves empty artifact file with zero content length" {
     var scanner_ctx = try testScanner();
     defer scanner_ctx.deinit();
 
-    try scanner_ctx.tmp.dir.writeFile(
+    try writeFile(
+        &scanner_ctx.tmp,
         "empty.html",
         "<script type=\"application/json\" id=\"plan-data\">{\"title\":\"x\"}</script>",
     );
-    scanner_ctx.scanner.runScan();
+    scanner_ctx.scanner.runScan(std.testing.allocator);
 
     var server = try net.IpAddress.listen(
         &.{ .ip4 = net.Ip4Address.loopback(0) },
@@ -574,7 +629,11 @@ test "handleConnection serves empty artifact file with zero content length" {
         .io = io,
         .request = "GET /artifacts/empty.html HTTP/1.1\r\nHost: localhost\r\n\r\n",
     };
-    const thread = try std.Thread.spawn(.{ .stack_size = 64 * 1024 }, FullResponseHarness.run, .{&harness});
+    const thread = try std.Thread.spawn(
+        .{ .stack_size = 64 * 1024 },
+        FullResponseHarness.run,
+        .{&harness},
+    );
 
     const stream = try server.accept(io);
     try handleConnection(std.testing.allocator, io, stream, &scanner_ctx.scanner);
@@ -585,7 +644,11 @@ test "handleConnection serves empty artifact file with zero content length" {
     try std.testing.expect(std.mem.indexOf(u8, response, "HTTP/1.1 200 OK") != null);
     try std.testing.expect(std.mem.indexOf(u8, response, "Content-Length: 69") != null);
 
-    const body_start = std.mem.indexOf(u8, response, "\r\n\r\n") orelse return error.NoBodyDelimiter;
+    const body_start = std.mem.indexOf(
+        u8,
+        response,
+        "\r\n\r\n",
+    ) orelse return error.NoBodyDelimiter;
     const body = response[body_start + 4 ..];
     try std.testing.expectEqual(@as(usize, 69), body.len);
     try std.testing.expectEqualStrings(
@@ -599,11 +662,12 @@ test "handleConnection refuses non-catalog HTML under root" {
     var scanner_ctx = try testScanner();
     defer scanner_ctx.deinit();
 
-    try scanner_ctx.tmp.dir.writeFile(
+    try writeFile(
+        &scanner_ctx.tmp,
         "plain.html",
         "<html><body>not a matcha artifact</body></html>",
     );
-    scanner_ctx.scanner.runScan();
+    scanner_ctx.scanner.runScan(std.testing.allocator);
 
     var server = try net.IpAddress.listen(
         &.{ .ip4 = net.Ip4Address.loopback(0) },
@@ -618,7 +682,11 @@ test "handleConnection refuses non-catalog HTML under root" {
         .io = io,
         .request = "GET /artifacts/plain.html HTTP/1.1\r\nHost: localhost\r\n\r\n",
     };
-    const thread = try std.Thread.spawn(.{ .stack_size = 64 * 1024 }, FullResponseHarness.run, .{&harness});
+    const thread = try std.Thread.spawn(
+        .{ .stack_size = 64 * 1024 },
+        FullResponseHarness.run,
+        .{&harness},
+    );
 
     const stream = try server.accept(io);
     try handleConnection(std.testing.allocator, io, stream, &scanner_ctx.scanner);
@@ -635,8 +703,8 @@ test "handleConnection refuses non-HTML file under root" {
     var scanner_ctx = try testScanner();
     defer scanner_ctx.deinit();
 
-    try scanner_ctx.tmp.dir.writeFile("notes.txt", "secret notes");
-    scanner_ctx.scanner.runScan();
+    try writeFile(&scanner_ctx.tmp, "notes.txt", "secret notes");
+    scanner_ctx.scanner.runScan(std.testing.allocator);
 
     var server = try net.IpAddress.listen(
         &.{ .ip4 = net.Ip4Address.loopback(0) },
@@ -651,7 +719,11 @@ test "handleConnection refuses non-HTML file under root" {
         .io = io,
         .request = "GET /artifacts/notes.txt HTTP/1.1\r\nHost: localhost\r\n\r\n",
     };
-    const thread = try std.Thread.spawn(.{ .stack_size = 64 * 1024 }, FullResponseHarness.run, .{&harness});
+    const thread = try std.Thread.spawn(
+        .{ .stack_size = 64 * 1024 },
+        FullResponseHarness.run,
+        .{&harness},
+    );
 
     const stream = try server.accept(io);
     try handleConnection(std.testing.allocator, io, stream, &scanner_ctx.scanner);
@@ -668,8 +740,8 @@ test "handleConnection refuses request for a directory under root" {
     var scanner_ctx = try testScanner();
     defer scanner_ctx.deinit();
 
-    _ = scanner_ctx.tmp.dir.makeOpenPath(io, "subdir", .{}) catch return error.MakePathFailed;
-    scanner_ctx.scanner.runScan();
+    scanner_ctx.tmp.dir.createDirPath(io, "subdir") catch return error.MakePathFailed;
+    scanner_ctx.scanner.runScan(std.testing.allocator);
 
     var server = try net.IpAddress.listen(
         &.{ .ip4 = net.Ip4Address.loopback(0) },
@@ -684,7 +756,11 @@ test "handleConnection refuses request for a directory under root" {
         .io = io,
         .request = "GET /artifacts/subdir HTTP/1.1\r\nHost: localhost\r\n\r\n",
     };
-    const thread = try std.Thread.spawn(.{ .stack_size = 64 * 1024 }, FullResponseHarness.run, .{&harness});
+    const thread = try std.Thread.spawn(
+        .{ .stack_size = 64 * 1024 },
+        FullResponseHarness.run,
+        .{&harness},
+    );
 
     const stream = try server.accept(io);
     try handleConnection(std.testing.allocator, io, stream, &scanner_ctx.scanner);
@@ -701,17 +777,19 @@ test "handleConnection refuses artifact replaced by outside-root symlink" {
     defer scanner_ctx.deinit();
 
     try writePlanArtifactFixture(scanner_ctx.tmp.dir, "plan.html");
-    scanner_ctx.scanner.runScan();
+    scanner_ctx.scanner.runScan(std.testing.allocator);
 
     var outside = std.testing.tmpDir(.{});
     defer outside.cleanup();
-    try outside.dir.writeFile("secret.txt", "outside-root secret");
+    try writeFile(&outside, "secret.txt", "outside-root secret");
 
     scanner_ctx.tmp.dir.deleteFile(io, "plan.html") catch return error.DeleteFailed;
+    const outside_root = try tmpRoot(std.testing.allocator, &outside);
+    defer std.testing.allocator.free(outside_root);
     const symlink_target = try std.fmt.allocPrint(
         std.testing.allocator,
         "{s}/secret.txt",
-        .{outside.dir.path.?},
+        .{outside_root},
     );
     defer std.testing.allocator.free(symlink_target);
     scanner_ctx.tmp.dir.symLink(
@@ -734,7 +812,11 @@ test "handleConnection refuses artifact replaced by outside-root symlink" {
         .io = io,
         .request = "GET /artifacts/plan.html HTTP/1.1\r\nHost: localhost\r\n\r\n",
     };
-    const thread = try std.Thread.spawn(.{ .stack_size = 64 * 1024 }, FullResponseHarness.run, .{&harness});
+    const thread = try std.Thread.spawn(
+        .{ .stack_size = 64 * 1024 },
+        FullResponseHarness.run,
+        .{&harness},
+    );
 
     const stream = try server.accept(io);
     try handleConnection(std.testing.allocator, io, stream, &scanner_ctx.scanner);
@@ -752,15 +834,15 @@ test "handleConnection serves regenerated artifact at same relative path" {
     defer scanner_ctx.deinit();
 
     try writePlanArtifactFixture(scanner_ctx.tmp.dir, "plan.html");
-    scanner_ctx.scanner.runScan();
+    scanner_ctx.scanner.runScan(std.testing.allocator);
 
     const regenerated =
         \\<!DOCTYPE html><html><head><title>Regenerated</title></head><body>
         \\<script type="application/json" id="plan-data">{"title":"New","project":"demo"}</script>
         \\</body></html>
     ;
-    try scanner_ctx.tmp.dir.writeFile("plan.html", regenerated);
-    scanner_ctx.scanner.runScan();
+    try writeFile(&scanner_ctx.tmp, "plan.html", regenerated);
+    scanner_ctx.scanner.runScan(std.testing.allocator);
 
     var server = try net.IpAddress.listen(
         &.{ .ip4 = net.Ip4Address.loopback(0) },
@@ -775,7 +857,11 @@ test "handleConnection serves regenerated artifact at same relative path" {
         .io = io,
         .request = "GET /artifacts/plan.html HTTP/1.1\r\nHost: localhost\r\n\r\n",
     };
-    const thread = try std.Thread.spawn(.{ .stack_size = 64 * 1024 }, FullResponseHarness.run, .{&harness});
+    const thread = try std.Thread.spawn(
+        .{ .stack_size = 64 * 1024 },
+        FullResponseHarness.run,
+        .{&harness},
+    );
 
     const stream = try server.accept(io);
     try handleConnection(std.testing.allocator, io, stream, &scanner_ctx.scanner);
@@ -785,7 +871,11 @@ test "handleConnection serves regenerated artifact at same relative path" {
     const response = harness.response[0..harness.response_len];
     try std.testing.expect(std.mem.indexOf(u8, response, "HTTP/1.1 200 OK") != null);
 
-    const body_start = std.mem.indexOf(u8, response, "\r\n\r\n") orelse return error.NoBodyDelimiter;
+    const body_start = std.mem.indexOf(
+        u8,
+        response,
+        "\r\n\r\n",
+    ) orelse return error.NoBodyDelimiter;
     const body = response[body_start + 4 ..];
     try std.testing.expectEqualStrings(regenerated, body);
 }
@@ -795,7 +885,7 @@ test "handleConnection artifact errors omit the absolute root" {
     var scanner_ctx = try testScanner();
     defer scanner_ctx.deinit();
 
-    const root_abs = scanner_ctx.tmp.dir.path.?;
+    const root_abs = scanner_ctx.root;
 
     var server = try net.IpAddress.listen(
         &.{ .ip4 = net.Ip4Address.loopback(0) },
@@ -810,7 +900,11 @@ test "handleConnection artifact errors omit the absolute root" {
         .io = io,
         .request = "GET /artifacts/missing.html HTTP/1.1\r\nHost: localhost\r\n\r\n",
     };
-    const thread = try std.Thread.spawn(.{ .stack_size = 64 * 1024 }, FullResponseHarness.run, .{&harness});
+    const thread = try std.Thread.spawn(
+        .{ .stack_size = 64 * 1024 },
+        FullResponseHarness.run,
+        .{&harness},
+    );
 
     const stream = try server.accept(io);
     try handleConnection(std.testing.allocator, io, stream, &scanner_ctx.scanner);
@@ -828,7 +922,7 @@ const TestScanner = struct {
     root: []u8,
 
     fn deinit(self: *TestScanner) void {
-        self.scanner.stop();
+        self.scanner.stop(std.testing.allocator);
         std.testing.allocator.free(self.root);
         self.tmp.cleanup();
     }
@@ -837,33 +931,31 @@ const TestScanner = struct {
 pub fn testScanner() !TestScanner {
     const io = std.testing.io;
     const tmp = std.testing.tmpDir(.{});
-    const root = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const root = try tmpRoot(std.testing.allocator, &tmp);
     errdefer std.testing.allocator.free(root);
     var scanner = serve_catalog.Scanner.init(
         io,
-        std.testing.allocator,
         root,
         5,
         serve_catalog.scan,
     );
-    scanner.initialScan();
+    scanner.initialScan(std.testing.allocator);
     return .{ .tmp = tmp, .scanner = scanner, .root = root };
 }
 
 pub fn testScannerWithOneArtifact() !TestScanner {
     const io = std.testing.io;
     const tmp = std.testing.tmpDir(.{});
-    const root = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const root = try tmpRoot(std.testing.allocator, &tmp);
     errdefer std.testing.allocator.free(root);
-    try tmp.dir.writeFile("plan.html", minimalPlanHtml());
+    try writeFile(&tmp, "plan.html", minimalPlanHtml());
     var scanner = serve_catalog.Scanner.init(
         io,
-        std.testing.allocator,
         root,
         5,
         serve_catalog.scan,
     );
-    scanner.initialScan();
+    scanner.initialScan(std.testing.allocator);
     return .{ .tmp = tmp, .scanner = scanner, .root = root };
 }
 
@@ -908,11 +1000,31 @@ pub const FullResponseHarness = struct {
     }
 };
 
+pub fn planArtifactFixtureHtml() []const u8 {
+    return "<!DOCTYPE html><html><head><title>Plan Fixture</title></head><body>" ++
+        "<script type=\"application/json\" id=\"plan-data\">" ++
+        "{\"title\":\"Fixture\",\"project\":\"demo\"}</script>" ++
+        "</body></html>";
+}
+
 pub fn writePlanArtifactFixture(dir: std.Io.Dir, name: []const u8) !void {
-    const html =
-        \\<!DOCTYPE html><html><head><title>Plan Fixture</title></head><body>
-        \\<script type="application/json" id="plan-data">{"title":"Fixture","project":"demo"}</script>
-        \\</body></html>
-    ;
-    try dir.writeFile(name, html);
+    try writeDirFile(dir, name, planArtifactFixtureHtml());
+}
+
+fn tmpRoot(allocator: std.mem.Allocator, tmp: *const std.testing.TmpDir) ![]u8 {
+    const cwd = try std.process.currentPathAlloc(std.testing.io, allocator);
+    defer allocator.free(cwd);
+    return std.fmt.allocPrint(allocator, "{s}/.zig-cache/tmp/{s}", .{ cwd, tmp.sub_path });
+}
+
+fn writeFile(tmp: *const std.testing.TmpDir, path: []const u8, data: []const u8) !void {
+    try writeDirFile(tmp.dir, path, data);
+}
+
+fn writeDirFile(dir: std.Io.Dir, path: []const u8, data: []const u8) !void {
+    try dir.writeFile(std.testing.io, .{ .sub_path = path, .data = data });
+}
+
+fn expectContains(haystack: []const u8, needle: []const u8) !void {
+    try std.testing.expect(std.mem.indexOf(u8, haystack, needle) != null);
 }

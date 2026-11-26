@@ -30,12 +30,17 @@ pub const Event = struct {
     turn_id: ?[]const u8 = null,
 
     pub fn kind(self: Event) EventKind {
-        return kindFromName(self.hook_event_name);
+        std.debug.assert(self.hook_event_name == null or
+            self.hook_event_name.?.len <= std.math.maxInt(u32));
+        const resolved = kindFromName(self.hook_event_name);
+        std.debug.assert(self.hook_event_name != null or resolved == .unknown);
+        return resolved;
     }
 };
 
 pub fn kindFromName(name: ?[]const u8) EventKind {
     const value = name orelse return .unknown;
+    std.debug.assert(value.len <= std.math.maxInt(u32));
     if (std.mem.eql(u8, value, "SessionStart")) return .session_start;
     if (std.mem.eql(u8, value, "UserPromptSubmit")) return .user_prompt_submit;
     if (std.mem.eql(u8, value, "Stop")) return .stop;
@@ -44,19 +49,27 @@ pub fn kindFromName(name: ?[]const u8) EventKind {
 
 pub const EventParseError = std.mem.Allocator.Error || error{InvalidHookEvent};
 
-pub fn parseEvent(allocator: std.mem.Allocator, bytes: []const u8) EventParseError!std.json.Parsed(Event) {
+pub fn parseEvent(
+    allocator: std.mem.Allocator,
+    bytes: []const u8,
+) EventParseError!std.json.Parsed(Event) {
+    std.debug.assert(bytes.len <= std.math.maxInt(u32));
     const parsed = std.json.parseFromSlice(Event, allocator, bytes, .{
         .ignore_unknown_fields = true,
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidHookEvent,
     };
+    std.debug.assert(parsed.value.hook_event_name == null or
+        parsed.value.hook_event_name.?.len <= bytes.len);
+    std.debug.assert(parsed.value.session_id == null or parsed.value.session_id.?.len <= bytes.len);
     return parsed;
 }
 
 const Source = enum { startup, resumed, clear, compact };
 
 fn sourceFromName(name: []const u8) ?Source {
+    std.debug.assert(name.len <= std.math.maxInt(u32));
     if (std.mem.eql(u8, name, "startup")) return .startup;
     if (std.mem.eql(u8, name, "resume")) return .resumed;
     if (std.mem.eql(u8, name, "clear")) return .clear;
@@ -73,6 +86,8 @@ pub fn handle(
     stdout: *std.Io.Writer,
     stderr: *std.Io.Writer,
 ) !void {
+    std.debug.assert(input.len <= std.math.maxInt(u32));
+    std.debug.assert(input.len <= max_event_bytes);
     var parsed = parseEvent(allocator, input) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.InvalidHookEvent => {
@@ -85,8 +100,23 @@ pub fn handle(
     if (etiquette_hooks.isManagedChild(environment)) return;
 
     switch (parsed.value.kind()) {
-        .session_start => try handleSessionStart(allocator, io, environment, options, parsed.value, stdout, stderr),
-        .user_prompt_submit => try handleUserPromptSubmit(allocator, io, options, parsed.value, stdout, stderr),
+        .session_start => try handleSessionStart(
+            allocator,
+            io,
+            environment,
+            options,
+            parsed.value,
+            stdout,
+            stderr,
+        ),
+        .user_prompt_submit => try handleUserPromptSubmit(
+            allocator,
+            io,
+            options,
+            parsed.value,
+            stdout,
+            stderr,
+        ),
         .stop, .unknown => {},
     }
 }
@@ -107,30 +137,49 @@ fn handleUserPromptSubmit(
         try stderr.writeAll("Droid UserPromptSubmit hook: session_id is empty or too long.\n");
         return;
     }
+    std.debug.assert(session_id.len > 0);
+    std.debug.assert(session_id.len <= etiquette_hooks.max_session_id_bytes);
 
     const turn_id = (try turnIdAlloc(allocator, io, event, stderr)) orelse return;
     defer allocator.free(turn_id);
+    std.debug.assert(turn_id.len > 0);
 
     var store = etiquette_hooks.StateStore.init(allocator, io, options.state_root) catch |err| {
-        try stderr.print("Droid UserPromptSubmit hook: cannot resolve state directory: {s}\n", .{@errorName(err)});
+        try stderr.print(
+            "Droid UserPromptSubmit hook: cannot resolve state directory: {s}\n",
+            .{@errorName(err)},
+        );
         return;
     };
     defer store.deinit();
 
-    const result = store.submit(etiquette_hooks.harness_droid, session_id, turn_id) catch |err| switch (err) {
+    const result = store.submit(
+        etiquette_hooks.harness_droid,
+        session_id,
+        turn_id,
+    ) catch |err| switch (err) {
         error.InvalidTurnId => {
             try stderr.writeAll("Droid UserPromptSubmit hook: message_id is empty or too long.\n");
             return;
         },
         else => {
-            try stderr.print("Droid UserPromptSubmit hook: cannot record submission: {s}\n", .{@errorName(err)});
+            try stderr.print(
+                "Droid UserPromptSubmit hook: cannot record submission: {s}\n",
+                .{@errorName(err)},
+            );
             return;
         },
     };
     if (result != .reminder) return;
+    std.debug.assert(etiquette.reminder_sentence.len > 0);
 
-    const encoded = try etiquette_hooks.contextAllocFor(allocator, "UserPromptSubmit", etiquette.reminder_sentence);
+    const encoded = try etiquette_hooks.contextAllocFor(
+        allocator,
+        "UserPromptSubmit",
+        etiquette.reminder_sentence,
+    );
     defer allocator.free(encoded);
+    std.debug.assert(encoded.len > etiquette.reminder_sentence.len);
     try stdout.writeAll(encoded);
     try stdout.writeByte('\n');
 }
@@ -146,6 +195,8 @@ fn turnIdAlloc(
             try stderr.writeAll("Droid UserPromptSubmit hook: message_id is empty or too long.\n");
             return null;
         }
+        std.debug.assert(message_id.len > 0);
+        std.debug.assert(message_id.len <= etiquette_hooks.max_turn_id_bytes);
         return try allocator.dupe(u8, message_id);
     }
 
@@ -153,10 +204,12 @@ fn turnIdAlloc(
     io.random(&random_bytes);
     const random_value = std.mem.readInt(u64, &random_bytes, .big);
     const timestamp = std.Io.Clock.real.now(io).toMilliseconds();
-    return try std.fmt.allocPrint(allocator, "noid-{x}-{x:0>16}", .{
+    const turn_id = try std.fmt.allocPrint(allocator, "noid-{x}-{x:0>16}", .{
         @as(u64, @intCast(@max(0, timestamp))),
         random_value,
     });
+    std.debug.assert(turn_id.len > "noid-".len + 16);
+    return turn_id;
 }
 
 fn handleSessionStart(
@@ -184,6 +237,9 @@ fn handleSessionStart(
         try stderr.writeAll("Droid SessionStart hook: cwd is empty.\n");
         return;
     }
+    std.debug.assert(session_id.len > 0);
+    std.debug.assert(session_id.len <= etiquette_hooks.max_session_id_bytes);
+    std.debug.assert(cwd.len > 0);
     const source = sourceFromName(event.source orelse {
         try stderr.writeAll("Droid SessionStart hook: missing source.\n");
         return;
@@ -192,6 +248,33 @@ fn handleSessionStart(
         return;
     };
 
+    const previous_id = try previousSessionId(event, stderr);
+
+    var store = etiquette_hooks.StateStore.init(allocator, io, options.state_root) catch |err| {
+        try stderr.print(
+            "Droid SessionStart hook: cannot resolve state directory: {s}\n",
+            .{@errorName(err)},
+        );
+        return;
+    };
+    defer store.deinit();
+
+    const presence = resolvePresence(&store, previous_id, session_id, cwd, stderr) catch return;
+    try dispatchSource(
+        allocator,
+        io,
+        environment,
+        options,
+        source,
+        session_id,
+        cwd,
+        presence,
+        stdout,
+        stderr,
+    );
+}
+
+fn previousSessionId(event: Event, stderr: *std.Io.Writer) !?[]const u8 {
     var previous_id = event.previous_session_id;
     if (previous_id) |value| {
         if (!etiquette_hooks.validSessionId(value)) {
@@ -199,55 +282,114 @@ fn handleSessionStart(
             previous_id = null;
         }
     }
+    std.debug.assert(previous_id == null or
+        etiquette_hooks.validSessionId(previous_id.?));
+    return previous_id;
+}
 
-    var store = etiquette_hooks.StateStore.init(allocator, io, options.state_root) catch |err| {
-        try stderr.print("Droid SessionStart hook: cannot resolve state directory: {s}\n", .{@errorName(err)});
-        return;
-    };
-    defer store.deinit();
+const SessionPresence = struct {
+    before: bool = false,
+    inherited: bool = false,
+    after: bool = false,
+};
 
-    const present_before = store.hasSession(etiquette_hooks.harness_droid, session_id) catch |err| {
-        try stderr.print("Droid SessionStart hook: cannot inspect session: {s}\n", .{@errorName(err)});
-        return;
-    };
+fn resolvePresence(
+    store: *const etiquette_hooks.StateStore,
+    previous_id: ?[]const u8,
+    session_id: []const u8,
+    cwd: []const u8,
+    stderr: *std.Io.Writer,
+) !SessionPresence {
+    std.debug.assert(session_id.len > 0);
+    std.debug.assert(cwd.len > 0);
+    std.debug.assert(previous_id == null or etiquette_hooks.validSessionId(previous_id.?));
 
+    const before = try sessionPresent(store, session_id, stderr);
     var inherited = false;
-    if (!present_before) {
+    if (!before) {
         if (previous_id) |value| {
             if (!std.mem.eql(u8, value, session_id)) {
-                const carry = store.carryOver(etiquette_hooks.harness_droid, value, session_id, cwd) catch |err| {
-                    try stderr.print("Droid SessionStart hook: cannot carry session state: {s}\n", .{@errorName(err)});
-                    return;
-                };
-                inherited = carry == .carried;
+                inherited = try carryOverSession(store, value, session_id, cwd, stderr) == .carried;
             }
         }
     }
+    std.debug.assert(!inherited or !before);
 
-    const present_after = if (inherited)
-        true
-    else
-        store.hasSession(etiquette_hooks.harness_droid, session_id) catch |err| {
-            try stderr.print("Droid SessionStart hook: cannot inspect session: {s}\n", .{@errorName(err)});
-            return;
-        };
+    const after = if (inherited) true else try sessionPresent(store, session_id, stderr);
+    std.debug.assert(previous_id == null or previous_id.?.len > 0);
+    return .{ .before = before, .inherited = inherited, .after = after };
+}
 
+fn sessionPresent(
+    store: *const etiquette_hooks.StateStore,
+    session_id: []const u8,
+    stderr: *std.Io.Writer,
+) !bool {
+    std.debug.assert(session_id.len > 0);
+    std.debug.assert(session_id.len <= etiquette_hooks.max_session_id_bytes);
+    return store.hasSession(etiquette_hooks.harness_droid, session_id) catch |err| {
+        try stderr.print(
+            "Droid SessionStart hook: cannot inspect session: {s}\n",
+            .{@errorName(err)},
+        );
+        return err;
+    };
+}
+
+fn carryOverSession(
+    store: *const etiquette_hooks.StateStore,
+    previous_id: []const u8,
+    session_id: []const u8,
+    cwd: []const u8,
+    stderr: *std.Io.Writer,
+) !etiquette_hooks.CarryResult {
+    std.debug.assert(previous_id.len > 0);
+    std.debug.assert(session_id.len > 0);
+    std.debug.assert(cwd.len > 0);
+    return store.carryOver(
+        etiquette_hooks.harness_droid,
+        previous_id,
+        session_id,
+        cwd,
+    ) catch |err| {
+        try stderr.print(
+            "Droid SessionStart hook: cannot carry session state: {s}\n",
+            .{@errorName(err)},
+        );
+        return err;
+    };
+}
+
+fn dispatchSource(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    environment: *const std.process.Environ.Map,
+    options: HandleOptions,
+    source: Source,
+    session_id: []const u8,
+    cwd: []const u8,
+    presence: SessionPresence,
+    stdout: *std.Io.Writer,
+    stderr: *std.Io.Writer,
+) !void {
+    std.debug.assert(session_id.len > 0);
+    std.debug.assert(cwd.len > 0);
     switch (source) {
         .startup, .clear => {
-            if (present_before) return;
-            if (inherited) {
+            if (presence.before) return;
+            if (presence.inherited) {
                 try emitExistingBlock(allocator, io, cwd, stdout, stderr);
                 return;
             }
-            if (present_after) return;
+            if (presence.after) return;
             try startAndEmit(allocator, io, environment, options, session_id, cwd, stdout, stderr);
         },
         .resumed => {
-            if (present_before or inherited or present_after) return;
+            if (presence.before or presence.inherited or presence.after) return;
             try startAndEmit(allocator, io, environment, options, session_id, cwd, stdout, stderr);
         },
         .compact => {
-            if (present_after) {
+            if (presence.after) {
                 try emitExistingBlock(allocator, io, cwd, stdout, stderr);
                 return;
             }
@@ -266,8 +408,11 @@ fn startAndEmit(
     stdout: *std.Io.Writer,
     stderr: *std.Io.Writer,
 ) !void {
+    std.debug.assert(session_id.len > 0);
+    std.debug.assert(cwd.len > 0);
     const interval = options.startup_interval.get() catch |err| interval: {
-        try stderr.print("Droid SessionStart hook: cannot read reminder interval: {s}; using {d}.\n", .{
+        try stderr.print("Droid SessionStart hook: cannot read reminder interval: " ++
+            "{s}; using {d}.\n", .{
             @errorName(err),
             etiquette.default_reminder_every,
         });
@@ -275,7 +420,10 @@ fn startAndEmit(
     };
 
     var store = etiquette_hooks.StateStore.init(allocator, io, options.state_root) catch |err| {
-        try stderr.print("Droid SessionStart hook: cannot resolve state directory: {s}\n", .{@errorName(err)});
+        try stderr.print(
+            "Droid SessionStart hook: cannot resolve state directory: {s}\n",
+            .{@errorName(err)},
+        );
         return;
     };
     defer store.deinit();
@@ -293,11 +441,15 @@ fn startAndEmit(
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
-            try stderr.print("Droid SessionStart hook: cannot record session: {s}\n", .{@errorName(err)});
+            try stderr.print(
+                "Droid SessionStart hook: cannot record session: {s}\n",
+                .{@errorName(err)},
+            );
             return;
         },
     } orelse return;
     defer allocator.free(block);
+    std.debug.assert(block.len > 0);
     try emitBlock(allocator, block, stdout);
 }
 
@@ -308,17 +460,24 @@ fn emitExistingBlock(
     stdout: *std.Io.Writer,
     stderr: *std.Io.Writer,
 ) !void {
+    std.debug.assert(cwd.len > 0);
     const block = etiquette.loadBlock(allocator, io, cwd, stderr) catch |err| {
-        try stderr.print("Droid SessionStart hook: cannot load etiquette: {s}\n", .{@errorName(err)});
+        try stderr.print(
+            "Droid SessionStart hook: cannot load etiquette: {s}\n",
+            .{@errorName(err)},
+        );
         return;
     } orelse return;
     defer allocator.free(block);
+    std.debug.assert(block.len > 0);
     try emitBlock(allocator, block, stdout);
 }
 
 fn emitBlock(allocator: std.mem.Allocator, block: []const u8, stdout: *std.Io.Writer) !void {
+    std.debug.assert(block.len > 0);
     const encoded = try etiquette_hooks.contextAllocFor(allocator, "SessionStart", block);
     defer allocator.free(encoded);
+    std.debug.assert(encoded.len > block.len);
     try stdout.writeAll(encoded);
     try stdout.writeByte('\n');
 }

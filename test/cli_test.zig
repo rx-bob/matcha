@@ -65,12 +65,19 @@ test "interactive line reads consume the delimiter between prompts" {
             .err => return error.TestUnexpectedResult,
         }
     }
-    try std.testing.expectEqual(std.meta.Tag(DirectoryAcquireResult).err, std.meta.activeTag(takeInputLine(a, &reader)));
+    try std.testing.expectEqual(
+        std.meta.Tag(DirectoryAcquireResult).err,
+        std.meta.activeTag(takeInputLine(a, &reader)),
+    );
 }
 
 test "render path normalization returns owned copies for ordinary paths" {
     const allocator = std.testing.allocator;
-    var options: RenderOptions = .{ .target = .plan, .input = "relative/input.json", .output = "dist/output.html" };
+    var options: RenderOptions = .{
+        .target = .plan,
+        .input = "relative/input.json",
+        .output = "dist/output.html",
+    };
     const normalized = normalizeRenderPaths(allocator, &options);
     try std.testing.expect(normalized == .ok);
     defer allocator.free(options.input);
@@ -94,13 +101,21 @@ test "root help aliases print help" {
         var stderr_buffer: [128]u8 = undefined;
         var stdout: std.Io.Writer = .fixed(&stdout_buffer);
         var stderr: std.Io.Writer = .fixed(&stderr_buffer);
-        const code = try runArgs(std.testing.allocator, &.{alias}, std.testing.io, &stdout, &stderr);
+        const code = try runArgs(
+            std.testing.allocator,
+            &.{alias},
+            std.testing.io,
+            &stdout,
+            &stderr,
+        );
         const output = stdout_buffer[0..stdout.end];
 
         try std.testing.expectEqual(ExitCode.ok, code);
         try std.testing.expect(std.mem.indexOf(u8, output, "matcha plan --help") != null);
         try std.testing.expect(std.mem.indexOf(u8, output, "matcha map --help") != null);
-        try std.testing.expect(std.mem.indexOf(u8, output, "Print a matcha plan as TOON to stdout") != null);
+        try std.testing.expect(
+            std.mem.indexOf(u8, output, "Print a matcha plan as TOON to stdout") != null,
+        );
         try std.testing.expect(std.mem.indexOf(u8, output, "help, --help, -h") != null);
         try std.testing.expectEqual(@as(usize, 0), stderr.end);
     }
@@ -114,7 +129,13 @@ test "root version aliases print current CLI version" {
         var stderr_buffer: [128]u8 = undefined;
         var stdout: std.Io.Writer = .fixed(&stdout_buffer);
         var stderr: std.Io.Writer = .fixed(&stderr_buffer);
-        const code = try runArgs(std.testing.allocator, &.{alias}, std.testing.io, &stdout, &stderr);
+        const code = try runArgs(
+            std.testing.allocator,
+            &.{alias},
+            std.testing.io,
+            &stdout,
+            &stderr,
+        );
 
         try std.testing.expectEqual(ExitCode.ok, code);
         try std.testing.expectEqualStrings("matcha 0.1.0\n", stdout_buffer[0..stdout.end]);
@@ -134,7 +155,9 @@ test "usage includes embedded plan and map format instructions" {
     try std.testing.expect(std.mem.indexOf(u8, output, "matcha usage for LLMs") != null);
     try std.testing.expect(std.mem.indexOf(u8, output, "Reading plans as TOON:") != null);
     try std.testing.expect(std.mem.indexOf(u8, output, "Plan input format:") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "  Output exactly one JSON object and nothing else.") != null);
+    try std.testing.expect(
+        std.mem.indexOf(u8, output, "  Output exactly one JSON object and nothing else.") != null,
+    );
     try std.testing.expect(std.mem.indexOf(u8, output, "\"heroTitle\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, output, "\"firstStorySummary\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, output, "\"shortTitle\"") != null);
@@ -198,7 +221,11 @@ test "plan read accepts raw JSON input path" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const input_path = try std.fmt.allocPrint(std.testing.allocator, "{s}/plan.json", .{tmp.dir.path.?});
+    const input_path = try std.fmt.allocPrint(
+        std.testing.allocator,
+        "{s}/plan.json",
+        .{tmp.dir.path.?},
+    );
     defer std.testing.allocator.free(input_path);
     try tmp.dir.writeFile("plan.json", "{\"title\":\"Raw JSON Plan\",\"schemaVersion\":1}\n");
 
@@ -207,7 +234,13 @@ test "plan read accepts raw JSON input path" {
     var stdout: std.Io.Writer = .fixed(&stdout_buffer);
     var stderr: std.Io.Writer = .fixed(&stderr_buffer);
 
-    const code = try runArgs(std.testing.allocator, &.{ "plan", "read", input_path }, std.testing.io, &stdout, &stderr);
+    const code = try runArgs(
+        std.testing.allocator,
+        &.{ "plan", "read", input_path },
+        std.testing.io,
+        &stdout,
+        &stderr,
+    );
     const output = stdout_buffer[0..stdout.end];
 
     try std.testing.expectEqual(ExitCode.ok, code);
@@ -220,7 +253,11 @@ test "plan read accepts generated plan HTML input path" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const input_path = try std.fmt.allocPrint(std.testing.allocator, "{s}/plan.html", .{tmp.dir.path.?});
+    const input_path = try std.fmt.allocPrint(
+        std.testing.allocator,
+        "{s}/plan.html",
+        .{tmp.dir.path.?},
+    );
     defer std.testing.allocator.free(input_path);
     try tmp.dir.writeFile("plan.html",
         \\<html><body>
@@ -235,7 +272,13 @@ test "plan read accepts generated plan HTML input path" {
     var stdout: std.Io.Writer = .fixed(&stdout_buffer);
     var stderr: std.Io.Writer = .fixed(&stderr_buffer);
 
-    const code = try runArgs(std.testing.allocator, &.{ "plan", "read", input_path }, std.testing.io, &stdout, &stderr);
+    const code = try runArgs(
+        std.testing.allocator,
+        &.{ "plan", "read", input_path },
+        std.testing.io,
+        &stdout,
+        &stderr,
+    );
     const output = stdout_buffer[0..stdout.end];
 
     try std.testing.expectEqual(ExitCode.ok, code);
@@ -250,9 +293,17 @@ test "plan read rejects missing and extra arguments with usage" {
     var stdout: std.Io.Writer = .fixed(&stdout_buffer);
     var stderr: std.Io.Writer = .fixed(&stderr_buffer);
 
-    const missing_arg_code = try runArgs(std.testing.allocator, &.{ "plan", "read" }, std.testing.io, &stdout, &stderr);
+    const missing_arg_code = try runArgs(
+        std.testing.allocator,
+        &.{ "plan", "read" },
+        std.testing.io,
+        &stdout,
+        &stderr,
+    );
     try std.testing.expectEqual(ExitCode.usage, missing_arg_code);
-    try std.testing.expect(std.mem.indexOf(u8, stderr_buffer[0..stderr.end], "Usage: matcha plan read <path>") != null);
+    try std.testing.expect(
+        std.mem.indexOf(u8, stderr_buffer[0..stderr.end], "Usage: matcha plan read <path>") != null,
+    );
 
     stdout.end = 0;
     stderr.end = 0;
@@ -263,7 +314,9 @@ test "plan read rejects missing and extra arguments with usage" {
         &stderr,
     );
     try std.testing.expectEqual(ExitCode.usage, extra_arg_code);
-    try std.testing.expect(std.mem.indexOf(u8, stderr_buffer[0..stderr.end], "Usage: matcha plan read <path>") != null);
+    try std.testing.expect(
+        std.mem.indexOf(u8, stderr_buffer[0..stderr.end], "Usage: matcha plan read <path>") != null,
+    );
     try std.testing.expectEqual(@as(usize, 0), stdout.end);
 }
 
@@ -271,7 +324,11 @@ test "plan read rejects unsupported non-json non-plan-html input" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const input_path = try std.fmt.allocPrint(std.testing.allocator, "{s}/unsupported.txt", .{tmp.dir.path.?});
+    const input_path = try std.fmt.allocPrint(
+        std.testing.allocator,
+        "{s}/unsupported.txt",
+        .{tmp.dir.path.?},
+    );
     defer std.testing.allocator.free(input_path);
     try tmp.dir.writeFile("unsupported.txt", "this is not json or plan html");
 
@@ -280,9 +337,17 @@ test "plan read rejects unsupported non-json non-plan-html input" {
     var stdout: std.Io.Writer = .fixed(&stdout_buffer);
     var stderr: std.Io.Writer = .fixed(&stderr_buffer);
 
-    const code = try runArgs(std.testing.allocator, &.{ "plan", "read", input_path }, std.testing.io, &stdout, &stderr);
+    const code = try runArgs(
+        std.testing.allocator,
+        &.{ "plan", "read", input_path },
+        std.testing.io,
+        &stdout,
+        &stderr,
+    );
     try std.testing.expectEqual(ExitCode.failure, code);
-    try std.testing.expect(std.mem.indexOf(u8, stderr_buffer[0..stderr.end], "Unsupported input:") != null);
+    try std.testing.expect(
+        std.mem.indexOf(u8, stderr_buffer[0..stderr.end], "Unsupported input:") != null,
+    );
     try std.testing.expectEqual(@as(usize, 0), stdout.end);
 }
 
@@ -292,10 +357,18 @@ test "plan read rejects flag-like arguments" {
     var stdout: std.Io.Writer = .fixed(&stdout_buffer);
     var stderr: std.Io.Writer = .fixed(&stderr_buffer);
 
-    const code = try runArgs(std.testing.allocator, &.{ "plan", "read", "--output", "ignored.md" }, std.testing.io, &stdout, &stderr);
+    const code = try runArgs(
+        std.testing.allocator,
+        &.{ "plan", "read", "--output", "ignored.md" },
+        std.testing.io,
+        &stdout,
+        &stderr,
+    );
 
     try std.testing.expectEqual(ExitCode.usage, code);
-    try std.testing.expect(std.mem.indexOf(u8, stderr_buffer[0..stderr.end], "Usage: matcha plan read <path>") != null);
+    try std.testing.expect(
+        std.mem.indexOf(u8, stderr_buffer[0..stderr.end], "Usage: matcha plan read <path>") != null,
+    );
     try std.testing.expectEqual(@as(usize, 0), stdout.end);
 }
 
@@ -305,10 +378,18 @@ test "plan read fixture output is stable and stdout-only" {
     const cwd = try std.process.currentPathAlloc(std.testing.io, allocator);
     defer allocator.free(cwd);
 
-    const sample_plan_path = try std.fmt.allocPrint(allocator, "{s}/examples/sample_plan.json", .{cwd});
+    const sample_plan_path = try std.fmt.allocPrint(
+        allocator,
+        "{s}/examples/sample_plan.json",
+        .{cwd},
+    );
     defer allocator.free(sample_plan_path);
 
-    const expected_path = try std.fmt.allocPrint(allocator, "{s}/testdata/sample_plan.toon", .{cwd});
+    const expected_path = try std.fmt.allocPrint(
+        allocator,
+        "{s}/testdata/sample_plan.toon",
+        .{cwd},
+    );
     defer allocator.free(expected_path);
 
     const expected_toon = try std.Io.Dir.cwd().readFileAlloc(
@@ -330,9 +411,16 @@ test "plan read fixture output is stable and stdout-only" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const input_path = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/sample_plan.json", .{tmp.sub_path});
+    const input_path = try std.fmt.allocPrint(
+        allocator,
+        ".zig-cache/tmp/{s}/sample_plan.json",
+        .{tmp.sub_path},
+    );
     defer allocator.free(input_path);
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "sample_plan.json", .data = plan_contents });
+    try tmp.dir.writeFile(
+        std.testing.io,
+        .{ .sub_path = "sample_plan.json", .data = plan_contents },
+    );
 
     var start_count: usize = 0;
     var initial_entry_iterator = tmp.dir.iterate();
@@ -347,7 +435,13 @@ test "plan read fixture output is stable and stdout-only" {
 
     try std.testing.expect(expected_toon.len < stdout_buffer.len);
 
-    const first_code = try runArgs(std.testing.allocator, &.{ "plan", "read", input_path }, std.testing.io, &stdout, &stderr);
+    const first_code = try runArgs(
+        std.testing.allocator,
+        &.{ "plan", "read", input_path },
+        std.testing.io,
+        &stdout,
+        &stderr,
+    );
     const first_output = stdout_buffer[0..stdout.end];
     try std.testing.expectEqual(ExitCode.ok, first_code);
     try std.testing.expectEqual(@as(usize, 0), stderr.end);
@@ -355,7 +449,13 @@ test "plan read fixture output is stable and stdout-only" {
 
     stdout.end = 0;
     stderr.end = 0;
-    const second_code = try runArgs(std.testing.allocator, &.{ "plan", "read", input_path }, std.testing.io, &stdout, &stderr);
+    const second_code = try runArgs(
+        std.testing.allocator,
+        &.{ "plan", "read", input_path },
+        std.testing.io,
+        &stdout,
+        &stderr,
+    );
     const second_output = stdout_buffer[0..stdout.end];
     try std.testing.expectEqual(ExitCode.ok, second_code);
     try std.testing.expectEqualStrings(first_output, second_output);
@@ -372,9 +472,15 @@ test "plan read fixture output is stable and stdout-only" {
 
 test "render command rejects missing flag values" {
     try expectMissingValue("-i", parseRenderOptions(.plan, &.{"-i"}));
-    try expectMissingValue("--input", parseRenderOptions(.plan, &.{ "--input", "--output", "dist/plan.html" }));
+    try expectMissingValue(
+        "--input",
+        parseRenderOptions(.plan, &.{ "--input", "--output", "dist/plan.html" }),
+    );
     try expectMissingValue("-o", parseRenderOptions(.map, &.{"-o"}));
-    try expectMissingValue("--output", parseRenderOptions(.map, &.{ "--output", "-i", "sample_map.json" }));
+    try expectMissingValue(
+        "--output",
+        parseRenderOptions(.map, &.{ "--output", "-i", "sample_map.json" }),
+    );
 }
 
 test "render command rejects unknown options" {
@@ -388,11 +494,19 @@ test "runArgs reports render option errors to stderr" {
     var stdout: std.Io.Writer = .fixed(&stdout_buffer);
     var stderr: std.Io.Writer = .fixed(&stderr_buffer);
 
-    const code = try runArgs(std.testing.allocator, &.{ "plan", "--wat" }, std.testing.io, &stdout, &stderr);
+    const code = try runArgs(
+        std.testing.allocator,
+        &.{ "plan", "--wat" },
+        std.testing.io,
+        &stdout,
+        &stderr,
+    );
 
     try std.testing.expectEqual(ExitCode.usage, code);
     try std.testing.expectEqual(@as(usize, 0), stdout.end);
-    try std.testing.expect(std.mem.indexOf(u8, stderr_buffer[0..stderr.end], "Unknown option: --wat") != null);
+    try std.testing.expect(
+        std.mem.indexOf(u8, stderr_buffer[0..stderr.end], "Unknown option: --wat") != null,
+    );
 }
 
 test "render command help aliases print subcommand help" {
@@ -401,16 +515,30 @@ test "render command help aliases print subcommand help" {
     var stdout: std.Io.Writer = .fixed(&stdout_buffer);
     var stderr: std.Io.Writer = .fixed(&stderr_buffer);
 
-    const plan_code = try runArgs(std.testing.allocator, &.{ "plan", "--help" }, std.testing.io, &stdout, &stderr);
+    const plan_code = try runArgs(
+        std.testing.allocator,
+        &.{ "plan", "--help" },
+        std.testing.io,
+        &stdout,
+        &stderr,
+    );
     const plan_output = stdout_buffer[0..stdout.end];
     try std.testing.expectEqual(ExitCode.ok, plan_code);
     try std.testing.expect(std.mem.indexOf(u8, plan_output, "matcha plan") != null);
     try std.testing.expect(std.mem.indexOf(u8, plan_output, "Plan input format:") != null);
-    try std.testing.expect(std.mem.indexOf(u8, plan_output, "Print a matcha plan as TOON to stdout") != null);
+    try std.testing.expect(
+        std.mem.indexOf(u8, plan_output, "Print a matcha plan as TOON to stdout") != null,
+    );
 
     stdout = .fixed(&stdout_buffer);
     stderr = .fixed(&stderr_buffer);
-    const map_code = try runArgs(std.testing.allocator, &.{ "map", "-h" }, std.testing.io, &stdout, &stderr);
+    const map_code = try runArgs(
+        std.testing.allocator,
+        &.{ "map", "-h" },
+        std.testing.io,
+        &stdout,
+        &stderr,
+    );
     const map_output = stdout_buffer[0..stdout.end];
     try std.testing.expectEqual(ExitCode.ok, map_code);
     try std.testing.expect(std.mem.indexOf(u8, map_output, "matcha map") != null);
@@ -429,7 +557,13 @@ test "unknown root command prints help then error and exits non-zero" {
 
     try std.testing.expectEqual(ExitCode.usage, code);
     try std.testing.expect(std.mem.indexOf(u8, output, "Commands:") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "usage            Explain CLI usage and input formats for LLMs") != null);
+    try std.testing.expect(
+        std.mem.indexOf(
+            u8,
+            output,
+            "usage            Explain CLI usage and input formats for LLMs",
+        ) != null,
+    );
     try std.testing.expect(std.mem.indexOf(u8, error_output, "Unknown command: nope") != null);
 }
 
@@ -451,10 +585,17 @@ test "runArgs validates input file JSON before writing output" {
     var stdout: std.Io.Writer = .fixed(&stdout_buffer);
     var stderr: std.Io.Writer = .fixed(&stderr_buffer);
 
-    const code = try runArgs(std.testing.allocator, &.{ "plan", "--input", valid_input, "--output", output_path }, std.testing.io, &stdout, &stderr);
+    const code = try runArgs(
+        std.testing.allocator,
+        &.{ "plan", "--input", valid_input, "--output", output_path },
+        std.testing.io,
+        &stdout,
+        &stderr,
+    );
 
     try std.testing.expectEqual(ExitCode.ok, code);
-    try std.testing.expect(std.mem.indexOf(u8, stdout_buffer[0..stdout.end], "Wrote " ++ output_path) != null);
+    try std.testing.expect(std.mem.indexOf(u8, stdout_buffer[0..stdout.end], "Wrote " ++
+        output_path) != null);
     try std.testing.expectEqual(@as(usize, 0), stderr.end);
 }
 
@@ -470,12 +611,22 @@ test "runArgs reports missing input files as user-facing errors" {
     var stdout: std.Io.Writer = .fixed(&stdout_buffer);
     var stderr: std.Io.Writer = .fixed(&stderr_buffer);
 
-    const code = try runArgs(std.testing.allocator, &.{ "plan", "--input", missing_input, "--output", output_path }, std.testing.io, &stdout, &stderr);
+    const code = try runArgs(
+        std.testing.allocator,
+        &.{ "plan", "--input", missing_input, "--output", output_path },
+        std.testing.io,
+        &stdout,
+        &stderr,
+    );
 
     try std.testing.expectEqual(ExitCode.failure, code);
     try std.testing.expectEqual(@as(usize, 0), stdout.end);
-    try std.testing.expect(std.mem.indexOf(u8, stderr_buffer[0..stderr.end], "Cannot read ") != null);
-    try std.testing.expect(std.mem.indexOf(u8, stderr_buffer[0..stderr.end], missing_input) != null);
+    try std.testing.expect(
+        std.mem.indexOf(u8, stderr_buffer[0..stderr.end], "Cannot read ") != null,
+    );
+    try std.testing.expect(
+        std.mem.indexOf(u8, stderr_buffer[0..stderr.end], missing_input) != null,
+    );
 }
 
 test "runArgs reports invalid JSON as user-facing errors" {
@@ -496,12 +647,22 @@ test "runArgs reports invalid JSON as user-facing errors" {
     var stdout: std.Io.Writer = .fixed(&stdout_buffer);
     var stderr: std.Io.Writer = .fixed(&stderr_buffer);
 
-    const code = try runArgs(std.testing.allocator, &.{ "plan", "--input", invalid_input, "--output", output_path }, std.testing.io, &stdout, &stderr);
+    const code = try runArgs(
+        std.testing.allocator,
+        &.{ "plan", "--input", invalid_input, "--output", output_path },
+        std.testing.io,
+        &stdout,
+        &stderr,
+    );
 
     try std.testing.expectEqual(ExitCode.failure, code);
     try std.testing.expectEqual(@as(usize, 0), stdout.end);
-    try std.testing.expect(std.mem.indexOf(u8, stderr_buffer[0..stderr.end], "Invalid JSON in ") != null);
-    try std.testing.expect(std.mem.indexOf(u8, stderr_buffer[0..stderr.end], invalid_input) != null);
+    try std.testing.expect(
+        std.mem.indexOf(u8, stderr_buffer[0..stderr.end], "Invalid JSON in ") != null,
+    );
+    try std.testing.expect(
+        std.mem.indexOf(u8, stderr_buffer[0..stderr.end], invalid_input) != null,
+    );
 }
 
 test "runArgs uses default plan path contract in temporary working directory" {
@@ -510,7 +671,11 @@ test "runArgs uses default plan path contract in temporary working directory" {
     const original_cwd = try std.process.currentPathAlloc(std.testing.io, allocator);
     defer allocator.free(original_cwd);
 
-    const sample_plan_path = try std.fmt.allocPrint(allocator, "{s}/examples/sample_plan.json", .{original_cwd});
+    const sample_plan_path = try std.fmt.allocPrint(
+        allocator,
+        "{s}/examples/sample_plan.json",
+        .{original_cwd},
+    );
     defer allocator.free(sample_plan_path);
     const sample_plan = try std.Io.Dir.cwd().readFileAlloc(
         std.testing.io,
@@ -527,7 +692,10 @@ test "runArgs uses default plan path contract in temporary working directory" {
     defer allocator.free(tmp_path);
 
     try tmp.dir.createDirPath(std.testing.io, "examples");
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "examples/sample_plan.json", .data = sample_plan });
+    try tmp.dir.writeFile(
+        std.testing.io,
+        .{ .sub_path = "examples/sample_plan.json", .data = sample_plan },
+    );
     defer _ = std.Io.chdir(original_cwd) catch {};
     try std.Io.chdir(tmp_path);
 
@@ -548,7 +716,9 @@ test "runArgs uses default plan path contract in temporary working directory" {
     const html = try file.readToEndAlloc(allocator, 1024 * 1024);
     defer allocator.free(html);
 
-    try std.testing.expect(std.mem.indexOf(u8, html, "<title>SwiftUI Calculator Implementation Plan</title>") != null);
+    try std.testing.expect(
+        std.mem.indexOf(u8, html, "<title>SwiftUI Calculator Implementation Plan</title>") != null,
+    );
     try std.testing.expect(std.mem.indexOf(u8, html, "id=\"plan-data\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, html, "window.PLAN_DATA") != null);
     try std.testing.expect(std.mem.indexOf(u8, html, "matcha-plan-theme") != null);
@@ -560,7 +730,11 @@ test "runArgs uses default map path contract in temporary working directory" {
     const original_cwd = try std.process.currentPathAlloc(std.testing.io, allocator);
     defer allocator.free(original_cwd);
 
-    const sample_map_path = try std.fmt.allocPrint(allocator, "{s}/examples/sample_map.json", .{original_cwd});
+    const sample_map_path = try std.fmt.allocPrint(
+        allocator,
+        "{s}/examples/sample_map.json",
+        .{original_cwd},
+    );
     defer allocator.free(sample_map_path);
     const sample_map = try std.Io.Dir.cwd().readFileAlloc(
         std.testing.io,
@@ -577,7 +751,10 @@ test "runArgs uses default map path contract in temporary working directory" {
     defer allocator.free(tmp_path);
 
     try tmp.dir.createDirPath(std.testing.io, "examples");
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "examples/sample_map.json", .data = sample_map });
+    try tmp.dir.writeFile(
+        std.testing.io,
+        .{ .sub_path = "examples/sample_map.json", .data = sample_map },
+    );
     defer _ = std.Io.chdir(original_cwd) catch {};
     try std.Io.chdir(tmp_path);
 
@@ -598,7 +775,9 @@ test "runArgs uses default map path contract in temporary working directory" {
     const html = try file.readToEndAlloc(allocator, 1024 * 1024);
     defer allocator.free(html);
 
-    try std.testing.expect(std.mem.indexOf(u8, html, "<title>Matcha Plan And Map Renderer</title>") != null);
+    try std.testing.expect(
+        std.mem.indexOf(u8, html, "<title>Matcha Plan And Map Renderer</title>") != null,
+    );
     try std.testing.expect(std.mem.indexOf(u8, html, "id=\"map-data\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, html, "window.MAP_DATA") != null);
     try std.testing.expect(std.mem.indexOf(u8, html, "matcha-map-theme") != null);
@@ -626,39 +805,59 @@ test "runArgs explicit input/output paths for plan and map write expected HTML m
 
     const map_input_file = try tmp.dir.createFile("map-input.json", .{ .truncate = true });
     defer map_input_file.close();
-    try map_input_file.writeAll("{\"title\":\"Map Explicit Fixture\",\"schemaVersion\":1,\"diagramKind\":\"mixed\"}\n");
+    try map_input_file.writeAll(
+        "{\"title\":\"Map Explicit Fixture\",\"schemaVersion\":1,\"diagramKind\":\"mixed\"}\n",
+    );
 
     var stdout_buffer: [256]u8 = undefined;
     var stderr_buffer: [64]u8 = undefined;
     var stdout: std.Io.Writer = .fixed(&stdout_buffer);
     var stderr: std.Io.Writer = .fixed(&stderr_buffer);
 
-    const plan_code = try runArgs(std.testing.allocator, &.{ "plan", "--input", plan_input, "--output", plan_output }, std.testing.io, &stdout, &stderr);
+    const plan_code = try runArgs(
+        std.testing.allocator,
+        &.{ "plan", "--input", plan_input, "--output", plan_output },
+        std.testing.io,
+        &stdout,
+        &stderr,
+    );
     try std.testing.expectEqual(ExitCode.ok, plan_code);
-    try std.testing.expect(std.mem.indexOf(u8, stdout_buffer[0..stdout.end], "Wrote " ++ plan_output) != null);
+    try std.testing.expect(std.mem.indexOf(u8, stdout_buffer[0..stdout.end], "Wrote " ++
+        plan_output) != null);
     try std.testing.expectEqual(@as(usize, 0), stderr.end);
 
     const plan_file = try std.Io.Dir.openFileAbsolute(std.testing.io, plan_output, .{});
     defer plan_file.close();
     const plan_html = try plan_file.readToEndAlloc(allocator, 1024 * 1024);
     defer allocator.free(plan_html);
-    try std.testing.expect(std.mem.indexOf(u8, plan_html, "<title>Plan Explicit Fixture</title>") != null);
+    try std.testing.expect(
+        std.mem.indexOf(u8, plan_html, "<title>Plan Explicit Fixture</title>") != null,
+    );
     try std.testing.expect(std.mem.indexOf(u8, plan_html, "id=\"sidebar\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, plan_html, "window.PLAN_DATA") != null);
     try std.testing.expect(std.mem.indexOf(u8, plan_html, "matcha-plan-theme") != null);
 
     stdout = .fixed(&stdout_buffer);
     stderr = .fixed(&stderr_buffer);
-    const map_code = try runArgs(std.testing.allocator, &.{ "map", "--input", map_input, "--output", map_output }, std.testing.io, &stdout, &stderr);
+    const map_code = try runArgs(
+        std.testing.allocator,
+        &.{ "map", "--input", map_input, "--output", map_output },
+        std.testing.io,
+        &stdout,
+        &stderr,
+    );
     try std.testing.expectEqual(ExitCode.ok, map_code);
-    try std.testing.expect(std.mem.indexOf(u8, stdout_buffer[0..stdout.end], "Wrote " ++ map_output) != null);
+    try std.testing.expect(std.mem.indexOf(u8, stdout_buffer[0..stdout.end], "Wrote " ++
+        map_output) != null);
     try std.testing.expectEqual(@as(usize, 0), stderr.end);
 
     const map_file = try std.Io.Dir.openFileAbsolute(std.testing.io, map_output, .{});
     defer map_file.close();
     const map_html = try map_file.readToEndAlloc(allocator, 1024 * 1024);
     defer allocator.free(map_html);
-    try std.testing.expect(std.mem.indexOf(u8, map_html, "<title>Map Explicit Fixture</title>") != null);
+    try std.testing.expect(
+        std.mem.indexOf(u8, map_html, "<title>Map Explicit Fixture</title>") != null,
+    );
     try std.testing.expect(std.mem.indexOf(u8, map_html, "id=\"map-root\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, map_html, "window.MAP_DATA") != null);
     try std.testing.expect(std.mem.indexOf(u8, map_html, "matcha-map-theme") != null);
@@ -670,7 +869,13 @@ test "serve --help prints subcommand help" {
     var stdout: std.Io.Writer = .fixed(&stdout_buffer);
     var stderr: std.Io.Writer = .fixed(&stderr_buffer);
 
-    const code = try runArgs(std.testing.allocator, &.{ "serve", "--help" }, std.testing.io, &stdout, &stderr);
+    const code = try runArgs(
+        std.testing.allocator,
+        &.{ "serve", "--help" },
+        std.testing.io,
+        &stdout,
+        &stderr,
+    );
     const output = stdout_buffer[0..stdout.end];
     try std.testing.expectEqual(ExitCode.ok, code);
     try std.testing.expect(std.mem.indexOf(u8, output, "matcha serve") != null);
@@ -695,9 +900,17 @@ test "serve -h alias prints subcommand help" {
     var stdout: std.Io.Writer = .fixed(&stdout_buffer);
     var stderr: std.Io.Writer = .fixed(&stderr_buffer);
 
-    const code = try runArgs(std.testing.allocator, &.{ "serve", "-h" }, std.testing.io, &stdout, &stderr);
+    const code = try runArgs(
+        std.testing.allocator,
+        &.{ "serve", "-h" },
+        std.testing.io,
+        &stdout,
+        &stderr,
+    );
     try std.testing.expectEqual(ExitCode.ok, code);
-    try std.testing.expect(std.mem.indexOf(u8, stdout_buffer[0..stdout.end], "matcha serve") != null);
+    try std.testing.expect(
+        std.mem.indexOf(u8, stdout_buffer[0..stdout.end], "matcha serve") != null,
+    );
 }
 
 test "serve accepts a real directory and reports validation" {
@@ -743,8 +956,12 @@ test "serve rejects a missing directory with usage in non-interactive mode" {
         runner.runner(),
     );
     try std.testing.expectEqual(ExitCode.usage, code);
-    try std.testing.expect(std.mem.indexOf(u8, stderr_buffer[0..stderr.end], "Missing value for directory") != null);
-    try std.testing.expect(std.mem.indexOf(u8, stderr_buffer[0..stderr.end], "Usage: matcha serve") != null);
+    try std.testing.expect(
+        std.mem.indexOf(u8, stderr_buffer[0..stderr.end], "Missing value for directory") != null,
+    );
+    try std.testing.expect(
+        std.mem.indexOf(u8, stderr_buffer[0..stderr.end], "Usage: matcha serve") != null,
+    );
     try std.testing.expectEqual(@as(usize, 0), stdout.end);
     try std.testing.expect(!harness.readLineCalled());
     try std.testing.expect(runner.last_options == null);
@@ -798,7 +1015,9 @@ test "serve prompts interactively and accepts a valid entered directory" {
     );
     try std.testing.expectEqual(ExitCode.ok, code);
     try std.testing.expect(harness.readLineCalled());
-    try std.testing.expect(std.mem.indexOf(u8, stdout_buffer[0..stdout.end], "Directory to serve:") != null);
+    try std.testing.expect(
+        std.mem.indexOf(u8, stdout_buffer[0..stdout.end], "Directory to serve:") != null,
+    );
     try std.testing.expect(runner.last_options != null);
     try std.testing.expectEqualStrings(tmp.dir.path.?, runner.last_options.?.directory);
 }
@@ -872,8 +1091,12 @@ test "serve interactive empty response fails without re-prompting" {
     );
     try std.testing.expectEqual(ExitCode.usage, code);
     try std.testing.expect(harness.readLineCalled());
-    try std.testing.expect(std.mem.indexOf(u8, stderr_buffer[0..stderr.end], "Missing value for directory") != null);
-    try std.testing.expect(std.mem.indexOf(u8, stderr_buffer[0..stderr.end], "Usage: matcha serve") != null);
+    try std.testing.expect(
+        std.mem.indexOf(u8, stderr_buffer[0..stderr.end], "Missing value for directory") != null,
+    );
+    try std.testing.expect(
+        std.mem.indexOf(u8, stderr_buffer[0..stderr.end], "Usage: matcha serve") != null,
+    );
 }
 
 test "serve interactive end-of-file fails without re-prompting" {
@@ -898,7 +1121,9 @@ test "serve interactive end-of-file fails without re-prompting" {
     );
     try std.testing.expectEqual(ExitCode.usage, code);
     try std.testing.expect(harness.readLineCalled());
-    try std.testing.expect(std.mem.indexOf(u8, stderr_buffer[0..stderr.end], "Missing value for directory") != null);
+    try std.testing.expect(
+        std.mem.indexOf(u8, stderr_buffer[0..stderr.end], "Missing value for directory") != null,
+    );
 }
 
 test "serve interactive invalid entered directory fails with not a directory" {
@@ -923,7 +1148,9 @@ test "serve interactive invalid entered directory fails with not a directory" {
         runner.runner(),
     );
     try std.testing.expectEqual(ExitCode.usage, code);
-    try std.testing.expect(std.mem.indexOf(u8, stderr_buffer[0..stderr.end], "Not a directory:") != null);
+    try std.testing.expect(
+        std.mem.indexOf(u8, stderr_buffer[0..stderr.end], "Not a directory:") != null,
+    );
 }
 
 test "serve explicit directory never triggers a prompt" {
@@ -960,9 +1187,17 @@ test "serve rejects an invalid directory with not a directory error" {
     var stdout: std.Io.Writer = .fixed(&stdout_buffer);
     var stderr: std.Io.Writer = .fixed(&stderr_buffer);
 
-    const code = try runArgs(std.testing.allocator, &.{ "serve", "/tmp/matcha-nonexistent-xyz-12345" }, std.testing.io, &stdout, &stderr);
+    const code = try runArgs(
+        std.testing.allocator,
+        &.{ "serve", "/tmp/matcha-nonexistent-xyz-12345" },
+        std.testing.io,
+        &stdout,
+        &stderr,
+    );
     try std.testing.expectEqual(ExitCode.usage, code);
-    try std.testing.expect(std.mem.indexOf(u8, stderr_buffer[0..stderr.end], "Not a directory:") != null);
+    try std.testing.expect(
+        std.mem.indexOf(u8, stderr_buffer[0..stderr.end], "Not a directory:") != null,
+    );
     try std.testing.expectEqual(@as(usize, 0), stdout.end);
 }
 
@@ -975,10 +1210,20 @@ test "serve rejects extra positional arguments" {
     var stdout: std.Io.Writer = .fixed(&stdout_buffer);
     var stderr: std.Io.Writer = .fixed(&stderr_buffer);
 
-    const code = try runArgs(std.testing.allocator, &.{ "serve", tmp.dir.path.?, "/extra" }, std.testing.io, &stdout, &stderr);
+    const code = try runArgs(
+        std.testing.allocator,
+        &.{ "serve", tmp.dir.path.?, "/extra" },
+        std.testing.io,
+        &stdout,
+        &stderr,
+    );
     try std.testing.expectEqual(ExitCode.usage, code);
-    try std.testing.expect(std.mem.indexOf(u8, stderr_buffer[0..stderr.end], "Unexpected argument:") != null);
-    try std.testing.expect(std.mem.indexOf(u8, stderr_buffer[0..stderr.end], "Usage: matcha serve") != null);
+    try std.testing.expect(
+        std.mem.indexOf(u8, stderr_buffer[0..stderr.end], "Unexpected argument:") != null,
+    );
+    try std.testing.expect(
+        std.mem.indexOf(u8, stderr_buffer[0..stderr.end], "Usage: matcha serve") != null,
+    );
 }
 
 test "serve rejects invalid port" {
@@ -990,10 +1235,20 @@ test "serve rejects invalid port" {
     var stdout: std.Io.Writer = .fixed(&stdout_buffer);
     var stderr: std.Io.Writer = .fixed(&stderr_buffer);
 
-    const code = try runArgs(std.testing.allocator, &.{ "serve", "--port", "abc", tmp.dir.path.? }, std.testing.io, &stdout, &stderr);
+    const code = try runArgs(
+        std.testing.allocator,
+        &.{ "serve", "--port", "abc", tmp.dir.path.? },
+        std.testing.io,
+        &stdout,
+        &stderr,
+    );
     try std.testing.expectEqual(ExitCode.usage, code);
-    try std.testing.expect(std.mem.indexOf(u8, stderr_buffer[0..stderr.end], "Invalid port:") != null);
-    try std.testing.expect(std.mem.indexOf(u8, stderr_buffer[0..stderr.end], "Usage: matcha serve") != null);
+    try std.testing.expect(
+        std.mem.indexOf(u8, stderr_buffer[0..stderr.end], "Invalid port:") != null,
+    );
+    try std.testing.expect(
+        std.mem.indexOf(u8, stderr_buffer[0..stderr.end], "Usage: matcha serve") != null,
+    );
 }
 
 test "serve rejects invalid interval" {
@@ -1005,9 +1260,17 @@ test "serve rejects invalid interval" {
     var stdout: std.Io.Writer = .fixed(&stdout_buffer);
     var stderr: std.Io.Writer = .fixed(&stderr_buffer);
 
-    const code = try runArgs(std.testing.allocator, &.{ "serve", "--interval", "0", tmp.dir.path.? }, std.testing.io, &stdout, &stderr);
+    const code = try runArgs(
+        std.testing.allocator,
+        &.{ "serve", "--interval", "0", tmp.dir.path.? },
+        std.testing.io,
+        &stdout,
+        &stderr,
+    );
     try std.testing.expectEqual(ExitCode.usage, code);
-    try std.testing.expect(std.mem.indexOf(u8, stderr_buffer[0..stderr.end], "Invalid interval:") != null);
+    try std.testing.expect(
+        std.mem.indexOf(u8, stderr_buffer[0..stderr.end], "Invalid interval:") != null,
+    );
 }
 
 test "serve rejects unknown flag" {
@@ -1019,15 +1282,27 @@ test "serve rejects unknown flag" {
     var stdout: std.Io.Writer = .fixed(&stdout_buffer);
     var stderr: std.Io.Writer = .fixed(&stderr_buffer);
 
-    const code = try runArgs(std.testing.allocator, &.{ "serve", "--theme", "dracula", tmp.dir.path.? }, std.testing.io, &stdout, &stderr);
+    const code = try runArgs(
+        std.testing.allocator,
+        &.{ "serve", "--theme", "dracula", tmp.dir.path.? },
+        std.testing.io,
+        &stdout,
+        &stderr,
+    );
     try std.testing.expectEqual(ExitCode.usage, code);
-    try std.testing.expect(std.mem.indexOf(u8, stderr_buffer[0..stderr.end], "Unknown option:") != null);
+    try std.testing.expect(
+        std.mem.indexOf(u8, stderr_buffer[0..stderr.end], "Unknown option:") != null,
+    );
 }
 
 test "serve rejects a file path as directory" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const file_path = try std.fmt.allocPrint(std.testing.allocator, "{s}/not-a-dir.txt", .{tmp.dir.path.?});
+    const file_path = try std.fmt.allocPrint(
+        std.testing.allocator,
+        "{s}/not-a-dir.txt",
+        .{tmp.dir.path.?},
+    );
     defer std.testing.allocator.free(file_path);
     try tmp.dir.writeFile("not-a-dir.txt", "data");
 
@@ -1036,9 +1311,17 @@ test "serve rejects a file path as directory" {
     var stdout: std.Io.Writer = .fixed(&stdout_buffer);
     var stderr: std.Io.Writer = .fixed(&stderr_buffer);
 
-    const code = try runArgs(std.testing.allocator, &.{ "serve", file_path }, std.testing.io, &stdout, &stderr);
+    const code = try runArgs(
+        std.testing.allocator,
+        &.{ "serve", file_path },
+        std.testing.io,
+        &stdout,
+        &stderr,
+    );
     try std.testing.expectEqual(ExitCode.usage, code);
-    try std.testing.expect(std.mem.indexOf(u8, stderr_buffer[0..stderr.end], "Not a directory:") != null);
+    try std.testing.expect(
+        std.mem.indexOf(u8, stderr_buffer[0..stderr.end], "Not a directory:") != null,
+    );
 }
 
 test "root help mentions serve command" {
@@ -1050,7 +1333,13 @@ test "root help mentions serve command" {
     const code = try runArgs(std.testing.allocator, &.{"help"}, std.testing.io, &stdout, &stderr);
     const output = stdout_buffer[0..stdout.end];
     try std.testing.expectEqual(ExitCode.ok, code);
-    try std.testing.expect(std.mem.indexOf(u8, output, "serve            Serve generated Matcha HTML artifacts on the local network") != null);
+    try std.testing.expect(
+        std.mem.indexOf(
+            u8,
+            output,
+            "serve            Serve generated Matcha HTML artifacts on the local network",
+        ) != null,
+    );
     try std.testing.expect(std.mem.indexOf(u8, output, "matcha serve --help") != null);
 }
 
@@ -1060,7 +1349,13 @@ test "existing plan and map behavior unchanged by serve addition" {
         var stderr_buffer: [128]u8 = undefined;
         var stdout: std.Io.Writer = .fixed(&stdout_buffer);
         var stderr: std.Io.Writer = .fixed(&stderr_buffer);
-        const code = try runArgs(std.testing.allocator, &.{"version"}, std.testing.io, &stdout, &stderr);
+        const code = try runArgs(
+            std.testing.allocator,
+            &.{"version"},
+            std.testing.io,
+            &stdout,
+            &stderr,
+        );
         try std.testing.expectEqual(ExitCode.ok, code);
         try std.testing.expectEqualStrings("matcha 0.1.0\n", stdout_buffer[0..stdout.end]);
     }
@@ -1070,9 +1365,17 @@ test "existing plan and map behavior unchanged by serve addition" {
         var stderr_buffer: [128]u8 = undefined;
         var stdout: std.Io.Writer = .fixed(&stdout_buffer);
         var stderr: std.Io.Writer = .fixed(&stderr_buffer);
-        const code = try runArgs(std.testing.allocator, &.{ "plan", "--wat" }, std.testing.io, &stdout, &stderr);
+        const code = try runArgs(
+            std.testing.allocator,
+            &.{ "plan", "--wat" },
+            std.testing.io,
+            &stdout,
+            &stderr,
+        );
         try std.testing.expectEqual(ExitCode.usage, code);
-        try std.testing.expect(std.mem.indexOf(u8, stderr_buffer[0..stderr.end], "Unknown option: --wat") != null);
+        try std.testing.expect(
+            std.mem.indexOf(u8, stderr_buffer[0..stderr.end], "Unknown option: --wat") != null,
+        );
     }
 
     {
@@ -1080,9 +1383,17 @@ test "existing plan and map behavior unchanged by serve addition" {
         var stderr_buffer: [128]u8 = undefined;
         var stdout: std.Io.Writer = .fixed(&stdout_buffer);
         var stderr: std.Io.Writer = .fixed(&stderr_buffer);
-        const code = try runArgs(std.testing.allocator, &.{ "map", "--wat" }, std.testing.io, &stdout, &stderr);
+        const code = try runArgs(
+            std.testing.allocator,
+            &.{ "map", "--wat" },
+            std.testing.io,
+            &stdout,
+            &stderr,
+        );
         try std.testing.expectEqual(ExitCode.usage, code);
-        try std.testing.expect(std.mem.indexOf(u8, stderr_buffer[0..stderr.end], "Unknown option: --wat") != null);
+        try std.testing.expect(
+            std.mem.indexOf(u8, stderr_buffer[0..stderr.end], "Unknown option: --wat") != null,
+        );
     }
 
     {
@@ -1090,19 +1401,31 @@ test "existing plan and map behavior unchanged by serve addition" {
         var stderr_buffer: [128]u8 = undefined;
         var stdout: std.Io.Writer = .fixed(&stdout_buffer);
         var stderr: std.Io.Writer = .fixed(&stderr_buffer);
-        const code = try runArgs(std.testing.allocator, &.{"nope"}, std.testing.io, &stdout, &stderr);
+        const code = try runArgs(
+            std.testing.allocator,
+            &.{"nope"},
+            std.testing.io,
+            &stdout,
+            &stderr,
+        );
         try std.testing.expectEqual(ExitCode.usage, code);
-        try std.testing.expect(std.mem.indexOf(u8, stderr_buffer[0..stderr.end], "Unknown command: nope") != null);
+        try std.testing.expect(
+            std.mem.indexOf(u8, stderr_buffer[0..stderr.end], "Unknown command: nope") != null,
+        );
     }
 }
 
 test "loop CLI help, list, show, update, and verify callbacks" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const store_root = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const store_root = try std.fmt.allocPrint(
+        std.testing.allocator,
+        ".zig-cache/tmp/{s}",
+        .{tmp.sub_path},
+    );
     defer std.testing.allocator.free(store_root);
     var store = try loop_store.Store.init(std.testing.allocator, std.testing.io, store_root);
-    defer store.deinit();
+    defer store.deinit(std.testing.allocator);
     const state: loop_store.LoopState = .{
         .id = "6722c1a0-0001",
         .backend = .codex,
@@ -1114,69 +1437,148 @@ test "loop CLI help, list, show, update, and verify callbacks" {
         .tokens_used = 99,
         .blocked_strikes = 0,
     };
-    try store.createLoop(state);
-    try store.appendTurnLog(state.id, .{ .turn = 1, .role = .worker, .backend = .codex, .outcome = .continued, .summary = "implemented core" });
+    try store.createLoop(std.testing.allocator, state);
+    try store.appendTurnLog(
+        std.testing.allocator,
+        state.id,
+        .{
+            .turn = 1,
+            .role = .worker,
+            .backend = .codex,
+            .outcome = .continued,
+            .summary = "implemented core",
+        },
+    );
 
     var stdout_buffer: [4096]u8 = undefined;
     var stderr_buffer: [1024]u8 = undefined;
     var stdout: std.Io.Writer = .fixed(&stdout_buffer);
     var stderr: std.Io.Writer = .fixed(&stderr_buffer);
-    var code = try runArgsWithLoopStoreRoot(std.testing.allocator, &.{ "loop", "--help" }, std.testing.io, &stdout, &stderr, store_root);
+    var code = try runArgsWithLoopStoreRoot(
+        std.testing.allocator,
+        &.{ "loop", "--help" },
+        std.testing.io,
+        &stdout,
+        &stderr,
+        store_root,
+    );
     try std.testing.expectEqual(ExitCode.ok, code);
-    try std.testing.expect(std.mem.indexOf(u8, stdout_buffer[0..stdout.end], "matcha loop") != null);
-    for ([_][]const u8{ "piped stdin", "--prompt-file", "--verifier-arg", "--reasoning-effort", "--env-file", "--path-prepend", "--log-dir", "--sandbox", "--yolo", "current ambient env", "logging failures" }) |fragment| {
+    try std.testing.expect(
+        std.mem.indexOf(u8, stdout_buffer[0..stdout.end], "matcha loop") != null,
+    );
+    for ([_][]const u8{
+        "piped stdin",
+        "--prompt-file",
+        "--verifier-arg",
+        "--reasoning-effort",
+        "--env-file",
+        "--path-prepend",
+        "--log-dir",
+        "--sandbox",
+        "--yolo",
+        "current ambient env",
+        "logging failures",
+    }) |fragment| {
         try std.testing.expect(std.mem.indexOf(u8, stdout_buffer[0..stdout.end], fragment) != null);
     }
 
     stdout = .fixed(&stdout_buffer);
     stderr = .fixed(&stderr_buffer);
-    code = try runArgsWithLoopStoreRoot(std.testing.allocator, &.{ "loop", "list" }, std.testing.io, &stdout, &stderr, store_root);
+    code = try runArgsWithLoopStoreRoot(
+        std.testing.allocator,
+        &.{ "loop", "list" },
+        std.testing.io,
+        &stdout,
+        &stderr,
+        store_root,
+    );
     try std.testing.expectEqual(ExitCode.ok, code);
-    try std.testing.expect(std.mem.indexOf(u8, stdout_buffer[0..stdout.end], "repair the edge case") != null);
+    try std.testing.expect(
+        std.mem.indexOf(u8, stdout_buffer[0..stdout.end], "repair the edge case") != null,
+    );
 
     stdout = .fixed(&stdout_buffer);
     stderr = .fixed(&stderr_buffer);
-    code = try runArgsWithLoopStoreRoot(std.testing.allocator, &.{ "loop", "show", state.id }, std.testing.io, &stdout, &stderr, store_root);
+    code = try runArgsWithLoopStoreRoot(
+        std.testing.allocator,
+        &.{ "loop", "show", state.id },
+        std.testing.io,
+        &stdout,
+        &stderr,
+        store_root,
+    );
     try std.testing.expectEqual(ExitCode.ok, code);
-    try std.testing.expect(std.mem.indexOf(u8, stdout_buffer[0..stdout.end], "implemented core") != null);
+    try std.testing.expect(
+        std.mem.indexOf(u8, stdout_buffer[0..stdout.end], "implemented core") != null,
+    );
 
     var strike: u8 = 1;
     while (strike <= loop_store.max_blocked_strikes) : (strike += 1) {
         stdout = .fixed(&stdout_buffer);
         stderr = .fixed(&stderr_buffer);
-        code = try runArgsWithLoopStoreRoot(std.testing.allocator, &.{ "loop", "update", state.id, "--status", "blocked", "--summary", "blocked step" }, std.testing.io, &stdout, &stderr, store_root);
+        code = try runArgsWithLoopStoreRoot(
+            std.testing.allocator,
+            &.{ "loop", "update", state.id, "--status", "blocked", "--summary", "blocked step" },
+            std.testing.io,
+            &stdout,
+            &stderr,
+            store_root,
+        );
         try std.testing.expectEqual(ExitCode.ok, code);
-        var loaded = try store.loadState(state.id);
+        var loaded = try store.loadState(std.testing.allocator, state.id);
         defer loaded.deinit();
-        try std.testing.expectEqual(if (strike == loop_store.max_blocked_strikes) loop_store.LoopStatus.blocked else loop_store.LoopStatus.active, loaded.value.status);
+        try std.testing.expectEqual(
+            if (strike == loop_store.max_blocked_strikes)
+                loop_store.LoopStatus.blocked
+            else
+                loop_store.LoopStatus.active,
+            loaded.value.status,
+        );
         try std.testing.expectEqual(strike, loaded.value.blocked_strikes);
     }
 
-    var loaded = try store.loadState(state.id);
+    var loaded = try store.loadState(std.testing.allocator, state.id);
     defer loaded.deinit();
     var active = loaded.value;
     active.status = .active;
     active.verify_enabled = true;
     active.blocked_strikes = 2;
-    try store.saveState(active);
+    try store.saveState(std.testing.allocator, active);
     stdout = .fixed(&stdout_buffer);
     stderr = .fixed(&stderr_buffer);
-    code = try runArgsWithLoopStoreRoot(std.testing.allocator, &.{ "loop", "update", state.id, "--status", "complete", "--summary", "ready" }, std.testing.io, &stdout, &stderr, store_root);
+    code = try runArgsWithLoopStoreRoot(
+        std.testing.allocator,
+        &.{ "loop", "update", state.id, "--status", "complete", "--summary", "ready" },
+        std.testing.io,
+        &stdout,
+        &stderr,
+        store_root,
+    );
     try std.testing.expectEqual(ExitCode.ok, code);
-    var verifying = try store.loadState(state.id);
+    var verifying = try store.loadState(std.testing.allocator, state.id);
     defer verifying.deinit();
     try std.testing.expectEqual(loop_store.LoopStatus.verifying, verifying.value.status);
     try std.testing.expectEqualStrings("ready", verifying.value.completion_summary.?);
 
     stdout = .fixed(&stdout_buffer);
     stderr = .fixed(&stderr_buffer);
-    code = try runArgsWithLoopStoreRoot(std.testing.allocator, &.{ "loop", "verify", state.id, "--fail", "--reason", "missing edge test" }, std.testing.io, &stdout, &stderr, store_root);
+    code = try runArgsWithLoopStoreRoot(
+        std.testing.allocator,
+        &.{ "loop", "verify", state.id, "--fail", "--reason", "missing edge test" },
+        std.testing.io,
+        &stdout,
+        &stderr,
+        store_root,
+    );
     try std.testing.expectEqual(ExitCode.ok, code);
-    var rejected = try store.loadState(state.id);
+    var rejected = try store.loadState(std.testing.allocator, state.id);
     defer rejected.deinit();
     try std.testing.expectEqual(loop_store.LoopStatus.active, rejected.value.status);
     try std.testing.expectEqual(@as(u8, 0), rejected.value.blocked_strikes);
-    try std.testing.expectEqualStrings("missing edge test", rejected.value.last_verifier_feedback.?);
+    try std.testing.expectEqualStrings(
+        "missing edge test",
+        rejected.value.last_verifier_feedback.?,
+    );
 }
 
 test "loop resume CLI accepts last and injects the changed objective" {
@@ -1186,7 +1588,7 @@ test "loop resume CLI accepts last and injects the changed objective" {
     const store_root = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
     defer allocator.free(store_root);
     var store = try loop_store.Store.init(allocator, std.testing.io, store_root);
-    defer store.deinit();
+    defer store.deinit(std.testing.allocator);
     const cwd = try std.process.currentPathAlloc(std.testing.io, allocator);
     defer allocator.free(cwd);
     const state: loop_store.LoopState = .{
@@ -1200,7 +1602,7 @@ test "loop resume CLI accepts last and injects the changed objective" {
         .updated_at_ms = 100,
         .blocked_strikes = 2,
     };
-    try store.createLoop(state);
+    try store.createLoop(std.testing.allocator, state);
     var env = std.process.Environ.Map.init(allocator);
     defer env.deinit();
     var fake = ResumeCliFake{ .allocator = allocator, .store = &store };
@@ -1209,12 +1611,23 @@ test "loop resume CLI accepts last and injects the changed objective" {
     var stderr_buffer: [4096]u8 = undefined;
     var stdout: std.Io.Writer = .fixed(&stdout_buffer);
     var stderr: std.Io.Writer = .fixed(&stderr_buffer);
-    const code = try runArgsRuntime(std.testing.allocator, &.{ "loop", "resume", "--last", "--objective", "updated objective" }, std.testing.io, &stdout, &stderr, store_root, &env, fake.runner());
+    const code = try runArgsRuntime(
+        std.testing.allocator,
+        &.{ "loop", "resume", "--last", "--objective", "updated objective" },
+        std.testing.io,
+        &stdout,
+        &stderr,
+        store_root,
+        &env,
+        fake.runner(),
+    );
     try std.testing.expectEqual(ExitCode.ok, code);
     try std.testing.expect(fake.resumed);
     try std.testing.expect(std.mem.indexOf(u8, fake.prompt.?, "updated objective") != null);
-    try std.testing.expect(std.mem.indexOf(u8, fake.prompt.?, "objective was updated by the user") != null);
-    var after = try store.loadState(state.id);
+    try std.testing.expect(
+        std.mem.indexOf(u8, fake.prompt.?, "objective was updated by the user") != null,
+    );
+    var after = try store.loadState(std.testing.allocator, state.id);
     defer after.deinit();
     try std.testing.expectEqualStrings("updated objective", after.value.objective);
     try std.testing.expectEqual(@as(u8, 0), after.value.blocked_strikes);
@@ -1228,7 +1641,7 @@ test "loop resume CLI accepts an explicit loop id" {
     const store_root = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
     defer allocator.free(store_root);
     var store = try loop_store.Store.init(allocator, std.testing.io, store_root);
-    defer store.deinit();
+    defer store.deinit(std.testing.allocator);
     const cwd = try std.process.currentPathAlloc(std.testing.io, allocator);
     defer allocator.free(cwd);
     const state: loop_store.LoopState = .{
@@ -1241,7 +1654,7 @@ test "loop resume CLI accepts an explicit loop id" {
         .started_at_ms = 100,
         .updated_at_ms = 100,
     };
-    try store.createLoop(state);
+    try store.createLoop(std.testing.allocator, state);
     var env = std.process.Environ.Map.init(allocator);
     defer env.deinit();
     var fake = ResumeCliFake{ .allocator = allocator, .store = &store };
@@ -1250,7 +1663,16 @@ test "loop resume CLI accepts an explicit loop id" {
     var stderr_buffer: [4096]u8 = undefined;
     var stdout: std.Io.Writer = .fixed(&stdout_buffer);
     var stderr: std.Io.Writer = .fixed(&stderr_buffer);
-    const code = try runArgsRuntime(std.testing.allocator, &.{ "loop", "resume", state.id }, std.testing.io, &stdout, &stderr, store_root, &env, fake.runner());
+    const code = try runArgsRuntime(
+        std.testing.allocator,
+        &.{ "loop", "resume", state.id },
+        std.testing.io,
+        &stdout,
+        &stderr,
+        store_root,
+        &env,
+        fake.runner(),
+    );
     try std.testing.expectEqual(ExitCode.ok, code);
     try std.testing.expect(fake.resumed);
 }
@@ -1262,8 +1684,17 @@ test "etiquette codex hook delivers startup once per direct session" {
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io, "project with spaces/etiquette");
     try tmp.dir.createDirPath(io, "empty project");
-    try tmp.dir.writeFile(io, .{ .sub_path = "project with spaces/etiquette/10-build.md", .data = "Build \"cleanly\".\n" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "project with spaces/etiquette/20-style.md", .data = "Use short lines.\n" });
+    try tmp.dir.writeFile(
+        io,
+        .{
+            .sub_path = "project with spaces/etiquette/10-build.md",
+            .data = "Build \"cleanly\".\n",
+        },
+    );
+    try tmp.dir.writeFile(
+        io,
+        .{ .sub_path = "project with spaces/etiquette/20-style.md", .data = "Use short lines.\n" },
+    );
 
     const repo = try std.process.currentPathAlloc(io, a);
     defer a.free(repo[0 .. repo.len + 1]);
@@ -1297,7 +1728,13 @@ test "etiquette codex hook delivers startup once per direct session" {
             permission_mode: []const u8 = "default",
         };
 
-        fn make(allocator: std.mem.Allocator, session_id: []const u8, cwd: []const u8, name: []const u8, source: []const u8) ![]u8 {
+        fn make(
+            allocator: std.mem.Allocator,
+            session_id: []const u8,
+            cwd: []const u8,
+            name: []const u8,
+            source: []const u8,
+        ) ![]u8 {
             return std.json.Stringify.valueAlloc(allocator, Fixture{
                 .session_id = session_id,
                 .cwd = cwd,
@@ -1317,13 +1754,24 @@ test "etiquette codex hook delivers startup once per direct session" {
     const first_output = first_json.value.object.get("hookSpecificOutput").?.object;
     try std.testing.expectEqualStrings("SessionStart", first_output.get("hookEventName").?.string);
     const context = first_output.get("additionalContext").?.string;
-    try std.testing.expect(std.mem.startsWith(u8, context, "Follow all project etiquette below throughout this session."));
+    try std.testing.expect(
+        std.mem.startsWith(
+            u8,
+            context,
+            "Follow all project etiquette below throughout this session.",
+        ),
+    );
     const build_index = std.mem.indexOf(u8, context, "## 10-build.md").?;
     const style_index = std.mem.indexOf(u8, context, "## 20-style.md").?;
     try std.testing.expect(build_index < style_index);
     try std.testing.expect(std.mem.indexOf(u8, context, "Build \"cleanly\".") != null);
 
-    const state_path = try @import("../src/etiquette/etiquette_hooks.zig").statePathAlloc(a, state_root, "codex", "session-a");
+    const state_path = try @import("../src/etiquette/etiquette_hooks.zig").statePathAlloc(
+        a,
+        state_root,
+        "codex",
+        "session-a",
+    );
     defer a.free(state_path);
     const first_state = try std.Io.Dir.cwd().readFileAlloc(io, state_path, a, .limited(16 * 1024));
     defer a.free(first_state);
@@ -1338,7 +1786,12 @@ test "etiquette codex hook delivers startup once per direct session" {
     var resumed = try runCodexHook(io, &env, state_root, config_path, resume_a);
     defer resumed.deinit();
     try std.testing.expectEqual(@as(usize, 0), resumed.stdout.written().len);
-    const resumed_state = try std.Io.Dir.cwd().readFileAlloc(io, state_path, a, .limited(16 * 1024));
+    const resumed_state = try std.Io.Dir.cwd().readFileAlloc(
+        io,
+        state_path,
+        a,
+        .limited(16 * 1024),
+    );
     defer a.free(resumed_state);
     try std.testing.expectEqualStrings(first_state, resumed_state);
 
@@ -1353,9 +1806,17 @@ test "etiquette codex hook delivers startup once per direct session" {
     var empty = try runCodexHook(io, &env, state_root, config_path, start_empty);
     defer empty.deinit();
     try std.testing.expectEqual(@as(usize, 0), empty.stdout.written().len);
-    const empty_state_path = try @import("../src/etiquette/etiquette_hooks.zig").statePathAlloc(a, state_root, "codex", "session-empty");
+    const empty_state_path = try @import("../src/etiquette/etiquette_hooks.zig").statePathAlloc(
+        a,
+        state_root,
+        "codex",
+        "session-empty",
+    );
     defer a.free(empty_state_path);
-    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, empty_state_path, .{}));
+    try std.testing.expectError(
+        error.FileNotFound,
+        std.Io.Dir.cwd().statFile(io, empty_state_path, .{}),
+    );
 
     var managed_env = std.process.Environ.Map.init(a);
     defer managed_env.deinit();
@@ -1365,15 +1826,25 @@ test "etiquette codex hook delivers startup once per direct session" {
     var managed = try runCodexHook(io, &managed_env, state_root, config_path, start_managed);
     defer managed.deinit();
     try std.testing.expectEqual(@as(usize, 0), managed.stdout.written().len);
-    const managed_state_path = try @import("../src/etiquette/etiquette_hooks.zig").statePathAlloc(a, state_root, "codex", "session-managed");
+    const managed_state_path = try @import("../src/etiquette/etiquette_hooks.zig").statePathAlloc(
+        a,
+        state_root,
+        "codex",
+        "session-managed",
+    );
     defer a.free(managed_state_path);
-    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, managed_state_path, .{}));
+    try std.testing.expectError(
+        error.FileNotFound,
+        std.Io.Dir.cwd().statFile(io, managed_state_path, .{}),
+    );
 
     var malformed = try runCodexHook(io, &env, state_root, config_path, "{");
     defer malformed.deinit();
     try std.testing.expectEqual(ExitCode.ok, malformed.code);
     try std.testing.expectEqual(@as(usize, 0), malformed.stdout.written().len);
-    try std.testing.expect(std.mem.indexOf(u8, malformed.stderr.written(), "invalid hook event") != null);
+    try std.testing.expect(
+        std.mem.indexOf(u8, malformed.stderr.written(), "invalid hook event") != null,
+    );
 
     const stop_event = try event(a, "session-a", project, "Stop", "startup");
     defer a.free(stop_event);
@@ -1389,7 +1860,10 @@ test "etiquette codex hook reminds on sixth prompt and dedupes turn IDs" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io, "project/etiquette");
-    try tmp.dir.writeFile(io, .{ .sub_path = "project/etiquette/10-rules.md", .data = "Keep it simple.\n" });
+    try tmp.dir.writeFile(
+        io,
+        .{ .sub_path = "project/etiquette/10-rules.md", .data = "Keep it simple.\n" },
+    );
 
     const repo = try std.process.currentPathAlloc(io, a);
     defer a.free(repo[0 .. repo.len + 1]);
@@ -1444,7 +1918,11 @@ test "etiquette codex hook reminds on sixth prompt and dedupes turn IDs" {
             }, .{});
         }
 
-        fn resumeSession(allocator: std.mem.Allocator, session_id: []const u8, cwd: []const u8) ![]u8 {
+        fn resumeSession(
+            allocator: std.mem.Allocator,
+            session_id: []const u8,
+            cwd: []const u8,
+        ) ![]u8 {
             return std.json.Stringify.valueAlloc(allocator, Start{
                 .session_id = session_id,
                 .cwd = cwd,
@@ -1452,7 +1930,12 @@ test "etiquette codex hook reminds on sixth prompt and dedupes turn IDs" {
             }, .{});
         }
 
-        fn prompt(allocator: std.mem.Allocator, session_id: []const u8, cwd: []const u8, turn_id: []const u8) ![]u8 {
+        fn prompt(
+            allocator: std.mem.Allocator,
+            session_id: []const u8,
+            cwd: []const u8,
+            turn_id: []const u8,
+        ) ![]u8 {
             return std.json.Stringify.valueAlloc(allocator, Prompt{
                 .session_id = session_id,
                 .cwd = cwd,
@@ -1498,8 +1981,14 @@ test "etiquette codex hook reminds on sixth prompt and dedupes turn IDs" {
     var sixth_json = try std.json.parseFromSlice(std.json.Value, a, sixth.stdout.written(), .{});
     defer sixth_json.deinit();
     const sixth_output = sixth_json.value.object.get("hookSpecificOutput").?.object;
-    try std.testing.expectEqualStrings("UserPromptSubmit", sixth_output.get("hookEventName").?.string);
-    try std.testing.expectEqualStrings(etiquette.reminder_sentence, sixth_output.get("additionalContext").?.string);
+    try std.testing.expectEqualStrings(
+        "UserPromptSubmit",
+        sixth_output.get("hookEventName").?.string,
+    );
+    try std.testing.expectEqualStrings(
+        etiquette.reminder_sentence,
+        sixth_output.get("additionalContext").?.string,
+    );
 
     var duplicate = try runCodexHook(io, &env, state_root, config_path, turn_six);
     defer duplicate.deinit();
@@ -1524,11 +2013,21 @@ test "etiquette codex hook reminds on sixth prompt and dedupes turn IDs" {
     const hooks = @import("../src/etiquette/etiquette_hooks.zig");
     const state_a_path = try hooks.statePathAlloc(a, state_root, "codex", "session-a");
     defer a.free(state_a_path);
-    const state_a_bytes = try std.Io.Dir.cwd().readFileAlloc(io, state_a_path, a, .limited(16 * 1024));
+    const state_a_bytes = try std.Io.Dir.cwd().readFileAlloc(
+        io,
+        state_a_path,
+        a,
+        .limited(16 * 1024),
+    );
     defer a.free(state_a_bytes);
     try std.testing.expect(std.mem.indexOf(u8, state_a_bytes, "same text every time") == null);
     try std.testing.expect(std.mem.indexOf(u8, state_a_bytes, "Keep it simple.") == null);
-    var state_a = try std.json.parseFromSlice(hooks.SessionState, a, state_a_bytes, .{ .allocate = .alloc_always });
+    var state_a = try std.json.parseFromSlice(
+        hooks.SessionState,
+        a,
+        state_a_bytes,
+        .{ .allocate = .alloc_always },
+    );
     defer state_a.deinit();
     try std.testing.expectEqual(@as(u32, 11), state_a.value.submissions);
     try std.testing.expectEqualStrings("turn-11", state_a.value.last_turn_id.?);
@@ -1593,17 +2092,37 @@ test "etiquette codex hook reminds on sixth prompt and dedupes turn IDs" {
 
     const state_b_path = try hooks.statePathAlloc(a, state_root, "codex", "session-b");
     defer a.free(state_b_path);
-    const state_b_bytes = try std.Io.Dir.cwd().readFileAlloc(io, state_b_path, a, .limited(16 * 1024));
+    const state_b_bytes = try std.Io.Dir.cwd().readFileAlloc(
+        io,
+        state_b_path,
+        a,
+        .limited(16 * 1024),
+    );
     defer a.free(state_b_bytes);
-    var state_b = try std.json.parseFromSlice(hooks.SessionState, a, state_b_bytes, .{ .allocate = .alloc_always });
+    var state_b = try std.json.parseFromSlice(
+        hooks.SessionState,
+        a,
+        state_b_bytes,
+        .{ .allocate = .alloc_always },
+    );
     defer state_b.deinit();
     try std.testing.expectEqual(@as(u32, 6), state_b.value.submissions);
     try std.testing.expectEqualStrings("b-turn-6", state_b.value.last_turn_id.?);
     try std.testing.expectEqual(@as(u32, 2), state_b.value.interval);
 
-    const state_a_final_bytes = try std.Io.Dir.cwd().readFileAlloc(io, state_a_path, a, .limited(16 * 1024));
+    const state_a_final_bytes = try std.Io.Dir.cwd().readFileAlloc(
+        io,
+        state_a_path,
+        a,
+        .limited(16 * 1024),
+    );
     defer a.free(state_a_final_bytes);
-    var state_a_final = try std.json.parseFromSlice(hooks.SessionState, a, state_a_final_bytes, .{ .allocate = .alloc_always });
+    var state_a_final = try std.json.parseFromSlice(
+        hooks.SessionState,
+        a,
+        state_a_final_bytes,
+        .{ .allocate = .alloc_always },
+    );
     defer state_a_final.deinit();
     try std.testing.expectEqual(@as(u32, 13), state_a_final.value.submissions);
 
@@ -1614,7 +2133,10 @@ test "etiquette codex hook reminds on sixth prompt and dedupes turn IDs" {
     try std.testing.expectEqual(@as(usize, 0), unknown.stdout.written().len);
     const unknown_state_path = try hooks.statePathAlloc(a, state_root, "codex", "session-unknown");
     defer a.free(unknown_state_path);
-    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, unknown_state_path, .{}));
+    try std.testing.expectError(
+        error.FileNotFound,
+        std.Io.Dir.cwd().statFile(io, unknown_state_path, .{}),
+    );
 
     var managed_env = std.process.Environ.Map.init(a);
     defer managed_env.deinit();
@@ -1627,7 +2149,10 @@ test "etiquette codex hook reminds on sixth prompt and dedupes turn IDs" {
     try std.testing.expectEqual(@as(usize, 0), managed.stdout.written().len);
     const managed_state_path = try hooks.statePathAlloc(a, state_root, "codex", "session-managed");
     defer a.free(managed_state_path);
-    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, managed_state_path, .{}));
+    try std.testing.expectError(
+        error.FileNotFound,
+        std.Io.Dir.cwd().statFile(io, managed_state_path, .{}),
+    );
 }
 
 test "etiquette droid hook preserves lifecycle identity" {
@@ -1735,38 +2260,94 @@ test "etiquette droid hook preserves lifecycle identity" {
     defer first_json.deinit();
     const first_output = first_json.value.object.get("hookSpecificOutput").?.object;
     try std.testing.expectEqualStrings("SessionStart", first_output.get("hookEventName").?.string);
-    try std.testing.expect(std.mem.indexOf(u8, first_output.get("additionalContext").?.string, "Follow project rules.") != null);
+    try std.testing.expect(
+        std.mem.indexOf(
+            u8,
+            first_output.get("additionalContext").?.string,
+            "Follow project rules.",
+        ) != null,
+    );
 
     var store = try hooks.StateStore.init(a, io, state_root);
     defer store.deinit();
-    try std.testing.expectEqual(hooks.SubmitResult.none, try store.submit(hooks.harness_droid, "session-parent", "turn-1"));
-    try std.testing.expectEqual(hooks.SubmitResult.none, try store.submit(hooks.harness_droid, "session-parent", "turn-2"));
-    try std.testing.expectEqual(hooks.SubmitResult.none, try store.submit(hooks.harness_droid, "session-parent", "turn-3"));
+    try std.testing.expectEqual(
+        hooks.SubmitResult.none,
+        try store.submit(hooks.harness_droid, "session-parent", "turn-1"),
+    );
+    try std.testing.expectEqual(
+        hooks.SubmitResult.none,
+        try store.submit(hooks.harness_droid, "session-parent", "turn-2"),
+    );
+    try std.testing.expectEqual(
+        hooks.SubmitResult.none,
+        try store.submit(hooks.harness_droid, "session-parent", "turn-3"),
+    );
 
-    const parent_path = try hooks.statePathAlloc(a, state_root, hooks.harness_droid, "session-parent");
+    const parent_path = try hooks.statePathAlloc(
+        a,
+        state_root,
+        hooks.harness_droid,
+        "session-parent",
+    );
     defer a.free(parent_path);
-    const parent_before = try std.Io.Dir.cwd().readFileAlloc(io, parent_path, a, .limited(16 * 1024));
+    const parent_before = try std.Io.Dir.cwd().readFileAlloc(
+        io,
+        parent_path,
+        a,
+        .limited(16 * 1024),
+    );
     defer a.free(parent_before);
 
-    const resume_event = try events.droidSession(a, "session-parent", project, "resume", null, null);
+    const resume_event = try events.droidSession(
+        a,
+        "session-parent",
+        project,
+        "resume",
+        null,
+        null,
+    );
     defer a.free(resume_event);
     var resumed = try runDroidHook(io, &env, state_root, config_path, resume_event);
     defer resumed.deinit();
     try std.testing.expectEqual(@as(usize, 0), resumed.stdout.written().len);
-    const parent_after_resume = try std.Io.Dir.cwd().readFileAlloc(io, parent_path, a, .limited(16 * 1024));
+    const parent_after_resume = try std.Io.Dir.cwd().readFileAlloc(
+        io,
+        parent_path,
+        a,
+        .limited(16 * 1024),
+    );
     defer a.free(parent_after_resume);
     try std.testing.expectEqualStrings(parent_before, parent_after_resume);
 
-    const compact_event = try events.droidSession(a, "session-parent", project, "compact", null, null);
+    const compact_event = try events.droidSession(
+        a,
+        "session-parent",
+        project,
+        "compact",
+        null,
+        null,
+    );
     defer a.free(compact_event);
     var compacted = try runDroidHook(io, &env, state_root, config_path, compact_event);
     defer compacted.deinit();
     try std.testing.expect(compacted.stdout.written().len > 0);
-    const parent_after_compact = try std.Io.Dir.cwd().readFileAlloc(io, parent_path, a, .limited(16 * 1024));
+    const parent_after_compact = try std.Io.Dir.cwd().readFileAlloc(
+        io,
+        parent_path,
+        a,
+        .limited(16 * 1024),
+    );
     defer a.free(parent_after_compact);
     try std.testing.expectEqualStrings(parent_before, parent_after_compact);
 
-    const clear_event = try events.droidSession(a, "session-next", project, "clear", "session-parent", null);
+    const clear_event = try events.droidSession(
+        a,
+        "session-next",
+        project,
+        "clear",
+        "session-parent",
+        null,
+    );
     defer a.free(clear_event);
     var cleared = try runDroidHook(io, &env, state_root, config_path, clear_event);
     defer cleared.deinit();
@@ -1775,13 +2356,23 @@ test "etiquette droid hook preserves lifecycle identity" {
     defer a.free(next_path);
     const next_bytes = try std.Io.Dir.cwd().readFileAlloc(io, next_path, a, .limited(16 * 1024));
     defer a.free(next_bytes);
-    var next_state = try std.json.parseFromSlice(hooks.SessionState, a, next_bytes, .{ .allocate = .alloc_always });
+    var next_state = try std.json.parseFromSlice(
+        hooks.SessionState,
+        a,
+        next_bytes,
+        .{ .allocate = .alloc_always },
+    );
     defer next_state.deinit();
     try std.testing.expectEqual(@as(u32, 3), next_state.value.submissions);
     try std.testing.expectEqualStrings("turn-3", next_state.value.last_turn_id.?);
     try std.testing.expectEqual(@as(u32, 5), next_state.value.interval);
 
-    const parent_after_clear = try std.Io.Dir.cwd().readFileAlloc(io, parent_path, a, .limited(16 * 1024));
+    const parent_after_clear = try std.Io.Dir.cwd().readFileAlloc(
+        io,
+        parent_path,
+        a,
+        .limited(16 * 1024),
+    );
     defer a.free(parent_after_clear);
     try std.testing.expectEqualStrings(parent_before, parent_after_clear);
 
@@ -1790,23 +2381,50 @@ test "etiquette droid hook preserves lifecycle identity" {
     var codex = try runCodexHook(io, &env, state_root, config_path, codex_same_id);
     defer codex.deinit();
     try std.testing.expect(codex.stdout.written().len > 0);
-    const codex_path = try hooks.statePathAlloc(a, state_root, hooks.harness_codex, "session-parent");
+    const codex_path = try hooks.statePathAlloc(
+        a,
+        state_root,
+        hooks.harness_codex,
+        "session-parent",
+    );
     defer a.free(codex_path);
     _ = try std.Io.Dir.cwd().statFile(io, codex_path, .{});
 
-    const child_event = try events.droidSession(a, "session-child", project, "startup", null, "session-parent");
+    const child_event = try events.droidSession(
+        a,
+        "session-child",
+        project,
+        "startup",
+        null,
+        "session-parent",
+    );
     defer a.free(child_event);
     var child = try runDroidHook(io, &env, state_root, config_path, child_event);
     defer child.deinit();
     try std.testing.expect(child.stdout.written().len > 0);
-    const child_path = try hooks.statePathAlloc(a, state_root, hooks.harness_droid, "session-child");
+    const child_path = try hooks.statePathAlloc(
+        a,
+        state_root,
+        hooks.harness_droid,
+        "session-child",
+    );
     defer a.free(child_path);
     const child_bytes = try std.Io.Dir.cwd().readFileAlloc(io, child_path, a, .limited(16 * 1024));
     defer a.free(child_bytes);
-    var child_state = try std.json.parseFromSlice(hooks.SessionState, a, child_bytes, .{ .allocate = .alloc_always });
+    var child_state = try std.json.parseFromSlice(
+        hooks.SessionState,
+        a,
+        child_bytes,
+        .{ .allocate = .alloc_always },
+    );
     defer child_state.deinit();
     try std.testing.expectEqual(@as(u32, 0), child_state.value.submissions);
-    const parent_after_child = try std.Io.Dir.cwd().readFileAlloc(io, parent_path, a, .limited(16 * 1024));
+    const parent_after_child = try std.Io.Dir.cwd().readFileAlloc(
+        io,
+        parent_path,
+        a,
+        .limited(16 * 1024),
+    );
     defer a.free(parent_after_child);
     try std.testing.expectEqualStrings(parent_before, parent_after_child);
 
@@ -1814,21 +2432,48 @@ test "etiquette droid hook preserves lifecycle identity" {
     defer managed_env.deinit();
     try managed_env.put("PATH", "/bin:/usr/bin");
     try managed_env.put("MATCHA_LOOP_ID", "loop-managed");
-    const managed_event = try events.droidSession(a, "session-managed", project, "startup", null, null);
+    const managed_event = try events.droidSession(
+        a,
+        "session-managed",
+        project,
+        "startup",
+        null,
+        null,
+    );
     defer a.free(managed_event);
     var managed = try runDroidHook(io, &managed_env, state_root, config_path, managed_event);
     defer managed.deinit();
     try std.testing.expectEqual(@as(usize, 0), managed.stdout.written().len);
-    const managed_path = try hooks.statePathAlloc(a, state_root, hooks.harness_droid, "session-managed");
+    const managed_path = try hooks.statePathAlloc(
+        a,
+        state_root,
+        hooks.harness_droid,
+        "session-managed",
+    );
     defer a.free(managed_path);
-    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, managed_path, .{}));
+    try std.testing.expectError(
+        error.FileNotFound,
+        std.Io.Dir.cwd().statFile(io, managed_path, .{}),
+    );
 
-    const unrelated = try events.droidSession(a, "session-empty", empty_project, "startup", null, null);
+    const unrelated = try events.droidSession(
+        a,
+        "session-empty",
+        empty_project,
+        "startup",
+        null,
+        null,
+    );
     defer a.free(unrelated);
     var empty = try runDroidHook(io, &env, state_root, config_path, unrelated);
     defer empty.deinit();
     try std.testing.expectEqual(@as(usize, 0), empty.stdout.written().len);
-    const empty_path = try hooks.statePathAlloc(a, state_root, hooks.harness_droid, "session-empty");
+    const empty_path = try hooks.statePathAlloc(
+        a,
+        state_root,
+        hooks.harness_droid,
+        "session-empty",
+    );
     defer a.free(empty_path);
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, empty_path, .{}));
 
@@ -1843,7 +2488,9 @@ test "etiquette droid hook preserves lifecycle identity" {
     defer malformed.deinit();
     try std.testing.expectEqual(ExitCode.ok, malformed.code);
     try std.testing.expectEqual(@as(usize, 0), malformed.stdout.written().len);
-    try std.testing.expect(std.mem.indexOf(u8, malformed.stderr.written(), "invalid hook event") != null);
+    try std.testing.expect(
+        std.mem.indexOf(u8, malformed.stderr.written(), "invalid hook event") != null,
+    );
 }
 
 test "etiquette droid hook reminds on direct submits and preserves resume" {
@@ -1905,7 +2552,12 @@ test "etiquette droid hook reminds on direct submits and preserves resume" {
             task_name: []const u8 = "task",
         };
 
-        fn start(allocator: std.mem.Allocator, session_id: []const u8, cwd: []const u8, source: []const u8) ![]u8 {
+        fn start(
+            allocator: std.mem.Allocator,
+            session_id: []const u8,
+            cwd: []const u8,
+            source: []const u8,
+        ) ![]u8 {
             return std.json.Stringify.valueAlloc(allocator, Start{
                 .session_id = session_id,
                 .cwd = cwd,
@@ -1913,7 +2565,12 @@ test "etiquette droid hook reminds on direct submits and preserves resume" {
             }, .{});
         }
 
-        fn prompt(allocator: std.mem.Allocator, session_id: []const u8, cwd: []const u8, message_id: ?[]const u8) ![]u8 {
+        fn prompt(
+            allocator: std.mem.Allocator,
+            session_id: []const u8,
+            cwd: []const u8,
+            message_id: ?[]const u8,
+        ) ![]u8 {
             return std.json.Stringify.valueAlloc(allocator, Prompt{
                 .session_id = session_id,
                 .cwd = cwd,
@@ -1921,7 +2578,12 @@ test "etiquette droid hook reminds on direct submits and preserves resume" {
             }, .{});
         }
 
-        fn tool(allocator: std.mem.Allocator, session_id: []const u8, cwd: []const u8, name: []const u8) ![]u8 {
+        fn tool(
+            allocator: std.mem.Allocator,
+            session_id: []const u8,
+            cwd: []const u8,
+            name: []const u8,
+        ) ![]u8 {
             return std.json.Stringify.valueAlloc(allocator, Tool{
                 .session_id = session_id,
                 .cwd = cwd,
@@ -1940,7 +2602,13 @@ test "etiquette droid hook reminds on direct submits and preserves resume" {
     defer first_json.deinit();
     const first_output = first_json.value.object.get("hookSpecificOutput").?.object;
     try std.testing.expectEqualStrings("SessionStart", first_output.get("hookEventName").?.string);
-    try std.testing.expect(std.mem.indexOf(u8, first_output.get("additionalContext").?.string, "Follow project rules.") != null);
+    try std.testing.expect(
+        std.mem.indexOf(
+            u8,
+            first_output.get("additionalContext").?.string,
+            "Follow project rules.",
+        ) != null,
+    );
 
     const first_prompt = try events.prompt(a, "session-droid", project, "message-1");
     defer a.free(first_prompt);
@@ -1954,7 +2622,12 @@ test "etiquette droid hook reminds on direct submits and preserves resume" {
     defer second_prompt_run.deinit();
     try std.testing.expectEqual(@as(usize, 0), second_prompt_run.stdout.written().len);
 
-    const state_path = try hooks.statePathAlloc(a, state_root, hooks.harness_droid, "session-droid");
+    const state_path = try hooks.statePathAlloc(
+        a,
+        state_root,
+        hooks.harness_droid,
+        "session-droid",
+    );
     defer a.free(state_path);
     const before_tool = try std.Io.Dir.cwd().readFileAlloc(io, state_path, a, .limited(16 * 1024));
     defer a.free(before_tool);
@@ -1974,7 +2647,12 @@ test "etiquette droid hook reminds on direct submits and preserves resume" {
     defer a.free(third_prompt);
     var third_prompt_run = try runDroidHook(io, &env, state_root, config_path, third_prompt);
     defer third_prompt_run.deinit();
-    try expectHookContext(a, third_prompt_run.stdout.written(), "UserPromptSubmit", etiquette.reminder_sentence);
+    try expectHookContext(
+        a,
+        third_prompt_run.stdout.written(),
+        "UserPromptSubmit",
+        etiquette.reminder_sentence,
+    );
 
     const replay = try events.prompt(a, "session-droid", project, "message-3");
     defer a.free(replay);
@@ -1987,7 +2665,12 @@ test "etiquette droid hook reminds on direct submits and preserves resume" {
     var compacted = try runDroidHook(io, &env, state_root, config_path, compact_event);
     defer compacted.deinit();
     try std.testing.expect(compacted.stdout.written().len > 0);
-    const before_resume = try std.Io.Dir.cwd().readFileAlloc(io, state_path, a, .limited(16 * 1024));
+    const before_resume = try std.Io.Dir.cwd().readFileAlloc(
+        io,
+        state_path,
+        a,
+        .limited(16 * 1024),
+    );
     defer a.free(before_resume);
     const resume_event = try events.start(a, "session-droid", project, "resume");
     defer a.free(resume_event);
@@ -2008,7 +2691,12 @@ test "etiquette droid hook reminds on direct submits and preserves resume" {
     defer a.free(fifth_prompt);
     var fifth_prompt_run = try runDroidHook(io, &env, state_root, config_path, fifth_prompt);
     defer fifth_prompt_run.deinit();
-    try expectHookContext(a, fifth_prompt_run.stdout.written(), "UserPromptSubmit", etiquette.reminder_sentence);
+    try expectHookContext(
+        a,
+        fifth_prompt_run.stdout.written(),
+        "UserPromptSubmit",
+        etiquette.reminder_sentence,
+    );
 
     const after_fifth = try std.Io.Dir.cwd().readFileAlloc(io, state_path, a, .limited(16 * 1024));
     defer a.free(after_fifth);
@@ -2021,7 +2709,12 @@ test "etiquette droid hook reminds on direct submits and preserves resume" {
     defer a.free(after_stop);
     try std.testing.expectEqualStrings(after_fifth, after_stop);
 
-    var state = try std.json.parseFromSlice(hooks.SessionState, a, after_stop, .{ .allocate = .alloc_always });
+    var state = try std.json.parseFromSlice(
+        hooks.SessionState,
+        a,
+        after_stop,
+        .{ .allocate = .alloc_always },
+    );
     defer state.deinit();
     try std.testing.expectEqual(@as(u32, 5), state.value.submissions);
     try std.testing.expectEqual(@as(u32, 2), state.value.interval);
@@ -2041,9 +2734,17 @@ test "etiquette droid hook reminds on direct submits and preserves resume" {
     var unknown = try runDroidHook(io, &env, state_root, config_path, unknown_prompt);
     defer unknown.deinit();
     try std.testing.expectEqual(@as(usize, 0), unknown.stdout.written().len);
-    const unknown_path = try hooks.statePathAlloc(a, state_root, hooks.harness_droid, "session-unknown");
+    const unknown_path = try hooks.statePathAlloc(
+        a,
+        state_root,
+        hooks.harness_droid,
+        "session-unknown",
+    );
     defer a.free(unknown_path);
-    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, unknown_path, .{}));
+    try std.testing.expectError(
+        error.FileNotFound,
+        std.Io.Dir.cwd().statFile(io, unknown_path, .{}),
+    );
 }
 
 test "etiquette agy hook delivers startup and user-turn reminders" {
@@ -2135,7 +2836,10 @@ test "etiquette agy hook delivers startup and user-turn reminders" {
         var parsed = std.json.parseFromSlice(Step, step_allocator, line, .{
             .ignore_unknown_fields = true,
         }) catch |err| {
-            std.debug.panic("invalid agy delivery fixture line ({s}): {s}", .{ @errorName(err), line });
+            std.debug.panic(
+                "invalid agy delivery fixture line ({s}): {s}",
+                .{ @errorName(err), line },
+            );
         };
         defer parsed.deinit();
         const step = parsed.value;
@@ -2145,10 +2849,16 @@ test "etiquette agy hook delivers startup and user-turn reminders" {
             const object = meta.value.object;
             try std.testing.expectEqualStrings("agy-hook-delivery", object.get("fixture").?.string);
             try std.testing.expectEqualStrings("1.5.17", object.get("cliVersion").?.string);
-            try std.testing.expectEqual(@as(i64, 2), object.get("config").?.object.get("reminderEvery").?.integer);
+            try std.testing.expectEqual(
+                @as(i64, 2),
+                object.get("config").?.object.get("reminderEvery").?.integer,
+            );
             const envelope = object.get("envelope").?.object;
             try std.testing.expectEqualStrings("injectSteps", envelope.get("top").?.string);
-            try std.testing.expectEqualStrings("systemMessage.systemMessage", envelope.get("step").?.string);
+            try std.testing.expectEqualStrings(
+                "systemMessage.systemMessage",
+                envelope.get("step").?.string,
+            );
             try std.testing.expectEqualStrings("{}", envelope.get("neutral").?.string);
             saw_meta = true;
             continue;
@@ -2170,15 +2880,44 @@ test "etiquette agy hook delivers startup and user-turn reminders" {
             try case.content.appendSlice(a, append);
             const relative_transcript = try std.fmt.allocPrint(a, "transcripts/{s}", .{case.name});
             defer a.free(relative_transcript);
-            try tmp.dir.writeFile(io, .{ .sub_path = relative_transcript, .data = case.content.items });
+            try tmp.dir.writeFile(
+                io,
+                .{ .sub_path = relative_transcript, .data = case.content.items },
+            );
         }
 
-        const project_value: []const u8 = if (std.mem.indexOf(u8, step.hook.?, "{{EMPTY}}") != null) empty_project else project;
-        const substituted = try std.mem.replaceOwned(u8, step_allocator, step.hook.?, "{{PROJECT}}", project_value);
-        const hook_bytes = try std.mem.replaceOwned(u8, step_allocator, substituted, "{{EMPTY}}", empty_project);
-        const with_transcript = try std.mem.replaceOwned(u8, step_allocator, hook_bytes, "{{TRANSCRIPT}}", case.transcript);
+        const wants_empty = std.mem.indexOf(u8, step.hook.?, "{{EMPTY}}") != null;
+        const project_value: []const u8 = if (wants_empty) empty_project else project;
+        const substituted = try std.mem.replaceOwned(
+            u8,
+            step_allocator,
+            step.hook.?,
+            "{{PROJECT}}",
+            project_value,
+        );
+        const hook_bytes = try std.mem.replaceOwned(
+            u8,
+            step_allocator,
+            substituted,
+            "{{EMPTY}}",
+            empty_project,
+        );
+        const with_transcript = try std.mem.replaceOwned(
+            u8,
+            step_allocator,
+            hook_bytes,
+            "{{TRANSCRIPT}}",
+            case.transcript,
+        );
 
-        var hook_run = try runAgyHook(io, &env, state_root, config_path, step.kind.?, with_transcript);
+        var hook_run = try runAgyHook(
+            io,
+            &env,
+            state_root,
+            config_path,
+            step.kind.?,
+            with_transcript,
+        );
         defer hook_run.deinit();
         try std.testing.expectEqual(ExitCode.ok, hook_run.code);
         try std.testing.expectEqual(@as(usize, 0), hook_run.stderr.written().len);
@@ -2204,25 +2943,45 @@ test "etiquette agy hook delivers startup and user-turn reminders" {
             var instructions: std.ArrayList(u8) = .empty;
             defer instructions.deinit(a);
             for (steps.items) |inject_step| {
-                const message = inject_step.object.get("systemMessage").?.object.get("systemMessage").?.string;
+                const message = inject_step.object.get("systemMessage").?.object.get(
+                    "systemMessage",
+                ).?.string;
                 try instructions.appendSlice(a, message);
             }
             if (expected.contains) |needle| {
                 try std.testing.expect(std.mem.indexOf(u8, instructions.items, needle) != null);
             }
             if (std.mem.indexOf(u8, instructions.items, etiquette.reminder_sentence) != null) {
-                try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, instructions.items, etiquette.reminder_sentence));
+                try std.testing.expectEqual(
+                    @as(usize, 1),
+                    std.mem.count(u8, instructions.items, etiquette.reminder_sentence),
+                );
             }
         }
 
         if (expected.stateSubmissions) |submissions| {
             const conversation = try std.fmt.allocPrint(a, "conversation-{s}", .{case_name});
             defer a.free(conversation);
-            const state_path = try hooks.statePathAlloc(a, state_root, hooks.harness_agy, conversation);
+            const state_path = try hooks.statePathAlloc(
+                a,
+                state_root,
+                hooks.harness_agy,
+                conversation,
+            );
             defer a.free(state_path);
-            const bytes = try std.Io.Dir.cwd().readFileAlloc(io, state_path, a, .limited(16 * 1024));
+            const bytes = try std.Io.Dir.cwd().readFileAlloc(
+                io,
+                state_path,
+                a,
+                .limited(16 * 1024),
+            );
             defer a.free(bytes);
-            var state = try std.json.parseFromSlice(hooks.SessionState, a, bytes, .{ .allocate = .alloc_always });
+            var state = try std.json.parseFromSlice(
+                hooks.SessionState,
+                a,
+                bytes,
+                .{ .allocate = .alloc_always },
+            );
             defer state.deinit();
             try std.testing.expectEqual(submissions, state.value.submissions);
             if (expected.lastTurnId) |turn_id| {
@@ -2234,9 +2993,17 @@ test "etiquette agy hook delivers startup and user-turn reminders" {
     try std.testing.expect(saw_meta);
     try std.testing.expect(steps_seen > 0);
 
-    const unrelated_path = try hooks.statePathAlloc(a, state_root, hooks.harness_agy, "conversation-unrelated");
+    const unrelated_path = try hooks.statePathAlloc(
+        a,
+        state_root,
+        hooks.harness_agy,
+        "conversation-unrelated",
+    );
     defer a.free(unrelated_path);
-    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, unrelated_path, .{}));
+    try std.testing.expectError(
+        error.FileNotFound,
+        std.Io.Dir.cwd().statFile(io, unrelated_path, .{}),
+    );
 }
 
 test "etiquette agy hook stays neutral for a managed child" {
@@ -2260,7 +3027,8 @@ test "etiquette agy hook stays neutral for a managed child" {
     defer a.free(state_root);
 
     const startup = try std.fmt.allocPrint(a,
-        \\{{"conversationId":"conversation-managed","hookEventName":"SessionStart","cwd":"{s}","workspacePaths":["{s}"]}}
+        \\{{"conversationId":"conversation-managed","hookEventName":"SessionStart","cwd":"{s}",
+        \\"workspacePaths":["{s}"]}}
     , .{ project, project });
     defer a.free(startup);
 
@@ -2281,27 +3049,43 @@ test "etiquette agy hook stays neutral for a managed child" {
     var direct = try runAgyHook(io, &env, state_root, null, "session-start", startup);
     defer direct.deinit();
     try std.testing.expectEqual(ExitCode.ok, direct.code);
-    try std.testing.expect(std.mem.indexOf(u8, direct.stdout.written(), "Follow project rules.") != null);
+    try std.testing.expect(
+        std.mem.indexOf(u8, direct.stdout.written(), "Follow project rules.") != null,
+    );
 
     const hooks = @import("../src/etiquette/etiquette_hooks.zig");
-    const managed_path = try hooks.statePathAlloc(a, state_root, hooks.harness_agy, "conversation-managed");
+    const managed_path = try hooks.statePathAlloc(
+        a,
+        state_root,
+        hooks.harness_agy,
+        "conversation-managed",
+    );
     defer a.free(managed_path);
     const bytes = try std.Io.Dir.cwd().readFileAlloc(io, managed_path, a, .limited(16 * 1024));
     defer a.free(bytes);
-    var state = try std.json.parseFromSlice(hooks.SessionState, a, bytes, .{ .allocate = .alloc_always });
+    var state = try std.json.parseFromSlice(
+        hooks.SessionState,
+        a,
+        bytes,
+        .{ .allocate = .alloc_always },
+    );
     defer state.deinit();
     try std.testing.expectEqual(@as(u32, 0), state.value.submissions);
 
     var unknown = try runAgyHook(io, &env, state_root, null, "stop", startup);
     defer unknown.deinit();
     try std.testing.expectEqual(ExitCode.usage, unknown.code);
-    try std.testing.expect(std.mem.indexOf(u8, unknown.stderr.written(), "Unknown etiquette hook adapter.") != null);
+    try std.testing.expect(
+        std.mem.indexOf(u8, unknown.stderr.written(), "Unknown etiquette hook adapter.") != null,
+    );
 
     var malformed = try runAgyHook(io, &env, state_root, null, "pre-invocation", "{");
     defer malformed.deinit();
     try std.testing.expectEqual(ExitCode.ok, malformed.code);
     try std.testing.expectEqualStrings("{}\n", malformed.stdout.written());
-    try std.testing.expect(std.mem.indexOf(u8, malformed.stderr.written(), "invalid hook event JSON") != null);
+    try std.testing.expect(
+        std.mem.indexOf(u8, malformed.stderr.written(), "invalid hook event JSON") != null,
+    );
 }
 
 test "etiquette enable writes codex droid and agy hooks once" {
@@ -2372,7 +3156,9 @@ test "etiquette enable writes codex droid and agy hooks once" {
     try std.Io.Dir.cwd().writeFile(io, .{
         .sub_path = agy_hooks,
         .data =
-        \\{"my-linter":{"PostToolUse":[{"matcher":"run_command","hooks":[{"type":"command","command":"./scripts/lint.sh","timeout":10}]}]},"safety-gate":{"enabled":false,"PreToolUse":[{"hooks":[{"type":"command","command":"./scripts/gate.sh"}]}]}}
+        \\{"my-linter":{"PostToolUse":[{"matcher":"run_command","hooks":[{"type":"command",
+        \\"command":"./scripts/lint.sh","timeout":10}]}]},"safety-gate":{"enabled":false,
+        \\"PreToolUse":[{"hooks":[{"type":"command","command":"./scripts/gate.sh"}]}]}}
         ,
     });
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = ignore_path, .data = "# keep\n" });
@@ -2389,10 +3175,21 @@ test "etiquette enable writes codex droid and agy hooks once" {
     try std.testing.expectEqual(ExitCode.ok, first.code);
     try std.testing.expectEqual(@as(usize, 0), first.stderr.written().len);
     try std.testing.expect(std.mem.indexOf(u8, first.stdout.written(), agy_hooks) != null);
-    try std.testing.expect(std.mem.indexOf(u8, first.stdout.written(), "Review the active hooks with /hooks in agy.") != null);
+    try std.testing.expect(
+        std.mem.indexOf(
+            u8,
+            first.stdout.written(),
+            "Review the active hooks with /hooks in agy.",
+        ) != null,
+    );
     try std.testing.expect(std.mem.indexOf(u8, first.stdout.written(), droid_hooks) != null);
 
-    const ignore_bytes = try std.Io.Dir.cwd().readFileAlloc(io, ignore_path, a, .limited(64 * 1024));
+    const ignore_bytes = try std.Io.Dir.cwd().readFileAlloc(
+        io,
+        ignore_path,
+        a,
+        .limited(64 * 1024),
+    );
     defer a.free(ignore_bytes);
     try std.testing.expectEqualStrings("# keep\netiquette/\n", ignore_bytes);
 
@@ -2401,8 +3198,14 @@ test "etiquette enable writes codex droid and agy hooks once" {
     var codex_document = try std.json.parseFromSlice(std.json.Value, a, codex_bytes, .{});
     defer codex_document.deinit();
     const codex_hook_object = codex_document.value.object.get("hooks").?.object;
-    try std.testing.expectEqual(@as(usize, 1), countCommandHandlers(codex_hook_object.get("SessionStart").?, expected_codex_command));
-    try std.testing.expectEqual(@as(usize, 1), countCommandHandlers(codex_hook_object.get("UserPromptSubmit").?, expected_codex_command));
+    try std.testing.expectEqual(
+        @as(usize, 1),
+        countCommandHandlers(codex_hook_object.get("SessionStart").?, expected_codex_command),
+    );
+    try std.testing.expectEqual(
+        @as(usize, 1),
+        countCommandHandlers(codex_hook_object.get("UserPromptSubmit").?, expected_codex_command),
+    );
     try std.testing.expect(std.mem.indexOf(u8, codex_bytes, "echo codex-user") != null);
 
     const droid_bytes = try std.Io.Dir.cwd().readFileAlloc(io, droid_hooks, a, .limited(64 * 1024));
@@ -2410,8 +3213,14 @@ test "etiquette enable writes codex droid and agy hooks once" {
     var droid_document = try std.json.parseFromSlice(std.json.Value, a, droid_bytes, .{});
     defer droid_document.deinit();
     const droid_hook_object = droid_document.value.object;
-    try std.testing.expectEqual(@as(usize, 1), countCommandHandlers(droid_hook_object.get("SessionStart").?, expected_droid_command));
-    try std.testing.expectEqual(@as(usize, 1), countCommandHandlers(droid_hook_object.get("UserPromptSubmit").?, expected_droid_command));
+    try std.testing.expectEqual(
+        @as(usize, 1),
+        countCommandHandlers(droid_hook_object.get("SessionStart").?, expected_droid_command),
+    );
+    try std.testing.expectEqual(
+        @as(usize, 1),
+        countCommandHandlers(droid_hook_object.get("UserPromptSubmit").?, expected_droid_command),
+    );
     try std.testing.expect(std.mem.indexOf(u8, droid_bytes, "echo droid-user") != null);
 
     const agy_bytes = try std.Io.Dir.cwd().readFileAlloc(io, agy_hooks, a, .limited(64 * 1024));
@@ -2425,8 +3234,14 @@ test "etiquette enable writes codex droid and agy hooks once" {
     try std.testing.expect(std.mem.indexOf(u8, agy_bytes, "./scripts/lint.sh") != null);
     try std.testing.expect(std.mem.indexOf(u8, agy_bytes, "\"timeout\":10") != null);
     const matcha_group = groups.get(etiquette_install.agy_group_name).?.object;
-    try std.testing.expectEqual(@as(usize, 1), countCommandHandlers(matcha_group.get("SessionStart").?, expected_session_start));
-    try std.testing.expectEqual(@as(usize, 1), countCommandHandlers(matcha_group.get("PreInvocation").?, expected_pre_invocation));
+    try std.testing.expectEqual(
+        @as(usize, 1),
+        countCommandHandlers(matcha_group.get("SessionStart").?, expected_session_start),
+    );
+    try std.testing.expectEqual(
+        @as(usize, 1),
+        countCommandHandlers(matcha_group.get("PreInvocation").?, expected_pre_invocation),
+    );
     for ([_][]const u8{ "SessionStart", "PreInvocation" }) |event_name| {
         const handlers = matcha_group.get(event_name).?.array.items;
         try std.testing.expectEqual(@as(usize, 1), handlers.len);
@@ -2438,22 +3253,38 @@ test "etiquette enable writes codex droid and agy hooks once" {
     var second = try runEnableArgs(io, &env, root, matcha_exe, &.{ "codex", "droid", "agy" });
     defer second.deinit();
     try std.testing.expectEqual(ExitCode.ok, second.code);
-    try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, second.stdout.written(), "Unchanged "));
+    try std.testing.expectEqual(
+        @as(usize, 4),
+        std.mem.count(u8, second.stdout.written(), "Unchanged "),
+    );
     try std.testing.expectEqual(@as(usize, 0), second.stderr.written().len);
-    const droid_second = try std.Io.Dir.cwd().readFileAlloc(io, droid_hooks, a, .limited(64 * 1024));
+    const droid_second = try std.Io.Dir.cwd().readFileAlloc(
+        io,
+        droid_hooks,
+        a,
+        .limited(64 * 1024),
+    );
     defer a.free(droid_second);
     try std.testing.expectEqualStrings(droid_bytes, droid_second);
     const agy_second = try std.Io.Dir.cwd().readFileAlloc(io, agy_hooks, a, .limited(64 * 1024));
     defer a.free(agy_second);
     try std.testing.expectEqualStrings(agy_bytes, agy_second);
-    const ignore_second = try std.Io.Dir.cwd().readFileAlloc(io, ignore_path, a, .limited(64 * 1024));
+    const ignore_second = try std.Io.Dir.cwd().readFileAlloc(
+        io,
+        ignore_path,
+        a,
+        .limited(64 * 1024),
+    );
     defer a.free(ignore_second);
     try std.testing.expectEqualStrings("# keep\netiquette/\n", ignore_second);
 
     var detected = try runEnableCommand(io, &env, root, matcha_exe, "");
     defer detected.deinit();
     try std.testing.expectEqual(ExitCode.ok, detected.code);
-    try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, detected.stdout.written(), "Unchanged "));
+    try std.testing.expectEqual(
+        @as(usize, 4),
+        std.mem.count(u8, detected.stdout.written(), "Unchanged "),
+    );
     try std.testing.expectEqual(@as(usize, 0), detected.stderr.written().len);
     const detected_agy = try std.Io.Dir.cwd().readFileAlloc(io, agy_hooks, a, .limited(64 * 1024));
     defer a.free(detected_agy);
@@ -2465,11 +3296,23 @@ test "etiquette enable writes codex droid and agy hooks once" {
     try std.testing.expectEqual(ExitCode.failure, malformed.code);
     try std.testing.expectEqual(@as(usize, 0), malformed.stdout.written().len);
     try std.testing.expect(std.mem.indexOf(u8, malformed.stderr.written(), agy_hooks) != null);
-    try std.testing.expect(std.mem.indexOf(u8, malformed.stderr.written(), "Invalid agy hooks file") != null);
-    const after_malformed = try std.Io.Dir.cwd().readFileAlloc(io, agy_hooks, a, .limited(64 * 1024));
+    try std.testing.expect(
+        std.mem.indexOf(u8, malformed.stderr.written(), "Invalid agy hooks file") != null,
+    );
+    const after_malformed = try std.Io.Dir.cwd().readFileAlloc(
+        io,
+        agy_hooks,
+        a,
+        .limited(64 * 1024),
+    );
     defer a.free(after_malformed);
     try std.testing.expectEqualStrings("{broken", after_malformed);
-    const ignore_after = try std.Io.Dir.cwd().readFileAlloc(io, ignore_path, a, .limited(64 * 1024));
+    const ignore_after = try std.Io.Dir.cwd().readFileAlloc(
+        io,
+        ignore_path,
+        a,
+        .limited(64 * 1024),
+    );
     defer a.free(ignore_after);
     try std.testing.expectEqualStrings("# keep\netiquette/\n", ignore_after);
 }
@@ -2514,19 +3357,25 @@ test "etiquette disable removes hooks and git exclusion" {
     try std.Io.Dir.cwd().writeFile(io, .{
         .sub_path = codex_hooks,
         .data =
-        \\{"description":"keep","hooks":{"SessionStart":[{"matcher":"startup","hooks":[{"type":"command","command":"echo codex-user"}]}],"Stop":[{"hooks":[{"type":"command","command":"echo stop"}]}]},"other":{"keep":true}}
+        \\{"description":"keep","hooks":{"SessionStart":[{"matcher":"startup",
+        \\"hooks":[{"type":"command","command":"echo codex-user"}]}],
+        \\"Stop":[{"hooks":[{"type":"command","command":"echo stop"}]}]},"other":{"keep":true}}
         ,
     });
     try std.Io.Dir.cwd().writeFile(io, .{
         .sub_path = droid_hooks,
         .data =
-        \\{"SessionStart":[{"matcher":"startup","hooks":[{"type":"command","command":"echo hooks-session"}]}],"Stop":[{"hooks":[{"type":"command","command":"echo stop"}]}]}
+        \\{"SessionStart":[{"matcher":"startup","hooks":[{"type":"command",
+        \\"command":"echo hooks-session"}]}],"Stop":[{"hooks":[{"type":"command",
+        \\"command":"echo stop"}]}]}
         ,
     });
     try std.Io.Dir.cwd().writeFile(io, .{
         .sub_path = agy_hooks,
         .data =
-        \\{"my-linter":{"PostToolUse":[{"matcher":"run_command","hooks":[{"type":"command","command":"./scripts/lint.sh","timeout":10}]}]},"safety-gate":{"enabled":false,"PreToolUse":[{"hooks":[{"type":"command","command":"./scripts/gate.sh"}]}]}}
+        \\{"my-linter":{"PostToolUse":[{"matcher":"run_command","hooks":[{"type":"command",
+        \\"command":"./scripts/lint.sh","timeout":10}]}]},"safety-gate":{"enabled":false,
+        \\"PreToolUse":[{"hooks":[{"type":"command","command":"./scripts/gate.sh"}]}]}}
         ,
     });
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = ignore_path, .data = "# keep\n" });
@@ -2542,15 +3391,31 @@ test "etiquette disable removes hooks and git exclusion" {
     defer absent.deinit();
     try std.testing.expectEqual(ExitCode.ok, absent.code);
     try std.testing.expectEqual(@as(usize, 0), absent.stderr.written().len);
-    try std.testing.expect(std.mem.indexOf(u8, absent.stdout.written(), "Codex hook registration was not present.") != null);
-    const ignore_absent = try std.Io.Dir.cwd().readFileAlloc(io, ignore_path, a, .limited(64 * 1024));
+    try std.testing.expect(
+        std.mem.indexOf(
+            u8,
+            absent.stdout.written(),
+            "Codex hook registration was not present.",
+        ) != null,
+    );
+    const ignore_absent = try std.Io.Dir.cwd().readFileAlloc(
+        io,
+        ignore_path,
+        a,
+        .limited(64 * 1024),
+    );
     defer a.free(ignore_absent);
     try std.testing.expectEqualStrings("# keep\n", ignore_absent);
 
     var enabled = try runEnableArgs(io, &env, root, matcha_exe, &.{ "codex", "droid", "agy" });
     defer enabled.deinit();
     try std.testing.expectEqual(ExitCode.ok, enabled.code);
-    const ignore_enabled = try std.Io.Dir.cwd().readFileAlloc(io, ignore_path, a, .limited(64 * 1024));
+    const ignore_enabled = try std.Io.Dir.cwd().readFileAlloc(
+        io,
+        ignore_path,
+        a,
+        .limited(64 * 1024),
+    );
     defer a.free(ignore_enabled);
     try std.testing.expectEqualStrings("# keep\netiquette/\n", ignore_enabled);
 
@@ -2558,9 +3423,17 @@ test "etiquette disable removes hooks and git exclusion" {
     defer disabled.deinit();
     try std.testing.expectEqual(ExitCode.ok, disabled.code);
     try std.testing.expectEqual(@as(usize, 0), disabled.stderr.written().len);
-    try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, disabled.stdout.written(), "Wrote "));
+    try std.testing.expectEqual(
+        @as(usize, 4),
+        std.mem.count(u8, disabled.stdout.written(), "Wrote "),
+    );
 
-    const ignore_disabled = try std.Io.Dir.cwd().readFileAlloc(io, ignore_path, a, .limited(64 * 1024));
+    const ignore_disabled = try std.Io.Dir.cwd().readFileAlloc(
+        io,
+        ignore_path,
+        a,
+        .limited(64 * 1024),
+    );
     defer a.free(ignore_disabled);
     try std.testing.expectEqualStrings("# keep\n", ignore_disabled);
 
@@ -2592,7 +3465,10 @@ test "etiquette disable removes hooks and git exclusion" {
     var second = try runDisableArgs(io, &env, root, &.{ "codex", "droid", "agy" });
     defer second.deinit();
     try std.testing.expectEqual(ExitCode.ok, second.code);
-    try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, second.stdout.written(), "Unchanged "));
+    try std.testing.expectEqual(
+        @as(usize, 4),
+        std.mem.count(u8, second.stdout.written(), "Unchanged "),
+    );
     try std.testing.expectEqual(@as(usize, 0), second.stderr.written().len);
 }
 
@@ -2630,7 +3506,9 @@ test "etiquette enable writes codex hooks and git exclusion once" {
     try std.Io.Dir.cwd().writeFile(io, .{
         .sub_path = hooks_path,
         .data =
-        \\{"description":"keep","hooks":{"SessionStart":[{"matcher":"startup","hooks":[{"type":"command","command":"echo user"}]}],"Stop":[{"hooks":[{"type":"command","command":"echo stop"}]}]},"other":{"keep":true}}
+        \\{"description":"keep","hooks":{"SessionStart":[{"matcher":"startup",
+        \\"hooks":[{"type":"command","command":"echo user"}]}],"Stop":[{"hooks":[{"type":"command",
+        \\"command":"echo stop"}]}]},"other":{"keep":true}}
         ,
     });
     try std.Io.Dir.cwd().writeFile(io, .{
@@ -2650,10 +3528,17 @@ test "etiquette enable writes codex hooks and git exclusion once" {
     defer first.deinit();
     try std.testing.expectEqual(ExitCode.ok, first.code);
     try std.testing.expect(std.mem.indexOf(u8, first.stdout.written(), "Wrote ") != null);
-    try std.testing.expect(std.mem.indexOf(u8, first.stdout.written(), "native trust activation") != null);
+    try std.testing.expect(
+        std.mem.indexOf(u8, first.stdout.written(), "native trust activation") != null,
+    );
     try std.testing.expectEqual(@as(usize, 0), first.stderr.written().len);
 
-    const ignore_bytes = try std.Io.Dir.cwd().readFileAlloc(io, ignore_path, a, .limited(64 * 1024));
+    const ignore_bytes = try std.Io.Dir.cwd().readFileAlloc(
+        io,
+        ignore_path,
+        a,
+        .limited(64 * 1024),
+    );
     defer a.free(ignore_bytes);
     try std.testing.expectEqualStrings("# keep\n*.tmp\netiquette/\n", ignore_bytes);
     const ignore_stat = try std.Io.Dir.cwd().statFile(io, ignore_path, .{});
@@ -2668,24 +3553,45 @@ test "etiquette enable writes codex hooks and git exclusion once" {
     try std.testing.expect(std.mem.indexOf(u8, hooks_bytes, "echo stop") != null);
     try std.testing.expect(std.mem.indexOf(u8, hooks_bytes, "\"other\":{\"keep\":true}") != null);
     const hooks = document.value.object.get("hooks").?.object;
-    try std.testing.expectEqual(@as(usize, 1), countCommandHandlers(hooks.get("SessionStart").?, expected_command));
-    try std.testing.expectEqual(@as(usize, 1), countCommandHandlers(hooks.get("UserPromptSubmit").?, expected_command));
+    try std.testing.expectEqual(
+        @as(usize, 1),
+        countCommandHandlers(hooks.get("SessionStart").?, expected_command),
+    );
+    try std.testing.expectEqual(
+        @as(usize, 1),
+        countCommandHandlers(hooks.get("UserPromptSubmit").?, expected_command),
+    );
 
     var second = try runEnableCommand(io, &env, root, matcha_exe, "codex");
     defer second.deinit();
     try std.testing.expectEqual(ExitCode.ok, second.code);
-    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, second.stdout.written(), "Unchanged "));
+    try std.testing.expectEqual(
+        @as(usize, 2),
+        std.mem.count(u8, second.stdout.written(), "Unchanged "),
+    );
     try std.testing.expectEqual(@as(usize, 0), second.stderr.written().len);
     const second_hooks = try std.Io.Dir.cwd().readFileAlloc(io, hooks_path, a, .limited(64 * 1024));
     defer a.free(second_hooks);
     var second_document = try std.json.parseFromSlice(std.json.Value, a, second_hooks, .{});
     defer second_document.deinit();
     const second_hooks_object = second_document.value.object.get("hooks").?.object;
-    try std.testing.expectEqual(@as(usize, 1), countCommandHandlers(second_hooks_object.get("SessionStart").?, expected_command));
-    try std.testing.expectEqual(@as(usize, 1), countCommandHandlers(second_hooks_object.get("UserPromptSubmit").?, expected_command));
+    try std.testing.expectEqual(
+        @as(usize, 1),
+        countCommandHandlers(second_hooks_object.get("SessionStart").?, expected_command),
+    );
+    try std.testing.expectEqual(
+        @as(usize, 1),
+        countCommandHandlers(second_hooks_object.get("UserPromptSubmit").?, expected_command),
+    );
 
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = custom_ignore, .data = "# custom" });
-    var config_result = try gitRun(a, io, &env, root, &.{ "git", "config", "--global", "core.excludesFile", custom_ignore });
+    var config_result = try gitRun(
+        a,
+        io,
+        &env,
+        root,
+        &.{ "git", "config", "--global", "core.excludesFile", custom_ignore },
+    );
     defer a.free(config_result.stdout);
     defer a.free(config_result.stderr);
     try std.testing.expect(config_result.term.success());
@@ -2693,10 +3599,20 @@ test "etiquette enable writes codex hooks and git exclusion once" {
     var custom = try runEnableCommand(io, &env, root, matcha_exe, "codex");
     defer custom.deinit();
     try std.testing.expectEqual(ExitCode.ok, custom.code);
-    const custom_bytes = try std.Io.Dir.cwd().readFileAlloc(io, custom_ignore, a, .limited(64 * 1024));
+    const custom_bytes = try std.Io.Dir.cwd().readFileAlloc(
+        io,
+        custom_ignore,
+        a,
+        .limited(64 * 1024),
+    );
     defer a.free(custom_bytes);
     try std.testing.expectEqualStrings("# custom\netiquette/\n", custom_bytes);
-    const xdg_after_custom = try std.Io.Dir.cwd().readFileAlloc(io, ignore_path, a, .limited(64 * 1024));
+    const xdg_after_custom = try std.Io.Dir.cwd().readFileAlloc(
+        io,
+        ignore_path,
+        a,
+        .limited(64 * 1024),
+    );
     defer a.free(xdg_after_custom);
     try std.testing.expectEqualStrings("# keep\n*.tmp\netiquette/\n", xdg_after_custom);
 
@@ -2717,17 +3633,35 @@ test "etiquette enable writes codex hooks and git exclusion once" {
     defer a.free(init_result.stderr);
     try std.testing.expect(init_result.term.success());
 
-    var ignored = try gitRun(a, io, &env, git_repo, &.{ "git", "check-ignore", "-v", "etiquette/style.md" });
+    var ignored = try gitRun(
+        a,
+        io,
+        &env,
+        git_repo,
+        &.{ "git", "check-ignore", "-v", "etiquette/style.md" },
+    );
     defer a.free(ignored.stdout);
     defer a.free(ignored.stderr);
     try std.testing.expect(ignored.term.success());
     try std.testing.expect(std.mem.indexOf(u8, ignored.stdout, custom_ignore) != null);
 
-    var add_result = try gitRun(a, io, &env, git_repo, &.{ "git", "add", "-f", "etiquette/style.md" });
+    var add_result = try gitRun(
+        a,
+        io,
+        &env,
+        git_repo,
+        &.{ "git", "add", "-f", "etiquette/style.md" },
+    );
     defer a.free(add_result.stdout);
     defer a.free(add_result.stderr);
     try std.testing.expect(add_result.term.success());
-    var tracked_before = try gitRun(a, io, &env, git_repo, &.{ "git", "ls-files", "--stage", "etiquette/style.md" });
+    var tracked_before = try gitRun(
+        a,
+        io,
+        &env,
+        git_repo,
+        &.{ "git", "ls-files", "--stage", "etiquette/style.md" },
+    );
     defer a.free(tracked_before.stdout);
     defer a.free(tracked_before.stderr);
     try std.testing.expect(tracked_before.term.success());
@@ -2736,17 +3670,34 @@ test "etiquette enable writes codex hooks and git exclusion once" {
     var after_tracked = try runEnableCommand(io, &env, root, matcha_exe, "codex");
     defer after_tracked.deinit();
     try std.testing.expectEqual(ExitCode.ok, after_tracked.code);
-    var tracked_after = try gitRun(a, io, &env, git_repo, &.{ "git", "ls-files", "--stage", "etiquette/style.md" });
+    var tracked_after = try gitRun(
+        a,
+        io,
+        &env,
+        git_repo,
+        &.{ "git", "ls-files", "--stage", "etiquette/style.md" },
+    );
     defer a.free(tracked_after.stdout);
     defer a.free(tracked_after.stderr);
     try std.testing.expect(tracked_after.term.success());
     try std.testing.expectEqualStrings(tracked_before.stdout, tracked_after.stdout);
 
-    var tracked_ignored = try gitRun(a, io, &env, git_repo, &.{ "git", "check-ignore", "-v", "etiquette/style.md" });
+    var tracked_ignored = try gitRun(
+        a,
+        io,
+        &env,
+        git_repo,
+        &.{ "git", "check-ignore", "-v", "etiquette/style.md" },
+    );
     defer a.free(tracked_ignored.stdout);
     defer a.free(tracked_ignored.stderr);
     try std.testing.expect(!tracked_ignored.term.success());
-    const project_ignore_after = try std.Io.Dir.cwd().readFileAlloc(io, project_ignore, a, .limited(64 * 1024));
+    const project_ignore_after = try std.Io.Dir.cwd().readFileAlloc(
+        io,
+        project_ignore,
+        a,
+        .limited(64 * 1024),
+    );
     defer a.free(project_ignore_after);
     try std.testing.expectEqualStrings("project-only\n", project_ignore_after);
 }
@@ -2800,13 +3751,17 @@ test "etiquette enable writes droid hooks and preserves effective handlers" {
     try std.Io.Dir.cwd().writeFile(io, .{
         .sub_path = droid_hooks,
         .data =
-        \\{"SessionStart":[{"matcher":"startup","hooks":[{"type":"command","command":"echo hooks-session"}]}],"Stop":[{"hooks":[{"type":"command","command":"echo stop"}]}]}
+        \\{"SessionStart":[{"matcher":"startup","hooks":[{"type":"command",
+        \\"command":"echo hooks-session"}]}],"Stop":[{"hooks":[{"type":"command",
+        \\"command":"echo stop"}]}]}
         ,
     });
     try std.Io.Dir.cwd().writeFile(io, .{
         .sub_path = droid_settings,
         .data =
-        \\{"theme":"keep","hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"echo shadowed-session"}]}],"UserPromptSubmit":[{"matcher":"ignored","hooks":[{"type":"command","command":"echo settings-prompt","timeout":30}]}]}}
+        \\{"theme":"keep","hooks":{"SessionStart":[{"hooks":[{"type":"command",
+        \\"command":"echo shadowed-session"}]}],"UserPromptSubmit":[{"matcher":"ignored",
+        \\"hooks":[{"type":"command","command":"echo settings-prompt","timeout":30}]}]}}
         ,
     });
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = ignore_path, .data = "# keep" });
@@ -2821,25 +3776,42 @@ test "etiquette enable writes droid hooks and preserves effective handlers" {
     var codex_install = try runEnableCommand(io, &env, root, matcha_exe, "codex");
     defer codex_install.deinit();
     try std.testing.expectEqual(ExitCode.ok, codex_install.code);
-    const codex_before = try std.Io.Dir.cwd().readFileAlloc(io, codex_hooks, a, .limited(64 * 1024));
+    const codex_before = try std.Io.Dir.cwd().readFileAlloc(
+        io,
+        codex_hooks,
+        a,
+        .limited(64 * 1024),
+    );
     defer a.free(codex_before);
 
     var first = try runEnableCommand(io, &env, root, matcha_exe, "droid");
     defer first.deinit();
     try std.testing.expectEqual(ExitCode.ok, first.code);
     try std.testing.expect(std.mem.indexOf(u8, first.stdout.written(), "Wrote ") != null);
-    try std.testing.expect(std.mem.indexOf(u8, first.stdout.written(), "Droid reloads user hooks") != null);
+    try std.testing.expect(
+        std.mem.indexOf(u8, first.stdout.written(), "Droid reloads user hooks") != null,
+    );
     try std.testing.expectEqual(@as(usize, 0), first.stderr.written().len);
 
     const codex_after = try std.Io.Dir.cwd().readFileAlloc(io, codex_hooks, a, .limited(64 * 1024));
     defer a.free(codex_after);
     try std.testing.expectEqualStrings(codex_before, codex_after);
 
-    const ignore_before = try std.Io.Dir.cwd().readFileAlloc(io, ignore_path, a, .limited(64 * 1024));
+    const ignore_before = try std.Io.Dir.cwd().readFileAlloc(
+        io,
+        ignore_path,
+        a,
+        .limited(64 * 1024),
+    );
     defer a.free(ignore_before);
     try std.testing.expectEqualStrings("# keep\netiquette/\n", ignore_before);
 
-    const settings_before = try std.Io.Dir.cwd().readFileAlloc(io, droid_settings, a, .limited(64 * 1024));
+    const settings_before = try std.Io.Dir.cwd().readFileAlloc(
+        io,
+        droid_settings,
+        a,
+        .limited(64 * 1024),
+    );
     defer a.free(settings_before);
     const hooks_bytes = try std.Io.Dir.cwd().readFileAlloc(io, droid_hooks, a, .limited(64 * 1024));
     defer a.free(hooks_bytes);
@@ -2848,33 +3820,70 @@ test "etiquette enable writes droid hooks and preserves effective handlers" {
     try std.testing.expect(document.value.object.get("SessionStart") != null);
     try std.testing.expect(document.value.object.get("UserPromptSubmit") != null);
     try std.testing.expect(document.value.object.get("Stop") != null);
-    try std.testing.expectEqual(@as(usize, 1), countCommandHandlers(document.value.object.get("SessionStart").?, expected_droid_command));
-    try std.testing.expectEqual(@as(usize, 1), countCommandHandlers(document.value.object.get("UserPromptSubmit").?, expected_droid_command));
+    try std.testing.expectEqual(
+        @as(usize, 1),
+        countCommandHandlers(document.value.object.get("SessionStart").?, expected_droid_command),
+    );
+    try std.testing.expectEqual(
+        @as(usize, 1),
+        countCommandHandlers(
+            document.value.object.get("UserPromptSubmit").?,
+            expected_droid_command,
+        ),
+    );
     try std.testing.expect(std.mem.indexOf(u8, hooks_bytes, "echo hooks-session") != null);
     try std.testing.expect(std.mem.indexOf(u8, hooks_bytes, "echo settings-prompt") != null);
     try std.testing.expect(std.mem.indexOf(u8, hooks_bytes, "\"timeout\":30") != null);
     try std.testing.expect(std.mem.indexOf(u8, hooks_bytes, "echo stop") != null);
     try std.testing.expect(std.mem.indexOf(u8, hooks_bytes, "echo shadowed-session") == null);
-    const settings_after = try std.Io.Dir.cwd().readFileAlloc(io, droid_settings, a, .limited(64 * 1024));
+    const settings_after = try std.Io.Dir.cwd().readFileAlloc(
+        io,
+        droid_settings,
+        a,
+        .limited(64 * 1024),
+    );
     defer a.free(settings_after);
     try std.testing.expectEqualStrings(settings_before, settings_after);
-    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, droid_legacy, .{}));
+    try std.testing.expectError(
+        error.FileNotFound,
+        std.Io.Dir.cwd().statFile(io, droid_legacy, .{}),
+    );
 
     var second = try runEnableCommand(io, &env, root, matcha_exe, "droid");
     defer second.deinit();
     try std.testing.expectEqual(ExitCode.ok, second.code);
-    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, second.stdout.written(), "Unchanged "));
+    try std.testing.expectEqual(
+        @as(usize, 2),
+        std.mem.count(u8, second.stdout.written(), "Unchanged "),
+    );
     try std.testing.expectEqual(@as(usize, 0), second.stderr.written().len);
-    const hooks_second = try std.Io.Dir.cwd().readFileAlloc(io, droid_hooks, a, .limited(64 * 1024));
+    const hooks_second = try std.Io.Dir.cwd().readFileAlloc(
+        io,
+        droid_hooks,
+        a,
+        .limited(64 * 1024),
+    );
     defer a.free(hooks_second);
     try std.testing.expectEqualStrings(hooks_bytes, hooks_second);
-    try std.testing.expectEqual(@as(usize, 1), countCommandHandlers(document.value.object.get("SessionStart").?, expected_droid_command));
-    try std.testing.expectEqual(@as(usize, 1), countCommandHandlers(document.value.object.get("UserPromptSubmit").?, expected_droid_command));
+    try std.testing.expectEqual(
+        @as(usize, 1),
+        countCommandHandlers(document.value.object.get("SessionStart").?, expected_droid_command),
+    );
+    try std.testing.expectEqual(
+        @as(usize, 1),
+        countCommandHandlers(
+            document.value.object.get("UserPromptSubmit").?,
+            expected_droid_command,
+        ),
+    );
 
     var no_name = try runEnableCommand(io, &env, root, matcha_exe, "");
     defer no_name.deinit();
     try std.testing.expectEqual(ExitCode.ok, no_name.code);
-    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, no_name.stdout.written(), "Unchanged "));
+    try std.testing.expectEqual(
+        @as(usize, 3),
+        std.mem.count(u8, no_name.stdout.written(), "Unchanged "),
+    );
     try std.testing.expectEqual(@as(usize, 0), no_name.stderr.written().len);
 }
 
@@ -2917,11 +3926,23 @@ test "etiquette enable rejects malformed droid hooks before writes" {
     try std.testing.expectEqual(ExitCode.failure, malformed.code);
     try std.testing.expectEqual(@as(usize, 0), malformed.stdout.written().len);
     try std.testing.expect(std.mem.indexOf(u8, malformed.stderr.written(), droid_hooks) != null);
-    try std.testing.expect(std.mem.indexOf(u8, malformed.stderr.written(), "Invalid Droid hooks file") != null);
-    const after_malformed = try std.Io.Dir.cwd().readFileAlloc(io, droid_hooks, a, .limited(64 * 1024));
+    try std.testing.expect(
+        std.mem.indexOf(u8, malformed.stderr.written(), "Invalid Droid hooks file") != null,
+    );
+    const after_malformed = try std.Io.Dir.cwd().readFileAlloc(
+        io,
+        droid_hooks,
+        a,
+        .limited(64 * 1024),
+    );
     defer a.free(after_malformed);
     try std.testing.expectEqualStrings("{broken", after_malformed);
-    const ignore_after = try std.Io.Dir.cwd().readFileAlloc(io, ignore_path, a, .limited(64 * 1024));
+    const ignore_after = try std.Io.Dir.cwd().readFileAlloc(
+        io,
+        ignore_path,
+        a,
+        .limited(64 * 1024),
+    );
     defer a.free(ignore_after);
     try std.testing.expectEqualStrings("# keep\n", ignore_after);
 
@@ -2929,17 +3950,33 @@ test "etiquette enable rejects malformed droid hooks before writes" {
     var repaired = try runEnableCommand(io, &env, root, "/tmp/matcha", "droid");
     defer repaired.deinit();
     try std.testing.expectEqual(ExitCode.ok, repaired.code);
-    const repaired_ignore = try std.Io.Dir.cwd().readFileAlloc(io, ignore_path, a, .limited(64 * 1024));
+    const repaired_ignore = try std.Io.Dir.cwd().readFileAlloc(
+        io,
+        ignore_path,
+        a,
+        .limited(64 * 1024),
+    );
     defer a.free(repaired_ignore);
     try std.testing.expectEqualStrings("# keep\netiquette/\n", repaired_ignore);
-    const repaired_hooks = try std.Io.Dir.cwd().readFileAlloc(io, droid_hooks, a, .limited(64 * 1024));
+    const repaired_hooks = try std.Io.Dir.cwd().readFileAlloc(
+        io,
+        droid_hooks,
+        a,
+        .limited(64 * 1024),
+    );
     defer a.free(repaired_hooks);
     var document = try std.json.parseFromSlice(std.json.Value, a, repaired_hooks, .{});
     defer document.deinit();
     const command = try etiquette_install.hookCommandAlloc(a, "/tmp/matcha", .droid);
     defer a.free(command);
-    try std.testing.expectEqual(@as(usize, 1), countCommandHandlers(document.value.object.get("SessionStart").?, command));
-    try std.testing.expectEqual(@as(usize, 1), countCommandHandlers(document.value.object.get("UserPromptSubmit").?, command));
+    try std.testing.expectEqual(
+        @as(usize, 1),
+        countCommandHandlers(document.value.object.get("SessionStart").?, command),
+    );
+    try std.testing.expectEqual(
+        @as(usize, 1),
+        countCommandHandlers(document.value.object.get("UserPromptSubmit").?, command),
+    );
 }
 
 test "etiquette enable rejects malformed hooks and unknown harness before writes" {
@@ -2980,27 +4017,54 @@ test "etiquette enable rejects malformed hooks and unknown harness before writes
     var help = try runEnableCommand(io, &env, root, "/tmp/matcha", "--help");
     defer help.deinit();
     try std.testing.expectEqual(ExitCode.ok, help.code);
-    try std.testing.expect(std.mem.indexOf(u8, help.stdout.written(), "enable [codex|droid|agy]") != null);
-    try std.testing.expect(std.mem.indexOf(u8, help.stdout.written(), "disable [codex|droid|agy]") != null);
+    try std.testing.expect(
+        std.mem.indexOf(u8, help.stdout.written(), "enable [codex|droid|agy]") != null,
+    );
+    try std.testing.expect(
+        std.mem.indexOf(u8, help.stdout.written(), "disable [codex|droid|agy]") != null,
+    );
 
     var malformed = try runEnableCommand(io, &env, root, "/tmp/matcha", "codex");
     defer malformed.deinit();
     try std.testing.expectEqual(ExitCode.failure, malformed.code);
     try std.testing.expectEqual(@as(usize, 0), malformed.stdout.written().len);
     try std.testing.expect(std.mem.indexOf(u8, malformed.stderr.written(), hooks_path) != null);
-    try std.testing.expect(std.mem.indexOf(u8, malformed.stderr.written(), "Invalid Codex hooks file") != null);
-    const after_malformed_hooks = try std.Io.Dir.cwd().readFileAlloc(io, hooks_path, a, .limited(64 * 1024));
+    try std.testing.expect(
+        std.mem.indexOf(u8, malformed.stderr.written(), "Invalid Codex hooks file") != null,
+    );
+    const after_malformed_hooks = try std.Io.Dir.cwd().readFileAlloc(
+        io,
+        hooks_path,
+        a,
+        .limited(64 * 1024),
+    );
     defer a.free(after_malformed_hooks);
     try std.testing.expectEqualStrings("{broken", after_malformed_hooks);
-    const after_malformed_ignore = try std.Io.Dir.cwd().readFileAlloc(io, ignore_path, a, .limited(64 * 1024));
+    const after_malformed_ignore = try std.Io.Dir.cwd().readFileAlloc(
+        io,
+        ignore_path,
+        a,
+        .limited(64 * 1024),
+    );
     defer a.free(after_malformed_ignore);
     try std.testing.expectEqualStrings("# keep\n", after_malformed_ignore);
 
     var unknown = try runEnableCommand(io, &env, root, "/tmp/matcha", "cursor");
     defer unknown.deinit();
     try std.testing.expectEqual(ExitCode.usage, unknown.code);
-    try std.testing.expect(std.mem.indexOf(u8, unknown.stderr.written(), "Unknown etiquette enable harness: cursor") != null);
-    const after_unknown_ignore = try std.Io.Dir.cwd().readFileAlloc(io, ignore_path, a, .limited(64 * 1024));
+    try std.testing.expect(
+        std.mem.indexOf(
+            u8,
+            unknown.stderr.written(),
+            "Unknown etiquette enable harness: cursor",
+        ) != null,
+    );
+    const after_unknown_ignore = try std.Io.Dir.cwd().readFileAlloc(
+        io,
+        ignore_path,
+        a,
+        .limited(64 * 1024),
+    );
     defer a.free(after_unknown_ignore);
     try std.testing.expectEqualStrings("# keep\n", after_unknown_ignore);
 
@@ -3008,15 +4072,25 @@ test "etiquette enable rejects malformed hooks and unknown harness before writes
     var repaired = try runEnableCommand(io, &env, root, "/tmp/matcha", "codex");
     defer repaired.deinit();
     try std.testing.expectEqual(ExitCode.ok, repaired.code);
-    try std.testing.expect(std.mem.indexOf(u8, repaired.stdout.written(), "native trust activation") != null);
-    const repaired_ignore = try std.Io.Dir.cwd().readFileAlloc(io, ignore_path, a, .limited(64 * 1024));
+    try std.testing.expect(
+        std.mem.indexOf(u8, repaired.stdout.written(), "native trust activation") != null,
+    );
+    const repaired_ignore = try std.Io.Dir.cwd().readFileAlloc(
+        io,
+        ignore_path,
+        a,
+        .limited(64 * 1024),
+    );
     defer a.free(repaired_ignore);
     try std.testing.expectEqualStrings("# keep\netiquette/\n", repaired_ignore);
 
     var no_name = try runEnableCommand(io, &env, root, "/tmp/matcha", "");
     defer no_name.deinit();
     try std.testing.expectEqual(ExitCode.ok, no_name.code);
-    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, no_name.stdout.written(), "Unchanged "));
+    try std.testing.expectEqual(
+        @as(usize, 2),
+        std.mem.count(u8, no_name.stdout.written(), "Unchanged "),
+    );
 }
 
 test "loop resume CLI reports a missing ID without an internal error" {
@@ -3029,10 +4103,21 @@ test "loop resume CLI reports a missing ID without an internal error" {
     var stderr_buffer: [2048]u8 = undefined;
     var stdout: std.Io.Writer = .fixed(&stdout_buffer);
     var stderr: std.Io.Writer = .fixed(&stderr_buffer);
-    const code = try runArgsWithLoopStoreRoot(std.testing.allocator, &.{ "loop", "resume", "6722c1a0-ffff" }, std.testing.io, &stdout, &stderr, store_root);
+    const code = try runArgsWithLoopStoreRoot(
+        std.testing.allocator,
+        &.{ "loop", "resume", "6722c1a0-ffff" },
+        std.testing.io,
+        &stdout,
+        &stderr,
+        store_root,
+    );
     try std.testing.expectEqual(ExitCode.failure, code);
-    try std.testing.expect(std.mem.indexOf(u8, stderr_buffer[0..stderr.end], "Loop not found:") != null);
-    try std.testing.expect(std.mem.indexOf(u8, stderr_buffer[0..stderr.end], "Internal error:") == null);
+    try std.testing.expect(
+        std.mem.indexOf(u8, stderr_buffer[0..stderr.end], "Loop not found:") != null,
+    );
+    try std.testing.expect(
+        std.mem.indexOf(u8, stderr_buffer[0..stderr.end], "Internal error:") == null,
+    );
 }
 
 test "configured CLI captures winning prompt and saved settings" {
@@ -3043,18 +4128,31 @@ test "configured CLI captures winning prompt and saved settings" {
     defer a.free(root);
     const project = try std.fmt.allocPrint(a, "{s}/selected.json", .{root});
     defer a.free(project);
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "selected.json", .data = "{\"schema_version\":1,\"loop\":{\"backend\":\"droid\",\"backend_bin\":\"./custom worker\",\"model\":\"captured-model\",\"max_turns\":7,\"prompt_file\":\"task.md\",\"verify_enabled\":false,\"yolo\":true,\"output_mode\":\"quiet\"}}" });
+    try tmp.dir.writeFile(
+        std.testing.io,
+        .{
+            .sub_path = "selected.json",
+            .data = "{\"schema_version\":1,\"loop\":{\"backend\":\"droid\"," ++
+                "\"backend_bin\":\"./custom worker\",\"model\":\"captured-model\"," ++
+                "\"max_turns\":7,\"prompt_file\":\"task.md\",\"verify_enabled\":false," ++
+                "\"yolo\":true,\"output_mode\":\"quiet\"}}",
+        },
+    );
     const file_prompt = "  first page\n\nsecond page\n";
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "task.md", .data = file_prompt });
     var store = try loop_store.Store.init(a, std.testing.io, root);
-    defer store.deinit();
+    defer store.deinit(std.testing.allocator);
     var env = std.process.Environ.Map.init(a);
     defer env.deinit();
     const cwd = try std.process.currentPathAlloc(std.testing.io, a);
     defer a.free(cwd);
     const cases = [_]struct { args: []const []const u8, stdin: []const u8, expected: []const u8 }{
         .{ .args = &.{}, .stdin = " \n", .expected = file_prompt },
-        .{ .args = &.{ "explicit", "--max-turns", "5" }, .stdin = "ignored pipe", .expected = "explicit" },
+        .{
+            .args = &.{ "explicit", "--max-turns", "5" },
+            .stdin = "ignored pipe",
+            .expected = "explicit",
+        },
         .{ .args = &.{}, .stdin = "  pipe\nmultiline\n", .expected = "  pipe\nmultiline\n" },
     };
     for (cases, 0..) |case, index| {
@@ -3065,28 +4163,50 @@ test "configured CLI captures winning prompt and saved settings" {
         defer out.deinit();
         var err: std.Io.Writer.Allocating = .init(a);
         defer err.deinit();
-        const code = try runLoopCommandWithInputs(std.testing.allocator, std.testing.io, case.args, &out.writer, &err.writer, root, &env, fake.runner(), .{ .project_path = project, .stdin_bytes = case.stdin });
+        const code = try runLoopCommandWithInputs(
+            std.testing.allocator,
+            std.testing.io,
+            case.args,
+            &out.writer,
+            &err.writer,
+            root,
+            &env,
+            fake.runner(),
+            .{ .project_path = project, .stdin_bytes = case.stdin },
+        );
         try std.testing.expectEqual(ExitCode.ok, code);
-        const id = (try store.resolveLatestLoopId()).?;
+        const id = (try store.resolveLatestLoopId(
+            std.testing.allocator,
+        )).?;
         defer a.free(id);
-        const ids = try store.listLoopIds();
+        const ids = try store.listLoopIds(
+            std.testing.allocator,
+        );
         defer {
             for (ids) |v| a.free(v);
             a.free(ids);
         }
         var found = false;
         for (ids) |candidate| {
-            var state = try store.loadState(candidate);
+            var state = try store.loadState(std.testing.allocator, candidate);
             defer state.deinit();
             if (!std.mem.eql(u8, state.value.objective, case.expected)) continue;
             found = true;
             try std.testing.expectEqualStrings(cwd, state.value.cwd);
             try std.testing.expectEqualStrings("captured-model", state.value.model.?);
-            const expected_binary = try loop_config.resolveExecutablePath(a, std.testing.io, root, "./custom worker");
+            const expected_binary = try loop_config.resolveExecutablePath(
+                a,
+                std.testing.io,
+                root,
+                "./custom worker",
+            );
             defer a.free(expected_binary);
             try std.testing.expectEqualStrings(expected_binary, state.value.backend_bin.?);
             try std.testing.expectEqual(loop_options.BackendKind.droid, state.value.backend);
-            try std.testing.expectEqual(@as(u32, if (index == 1) 5 else 7), state.value.max_turns.?);
+            try std.testing.expectEqual(
+                @as(u32, if (index == 1) 5 else 7),
+                state.value.max_turns.?,
+            );
             try std.testing.expectEqual(loop_store.LoopStatus.complete, state.value.status);
         }
         try std.testing.expect(found);
@@ -3102,7 +4222,7 @@ test "CLI verifier overrides reach separate roles and survive callback writes" {
     const project = try std.fs.path.join(a, &.{ root, "absent.json" });
     defer a.free(project);
     var store = try loop_store.Store.init(a, std.testing.io, root);
-    defer store.deinit();
+    defer store.deinit(std.testing.allocator);
     var env = std.process.Environ.Map.init(a);
     defer env.deinit();
     try env.put("FIXTURE_ENV", "shared");
@@ -3111,16 +4231,42 @@ test "CLI verifier overrides reach separate roles and survive callback writes" {
     defer output.deinit();
     var diagnostic: std.Io.Writer.Allocating = .init(a);
     defer diagnostic.deinit();
-    const result = try runLoopCommandWithInputs(std.testing.allocator, std.testing.io, &.{ "task", "--backend-bin=/worker executable", "--model=worker-model", "--verifier=agy", "--verifier-model=verifier-model", "--verifier-bin=/verifier executable", "--verifier-arg=--verifier-only", "--json", "--", "--worker-only" }, &output.writer, &diagnostic.writer, root, &env, fake.runner(), .{ .project_path = project });
+    const result = try runLoopCommandWithInputs(
+        std.testing.allocator,
+        std.testing.io,
+        &.{
+            "task",
+            "--backend-bin=/worker executable",
+            "--model=worker-model",
+            "--verifier=agy",
+            "--verifier-model=verifier-model",
+            "--verifier-bin=/verifier executable",
+            "--verifier-arg=--verifier-only",
+            "--json",
+            "--",
+            "--worker-only",
+        },
+        &output.writer,
+        &diagnostic.writer,
+        root,
+        &env,
+        fake.runner(),
+        .{ .project_path = project },
+    );
     try std.testing.expectEqual(ExitCode.ok, result);
     try std.testing.expectEqual(@as(usize, 2), fake.calls);
-    const id = (try store.resolveLatestLoopId()).?;
+    const id = (try store.resolveLatestLoopId(
+        std.testing.allocator,
+    )).?;
     defer a.free(id);
-    var state = try store.loadState(id);
+    var state = try store.loadState(std.testing.allocator, id);
     defer state.deinit();
     try std.testing.expectEqualStrings("verifier-model", state.value.verifier_options.model.?);
     try std.testing.expect(state.value.verifier_options.model_explicit);
-    try std.testing.expectEqualStrings("/verifier executable", state.value.verifier_options.backend_bin.?);
+    try std.testing.expectEqualStrings(
+        "/verifier executable",
+        state.value.verifier_options.backend_bin.?,
+    );
     try std.testing.expectEqualStrings("--verifier-only", state.value.verifier_options.args[0]);
     try std.testing.expectEqualStrings("--worker-only", state.value.extra_args[0]);
     try std.testing.expect(std.mem.indexOf(u8, output.written(), "verifier-model") != null);
@@ -3146,12 +4292,24 @@ test "unavailable verifier fails real preflight before any worker or durable loo
     defer output.deinit();
     var diagnostic: std.Io.Writer.Allocating = .init(a);
     defer diagnostic.deinit();
-    const result = try runLoopCommandWithInputs(std.testing.allocator, io, &.{ "task", "--backend-bin", worker, "--verifier-bin=/no/such/verifier" }, &output.writer, &diagnostic.writer, root, &env, null, .{ .project_path = project });
+    const result = try runLoopCommandWithInputs(
+        std.testing.allocator,
+        io,
+        &.{ "task", "--backend-bin", worker, "--verifier-bin=/no/such/verifier" },
+        &output.writer,
+        &diagnostic.writer,
+        root,
+        &env,
+        null,
+        .{ .project_path = project },
+    );
     try std.testing.expectEqual(ExitCode.failure, result);
     try std.testing.expect(std.mem.indexOf(u8, diagnostic.written(), "/no/such/verifier") != null);
     var store = try loop_store.Store.init(a, io, root);
-    defer store.deinit();
-    const ids = try store.listLoopIds();
+    defer store.deinit(std.testing.allocator);
+    const ids = try store.listLoopIds(
+        std.testing.allocator,
+    );
     defer {
         for (ids) |id| a.free(id);
         a.free(ids);
@@ -3168,11 +4326,21 @@ test "CLI resume sandbox replaces saved yolo without reloading config" {
     const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
     defer a.free(root);
     var store = try loop_store.Store.init(a, io, root);
-    defer store.deinit();
+    defer store.deinit(std.testing.allocator);
     const cwd = try std.process.currentPathAlloc(io, a);
     defer a.free(cwd);
-    const initial: loop_store.LoopState = .{ .id = "sandbox-0001", .status = .paused, .backend = .codex, .yolo = true, .verify_enabled = false, .cwd = cwd, .objective = "saved objective", .started_at_ms = 1, .updated_at_ms = 1 };
-    try store.createLoop(initial);
+    const initial: loop_store.LoopState = .{
+        .id = "sandbox-0001",
+        .status = .paused,
+        .backend = .codex,
+        .yolo = true,
+        .verify_enabled = false,
+        .cwd = cwd,
+        .objective = "saved objective",
+        .started_at_ms = 1,
+        .updated_at_ms = 1,
+    };
+    try store.createLoop(std.testing.allocator, initial);
     var env = std.process.Environ.Map.init(a);
     defer env.deinit();
     var fake = ResumeCliFake{ .allocator = a, .store = &store };
@@ -3181,12 +4349,24 @@ test "CLI resume sandbox replaces saved yolo without reloading config" {
     defer out.deinit();
     var diagnostic: std.Io.Writer.Allocating = .init(a);
     defer diagnostic.deinit();
-    const code = try runArgsRuntime(std.testing.allocator, &.{ "loop", "resume", initial.id, "--sandbox=workspace-write" }, io, &out.writer, &diagnostic.writer, root, &env, fake.runner());
+    const code = try runArgsRuntime(
+        std.testing.allocator,
+        &.{ "loop", "resume", initial.id, "--sandbox=workspace-write" },
+        io,
+        &out.writer,
+        &diagnostic.writer,
+        root,
+        &env,
+        fake.runner(),
+    );
     try std.testing.expectEqual(ExitCode.ok, code);
-    var saved = try store.loadState(initial.id);
+    var saved = try store.loadState(std.testing.allocator, initial.id);
     defer saved.deinit();
     try std.testing.expect(!saved.value.yolo);
-    try std.testing.expectEqual(loop_options.SandboxPolicy.@"workspace-write", saved.value.sandbox.?);
+    try std.testing.expectEqual(
+        loop_options.SandboxPolicy.@"workspace-write",
+        saved.value.sandbox.?,
+    );
     try std.testing.expectEqualStrings(initial.objective, saved.value.objective);
 }
 
@@ -3200,9 +4380,15 @@ test "CLI rejects unsupported enabled verifier policy before worker but permits 
         defer a.free(root);
         const project = try std.fs.path.join(a, &.{ root, "project.json" });
         defer a.free(project);
-        try tmp.dir.writeFile(io, .{ .sub_path = "project.json", .data = "{\"schema_version\":1,\"loop\":{\"verifier\":{\"backend\":\"agy\"}}}" });
+        try tmp.dir.writeFile(
+            io,
+            .{
+                .sub_path = "project.json",
+                .data = "{\"schema_version\":1,\"loop\":{\"verifier\":{\"backend\":\"agy\"}}}",
+            },
+        );
         var store = try loop_store.Store.init(a, io, root);
-        defer store.deinit();
+        defer store.deinit(std.testing.allocator);
         var env = std.process.Environ.Map.init(a);
         defer env.deinit();
         var fake = ResumeCliFake{ .allocator = a, .store = &store };
@@ -3211,12 +4397,28 @@ test "CLI rejects unsupported enabled verifier policy before worker but permits 
         defer out.deinit();
         var diagnostic: std.Io.Writer.Allocating = .init(a);
         defer diagnostic.deinit();
-        const args: []const []const u8 = if (disabled) &.{ "task", "--sandbox=workspace-write", "--no-verify" } else &.{ "task", "--sandbox=workspace-write" };
-        const code = try runLoopCommandWithInputs(std.testing.allocator, io, args, &out.writer, &diagnostic.writer, root, &env, fake.runner(), .{ .project_path = project });
+        const args: []const []const u8 = if (disabled) &.{
+            "task",
+            "--sandbox=workspace-write",
+            "--no-verify",
+        } else &.{ "task", "--sandbox=workspace-write" };
+        const code = try runLoopCommandWithInputs(
+            std.testing.allocator,
+            io,
+            args,
+            &out.writer,
+            &diagnostic.writer,
+            root,
+            &env,
+            fake.runner(),
+            .{ .project_path = project },
+        );
         try std.testing.expectEqual(if (disabled) ExitCode.ok else ExitCode.failure, code);
         try std.testing.expectEqual(disabled, fake.prompt != null);
         if (!disabled) {
-            const ids = try store.listLoopIds();
+            const ids = try store.listLoopIds(
+                std.testing.allocator,
+            );
             defer {
                 for (ids) |id| a.free(id);
                 a.free(ids);
@@ -3236,7 +4438,8 @@ test "interactive loop config saves backend model turns and interval" {
     try tmp.dir.writeFile(io, .{
         .sub_path = "loop.json",
         .data =
-        \\{"backend":"codex","model":"keep-model","max_turns":5,"verifier":"droid","token_budget":500,"etiquette":{"reminder_every":4}}
+        \\{"backend":"codex","model":"keep-model","max_turns":5,"verifier":"droid",
+        \\"token_budget":500,"etiquette":{"reminder_every":4}}
         ,
     });
     const config_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/loop.json", .{tmp.sub_path});
@@ -3249,10 +4452,20 @@ test "interactive loop config saves backend model turns and interval" {
     var stderr_buffer: [4096]u8 = undefined;
     var stderr: std.Io.Writer = .fixed(&stderr_buffer);
 
-    const code = try runLoopConfigWith(std.testing.allocator, io, &stdout, &stderr, input.acquirer(), selector.selector(), config_path);
+    const code = try runLoopConfigWith(
+        std.testing.allocator,
+        io,
+        &stdout,
+        &stderr,
+        input.acquirer(),
+        selector.selector(),
+        config_path,
+    );
     try std.testing.expectEqual(ExitCode.ok, code);
     try std.testing.expectEqual(@as(usize, 3), selector.calls);
-    try std.testing.expect(std.mem.indexOf(u8, stdout_buffer[0..stdout.end], "Saved matcha loop defaults to ") != null);
+    try std.testing.expect(
+        std.mem.indexOf(u8, stdout_buffer[0..stdout.end], "Saved matcha loop defaults to ") != null,
+    );
 
     const bytes = try tmp.dir.readFileAlloc(io, "loop.json", a, .limited(64 * 1024));
     defer a.free(bytes);
@@ -3264,7 +4477,10 @@ test "interactive loop config saves backend model turns and interval" {
     try std.testing.expectEqual(@as(i64, 7), object.get("max_turns").?.integer);
     try std.testing.expectEqualStrings("droid", object.get("verifier").?.string);
     try std.testing.expectEqual(@as(i64, 500), object.get("token_budget").?.integer);
-    try std.testing.expectEqual(@as(i64, 2), object.get("etiquette").?.object.get("reminder_every").?.integer);
+    try std.testing.expectEqual(
+        @as(i64, 2),
+        object.get("etiquette").?.object.get("reminder_every").?.integer,
+    );
 }
 
 test "etiquette agy CLI replays the 1.5.17 observation fixture" {
@@ -3415,14 +4631,38 @@ test "etiquette agy CLI replays the 1.5.17 observation fixture" {
             null;
         if (kind == null) continue;
 
-        const with_transcript = try std.mem.replaceOwned(u8, step_allocator, step.hook.?, "{{TRANSCRIPT}}", case.path);
-        const with_project = try std.mem.replaceOwned(u8, step_allocator, with_transcript, "/work/project", project);
-        const payload = try std.mem.replaceOwned(u8, step_allocator, with_project, "/work/other", other_project);
+        const with_transcript = try std.mem.replaceOwned(
+            u8,
+            step_allocator,
+            step.hook.?,
+            "{{TRANSCRIPT}}",
+            case.path,
+        );
+        const with_project = try std.mem.replaceOwned(
+            u8,
+            step_allocator,
+            with_transcript,
+            "/work/project",
+            project,
+        );
+        const payload = try std.mem.replaceOwned(
+            u8,
+            step_allocator,
+            with_project,
+            "/work/other",
+            other_project,
+        );
         var hook_run = try runAgyHook(io, &env, state_root, config_path, kind.?, payload);
         defer hook_run.deinit();
         try std.testing.expectEqual(ExitCode.ok, hook_run.code);
         if (std.mem.eql(u8, kind.?, "session-start") and workspaces.len != 1) {
-            try std.testing.expect(std.mem.indexOf(u8, hook_run.stderr.written(), "cannot verify a single workspace") != null);
+            try std.testing.expect(
+                std.mem.indexOf(
+                    u8,
+                    hook_run.stderr.written(),
+                    "cannot verify a single workspace",
+                ) != null,
+            );
         } else {
             try std.testing.expectEqual(@as(usize, 0), hook_run.stderr.written().len);
         }
@@ -3448,33 +4688,58 @@ test "etiquette agy CLI replays the 1.5.17 observation fixture" {
             try std.testing.expectEqualStrings("{}\n", hook_run.stdout.written());
         } else {
             const steps_value = output.value.object.get("injectSteps") orelse {
-                std.debug.panic("expected inject for case {s} kind {s} new={?} total={?}, got {s}", .{
-                    case_name,
-                    kind.?,
-                    expected.newSubmissions,
-                    expected.totalSubmissions,
-                    hook_run.stdout.written(),
-                });
+                std.debug.panic(
+                    "expected inject for case {s} kind {s} new={?} total={?}, got {s}",
+                    .{
+                        case_name,
+                        kind.?,
+                        expected.newSubmissions,
+                        expected.totalSubmissions,
+                        hook_run.stdout.written(),
+                    },
+                );
             };
             const steps = steps_value.array.items;
             try std.testing.expectEqual(@as(usize, 1), steps.len);
-            const message = steps[0].object.get("systemMessage").?.object.get("systemMessage").?.string;
+            const message = steps[0].object.get("systemMessage").?.object.get(
+                "systemMessage",
+            ).?.string;
             if (std.mem.eql(u8, kind.?, "session-start")) {
-                try std.testing.expect(std.mem.indexOf(u8, message, "Follow all project etiquette below") != null);
+                try std.testing.expect(
+                    std.mem.indexOf(u8, message, "Follow all project etiquette below") != null,
+                );
             } else {
                 try std.testing.expectEqualStrings(etiquette.reminder_sentence, message);
             }
         }
 
         if (started.contains(case_name)) {
-            const state_path = try hooks.statePathAlloc(a, state_root, hooks.harness_agy, conversation);
+            const state_path = try hooks.statePathAlloc(
+                a,
+                state_root,
+                hooks.harness_agy,
+                conversation,
+            );
             defer a.free(state_path);
-            const bytes = try std.Io.Dir.cwd().readFileAlloc(io, state_path, a, .limited(16 * 1024));
+            const bytes = try std.Io.Dir.cwd().readFileAlloc(
+                io,
+                state_path,
+                a,
+                .limited(16 * 1024),
+            );
             defer a.free(bytes);
-            var state = try std.json.parseFromSlice(hooks.SessionState, a, bytes, .{ .allocate = .alloc_always });
+            var state = try std.json.parseFromSlice(
+                hooks.SessionState,
+                a,
+                bytes,
+                .{ .allocate = .alloc_always },
+            );
             defer state.deinit();
             if (std.mem.eql(u8, kind.?, "pre-invocation")) {
-                try std.testing.expectEqual(expected.totalSubmissions orelse 0, state.value.submissions);
+                try std.testing.expectEqual(
+                    expected.totalSubmissions orelse 0,
+                    state.value.submissions,
+                );
             }
         }
     }
@@ -3497,8 +4762,9 @@ const FakeDirectoryAcquirer = struct {
     fn readLineImpl(context: *anyopaque, allocator: std.mem.Allocator) DirectoryAcquireResult {
         const self: *FakeDirectoryAcquirer = @ptrCast(@alignCast(context));
         self.read_line_called = true;
+        const path_error: DirectoryAcquireResult = .{ .err = .{ .path_error = "" } };
         if (self.end_of_file) return .{ .err = .{ .missing_value = "directory" } };
-        if (self.line) |line| return .{ .ok = allocator.dupe(u8, line) catch return .{ .err = .{ .path_error = "" } } };
+        if (self.line) |line| return .{ .ok = allocator.dupe(u8, line) catch return path_error };
         return .{ .err = .{ .missing_value = "directory" } };
     }
 
@@ -3605,19 +4871,25 @@ pub const ResumeCliFake = struct {
         if (self.prompt) |value| self.allocator.free(value);
     }
 
-    fn runTurn(context: *anyopaque, request: loop_backend.TurnRequest) anyerror!loop_backend.TurnExecutionResult {
+    fn runTurn(
+        context: *anyopaque,
+        request: loop_backend.TurnRequest,
+    ) anyerror!loop_backend.TurnExecutionResult {
         const self: *ResumeCliFake = @ptrCast(@alignCast(context));
         self.prompt = try self.allocator.dupe(u8, request.prompt);
         for (request.argv) |arg| if (std.mem.eql(u8, arg, "resume")) {
             self.resumed = true;
         };
-        var loaded = try self.store.loadState(request.loop_id);
+        var loaded = try self.store.loadState(std.testing.allocator, request.loop_id);
         defer loaded.deinit();
         var state = loaded.value;
         state.status = .complete;
         state.completion_summary = "CLI fake completed.";
-        try std.testing.expectEqualStrings(state.backend_bin orelse @tagName(state.backend), request.argv[0]);
-        try self.store.saveState(state);
+        try std.testing.expectEqualStrings(
+            state.backend_bin orelse @tagName(state.backend),
+            request.argv[0],
+        );
+        try self.store.saveState(std.testing.allocator, state);
         return .{
             .allocator = self.allocator,
             .exit_code = 0,
@@ -3834,33 +5106,71 @@ pub const TwoRoleCliFake = struct {
     fn runner(self: *TwoRoleCliFake) loop_backend.BackendRunner {
         return .{ .context = self, .runTurnFn = runTurn };
     }
-    fn runTurn(context: *anyopaque, request: loop_backend.TurnRequest) !loop_backend.TurnExecutionResult {
+    fn runTurn(
+        context: *anyopaque,
+        request: loop_backend.TurnRequest,
+    ) !loop_backend.TurnExecutionResult {
         const self: *TwoRoleCliFake = @ptrCast(@alignCast(context));
-        var state = try self.store.loadState(request.loop_id);
+        var state = try self.store.loadState(request.allocator, request.loop_id);
         defer state.deinit();
         const verifying = self.calls == 1;
-        try std.testing.expectEqualStrings(request.loop_id, request.environ_map.get("MATCHA_LOOP_ID").?);
+        try std.testing.expectEqualStrings(
+            request.loop_id,
+            request.environ_map.get("MATCHA_LOOP_ID").?,
+        );
         try std.testing.expectEqualStrings("shared", request.environ_map.get("FIXTURE_ENV").?);
-        try std.testing.expectEqualStrings(if (verifying) "/verifier executable" else "/worker executable", request.argv[0]);
+        try std.testing.expectEqualStrings(
+            if (verifying) "/verifier executable" else "/worker executable",
+            request.argv[0],
+        );
         var found_worker = false;
         var found_verifier = false;
         var found_model = false;
+        const model_name = if (verifying) "verifier-model" else "worker-model";
         for (request.argv) |arg| {
             if (std.mem.eql(u8, arg, "--worker-only")) found_worker = true;
             if (std.mem.eql(u8, arg, "--verifier-only")) found_verifier = true;
-            if (std.mem.eql(u8, arg, if (verifying) "verifier-model" else "worker-model")) found_model = true;
+            if (std.mem.eql(u8, arg, model_name)) found_model = true;
         }
         try std.testing.expect(found_model);
         try std.testing.expectEqual(!verifying, found_worker);
         try std.testing.expectEqual(verifying, found_verifier);
         if (verifying) {
             try std.testing.expect(request.on_session_id == null);
-            try std.testing.expectEqual(ExitCode.ok, try verifyLoop(self.store, request.loop_id, .{ .passed = true }, request.diagnostics.?, request.diagnostics.?));
+            try std.testing.expectEqual(
+                ExitCode.ok,
+                try verifyLoop(
+                    request.allocator,
+                    self.store,
+                    request.loop_id,
+                    .{ .passed = true },
+                    request.diagnostics.?,
+                    request.diagnostics.?,
+                ),
+            );
         } else {
-            try std.testing.expectEqual(ExitCode.ok, try updateLoop(self.store, request.loop_id, .{ .status = .complete, .summary = "ready" }, request.diagnostics.?, request.diagnostics.?));
+            try std.testing.expectEqual(
+                ExitCode.ok,
+                try updateLoop(
+                    request.allocator,
+                    self.store,
+                    request.loop_id,
+                    .{ .status = .complete, .summary = "ready" },
+                    request.diagnostics.?,
+                    request.diagnostics.?,
+                ),
+            );
         }
         self.calls += 1;
-        return .{ .allocator = self.store.allocator, .exit_code = 0, .session_id = try self.store.allocator.dupe(u8, "worker-session"), .tokens_used = 1, .last_assistant_text = null, .stderr_tail = try self.store.allocator.dupe(u8, ""), .was_interrupted = false };
+        return .{
+            .allocator = request.allocator,
+            .exit_code = 0,
+            .session_id = try request.allocator.dupe(u8, "worker-session"),
+            .tokens_used = 1,
+            .last_assistant_text = null,
+            .stderr_tail = try request.allocator.dupe(u8, ""),
+            .was_interrupted = false,
+        };
     }
 };
 

@@ -33,6 +33,7 @@ pub fn encodeArtifactPath(
     allocator: std.mem.Allocator,
     rel_path: []const u8,
 ) ![]u8 {
+    std.debug.assert(rel_path.len <= std.math.maxInt(u32));
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     for (rel_path) |byte| {
@@ -44,17 +45,22 @@ pub fn encodeArtifactPath(
             try out.append(allocator, hexDigitsNibble(byte));
         }
     }
+    std.debug.assert(out.items.len >= rel_path.len);
     return out.toOwnedSlice(allocator);
 }
 
 fn hexDigitsNibble(nibble: u8) u8 {
-    return hex_digits[nibble & 0x0f];
+    const index = nibble & 0x0f;
+    std.debug.assert(index < hex_digits.len);
+    return hex_digits[index];
 }
 
 pub fn writeArtifactUrl(
     writer: *std.Io.Writer,
     rel_path: []const u8,
 ) std.Io.Writer.Error!void {
+    std.debug.assert(rel_path.len <= std.math.maxInt(u32));
+    std.debug.assert(route_prefix.len > 0);
     try writer.writeAll(route_prefix);
     for (rel_path) |byte| {
         if (isUnreserved(byte) or byte == '/') {
@@ -71,16 +77,20 @@ pub fn percentDecode(
     allocator: std.mem.Allocator,
     encoded: []const u8,
 ) RouteError![]u8 {
+    std.debug.assert(encoded.len <= std.math.maxInt(u32));
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     var i: usize = 0;
     while (i < encoded.len) : (i += 1) {
+        std.debug.assert(i < encoded.len);
         const byte = encoded[i];
         if (byte == 0) return error.NulByte;
         if (byte == '%') {
             if (i + 2 >= encoded.len) return error.MalformedEncoding;
             const hi = hexValue(encoded[i + 1]) orelse return error.MalformedEncoding;
             const lo = hexValue(encoded[i + 2]) orelse return error.MalformedEncoding;
+            std.debug.assert(hi <= 0x0f);
+            std.debug.assert(lo <= 0x0f);
             const decoded: u8 = @intCast((hi << 4) | lo);
             if (decoded == 0) return error.NulByte;
             try out.append(allocator, decoded);
@@ -89,16 +99,19 @@ pub fn percentDecode(
             try out.append(allocator, byte);
         }
     }
+    std.debug.assert(out.items.len <= encoded.len);
     return out.toOwnedSlice(allocator);
 }
 
 pub fn validateRelativePath(decoded: []const u8) RouteError!void {
     if (decoded.len == 0) return error.MalformedEncoding;
+    std.debug.assert(decoded.len > 0);
     if (decoded[0] == '/') return error.AbsolutePath;
     if (std.mem.indexOfScalar(u8, decoded, 0) != null) return error.NulByte;
     if (std.mem.indexOfScalar(u8, decoded, '\\') != null) return error.PlatformSeparator;
     var it = std.mem.splitScalar(u8, decoded, '/');
     while (it.next()) |segment| {
+        std.debug.assert(segment.len <= decoded.len);
         if (segment.len == 0) return error.EmptySegment;
         if (std.mem.eql(u8, segment, "..")) return error.ParentTraversal;
     }
@@ -109,10 +122,13 @@ pub fn parseArtifactRoute(
     request_path: []const u8,
 ) RouteError![]u8 {
     if (!std.mem.startsWith(u8, request_path, route_prefix)) return error.MalformedEncoding;
+    std.debug.assert(request_path.len >= route_prefix.len);
+    std.debug.assert(route_prefix.len > 0);
     const encoded = request_path[route_prefix.len..];
     if (encoded.len == 0) return error.MalformedEncoding;
     const decoded = try percentDecode(allocator, encoded);
     errdefer allocator.free(decoded);
+    std.debug.assert(decoded.len <= request_path.len);
     try validateRelativePath(decoded);
     return decoded;
 }
@@ -121,11 +137,14 @@ pub fn artifactUrl(
     allocator: std.mem.Allocator,
     rel_path: []const u8,
 ) ![]u8 {
+    std.debug.assert(rel_path.len <= std.math.maxInt(u32));
+    std.debug.assert(route_prefix.len > 0);
     const encoded = try encodeArtifactPath(allocator, rel_path);
     defer allocator.free(encoded);
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     try out.appendSlice(allocator, route_prefix);
     try out.appendSlice(allocator, encoded);
+    std.debug.assert(out.items.len >= route_prefix.len);
     return out.toOwnedSlice(allocator);
 }

@@ -39,6 +39,8 @@ pub const TurnExecutionResult = struct {
     was_interrupted: bool,
 
     pub fn deinit(self: *TurnExecutionResult) void {
+        std.debug.assert(self.stderr_tail.len <= stderr_tail_capacity);
+        std.debug.assert(self.exit_code >= -1);
         if (self.session_id) |value| self.allocator.free(value);
         if (self.last_assistant_text) |value| self.allocator.free(value);
         self.allocator.free(self.stderr_tail);
@@ -61,23 +63,37 @@ pub const BackendRunner = struct {
     preflightFn: ?*const fn (context: *anyopaque, request: PreflightRequest) anyerror!void = null,
 
     pub fn preflight(self: BackendRunner, request: PreflightRequest) !void {
+        std.debug.assert(request.cwd.len > 0);
         if (self.preflightFn) |check| try check(self.context, request);
     }
 
     pub fn runTurn(self: BackendRunner, request: TurnRequest) anyerror!TurnExecutionResult {
+        std.debug.assert(request.argv.len > 0);
+        std.debug.assert(request.loop_id.len > 0);
         return self.runTurnFn(self.context, request);
     }
 };
 
 pub const RealBackendRunner = struct {
     pub fn runner(self: *RealBackendRunner) BackendRunner {
-        return .{ .context = @ptrCast(self), .runTurnFn = RealBackendRunner.runTurn, .preflightFn = RealBackendRunner.preflight };
+        return .{
+            .context = @ptrCast(self),
+            .runTurnFn = RealBackendRunner.runTurn,
+            .preflightFn = RealBackendRunner.preflight,
+        };
     }
 
     fn preflight(_: *anyopaque, request: PreflightRequest) !void {
+        std.debug.assert(request.cwd.len > 0);
         checkExecutable(request) catch |err| {
             if (request.diagnostics) |writer| {
-                try writer.print("Cannot use backend executable '{s}': {s}\n", .{ request.config.backend_bin orelse @tagName(request.config.backend), @errorName(err) });
+                try writer.print(
+                    "Cannot use backend executable '{s}': {s}\n",
+                    .{
+                        request.config.backend_bin orelse @tagName(request.config.backend),
+                        @errorName(err),
+                    },
+                );
                 try writer.flush();
             }
             return err;
@@ -86,19 +102,31 @@ pub const RealBackendRunner = struct {
 
     fn runTurn(context: *anyopaque, request: TurnRequest) anyerror!TurnExecutionResult {
         _ = context;
+        std.debug.assert(request.argv.len > 0);
         return executeTurn(request);
     }
 };
 
 fn checkExecutable(request: PreflightRequest) !void {
+    std.debug.assert(request.cwd.len > 0);
     const command = request.config.backend_bin orelse @tagName(request.config.backend);
-    if (command.len == 0 or std.mem.indexOfScalar(u8, command, 0) != null) return error.InvalidExecutable;
+    if (command.len == 0 or std.mem.indexOfScalar(u8, command, 0) != null) {
+        return error.InvalidExecutable;
+    }
     if (std.mem.indexOfScalar(u8, command, '/') != null) return checkCandidate(request, command);
-    var entries = std.mem.splitScalar(u8, request.environ_map.get("PATH") orelse "/usr/local/bin:/bin:/usr/bin", ':');
+    const path_value = request.environ_map.get("PATH") orelse "/usr/local/bin:/bin:/usr/bin";
+    var entries = std.mem.splitScalar(u8, path_value, ':');
     var denied = false;
     while (entries.next()) |entry| {
-        const candidate = try std.fmt.allocPrint(request.allocator, "{s}/{s}", .{ if (entry.len == 0) "." else entry, command });
+        const directory = if (entry.len == 0) "." else entry;
+        std.debug.assert(directory.len > 0);
+        const candidate = try std.fmt.allocPrint(
+            request.allocator,
+            "{s}/{s}",
+            .{ directory, command },
+        );
         defer request.allocator.free(candidate);
+        std.debug.assert(candidate.len > directory.len);
         checkCandidate(request, candidate) catch |err| switch (err) {
             error.FileNotFound, error.NotDir => continue,
             error.AccessDenied, error.PermissionDenied, error.NotExecutable => {
@@ -113,24 +141,39 @@ fn checkExecutable(request: PreflightRequest) !void {
 }
 
 fn checkCandidate(request: PreflightRequest, candidate: []const u8) !void {
+    std.debug.assert(candidate.len > 0);
+    std.debug.assert(request.cwd.len > 0);
     const resolved = try std.fs.path.resolve(request.allocator, &.{ request.cwd, candidate });
     defer request.allocator.free(resolved);
+    std.debug.assert(resolved.len > 0);
     const stat = try std.Io.Dir.cwd().statFile(request.io, resolved, .{});
     if (stat.kind != .file) return error.NotExecutable;
     try std.Io.Dir.cwd().access(request.io, resolved, .{ .execute = true });
 }
 
 fn spawnSelected(request: TurnRequest) !std.process.Child {
+    std.debug.assert(request.argv.len > 0);
+    std.debug.assert(request.argv[0].len > 0);
     const command = request.argv[0];
-    if (std.mem.indexOfScalar(u8, command, '/') != null) return spawnCandidate(request, request.argv);
+    if (std.mem.indexOfScalar(u8, command, '/') != null) {
+        return spawnCandidate(request, request.argv);
+    }
     const argv = try request.allocator.dupe([]const u8, request.argv);
     defer request.allocator.free(argv);
+    std.debug.assert(argv.len == request.argv.len);
     const child_path = request.environ_map.get("PATH") orelse "/usr/local/bin:/bin:/usr/bin";
     var entries = std.mem.splitScalar(u8, child_path, ':');
     var denied = false;
     while (entries.next()) |entry| {
-        const candidate = try std.fmt.allocPrint(request.allocator, "{s}/{s}", .{ if (entry.len == 0) "." else entry, command });
+        const directory = if (entry.len == 0) "." else entry;
+        std.debug.assert(directory.len > 0);
+        const candidate = try std.fmt.allocPrint(
+            request.allocator,
+            "{s}/{s}",
+            .{ directory, command },
+        );
         defer request.allocator.free(candidate);
+        std.debug.assert(candidate.len > directory.len);
         argv[0] = candidate;
         return spawnCandidate(request, argv) catch |err| switch (err) {
             error.FileNotFound, error.NotDir => continue,
@@ -145,6 +188,10 @@ fn spawnSelected(request: TurnRequest) !std.process.Child {
 }
 
 fn spawnCandidate(request: TurnRequest, argv: []const []const u8) !std.process.Child {
+    std.debug.assert(argv.len > 0);
+    std.debug.assert(argv[0].len > 0);
+    std.debug.assert(argv.len == request.argv.len);
+    std.debug.assert(request.argv.len > 0);
     return std.process.spawn(request.io, .{
         .argv = argv,
         .cwd = request.cwd,
@@ -159,29 +206,46 @@ pub const stderr_tail_capacity = 8 * 1024;
 extern "c" fn kill(pid: std.posix.pid_t, signal_number: c_int) c_int;
 
 fn stopChild(id: std.process.Child.Id) void {
+    std.debug.assert(id > 0);
     _ = kill(@intCast(id), @intCast(@backingInt(std.posix.SIG.KILL)));
 }
 
-pub fn executeTurn(request: TurnRequest) anyerror!TurnExecutionResult {
-    try writePromptFile(request);
-
-    var child = spawnSelected(request) catch |err| {
+fn spawnWithDiagnostics(request: TurnRequest) anyerror!std.process.Child {
+    std.debug.assert(request.argv.len > 0);
+    std.debug.assert(request.argv[0].len > 0);
+    return spawnSelected(request) catch |err| {
         if (err == error.FileNotFound) {
             if (request.diagnostics) |diagnostics| {
-                try diagnostics.print("Backend executable '{s}' was not found (using child PATH)\n", .{request.argv[0]});
+                try diagnostics.print(
+                    "Backend executable '{s}' was not found (using child PATH)\n",
+                    .{request.argv[0]},
+                );
                 try diagnostics.flush();
             }
             return error.BackendNotFound;
         }
         if (request.diagnostics) |diagnostics| {
-            try diagnostics.print("Cannot launch backend executable '{s}': {s}\n", .{ request.argv[0], @errorName(err) });
+            try diagnostics.print(
+                "Cannot launch backend executable '{s}': {s}\n",
+                .{ request.argv[0], @errorName(err) },
+            );
             try diagnostics.flush();
         }
         return err;
     };
+}
+
+pub fn executeTurn(request: TurnRequest) anyerror!TurnExecutionResult {
+    std.debug.assert(request.argv.len > 0);
+    std.debug.assert(request.loop_id.len > 0);
+    std.debug.assert(request.loop_dir.len > 0);
+    try writePromptFile(request);
+
+    var child = try spawnWithDiagnostics(request);
     defer child.kill(request.io);
 
     const child_id = child.id orelse return error.MissingChildId;
+    std.debug.assert(child_id > 0);
     if (request.on_child_id) |callback| callback(request.child_context, child_id);
     defer if (request.on_child_id) |callback| callback(request.child_context, null);
 
@@ -189,7 +253,15 @@ pub fn executeTurn(request: TurnRequest) anyerror!TurnExecutionResult {
     const stdout_file = child.stdout orelse return error.MissingChildStdout;
     const stderr_file = child.stderr orelse return error.MissingChildStderr;
 
-    var stderr_drain = StderrDrain.init(request.io, stderr_file, request.log_pair, request.loop_id, request.log_context, child_id);
+    var stderr_drain = StderrDrain.init(
+        request.allocator,
+        request.io,
+        stderr_file,
+        request.log_pair,
+        request.loop_id,
+        request.log_context,
+        child_id,
+    );
     var stderr_thread = try std.Thread.spawn(.{}, StderrDrain.run, .{&stderr_drain});
     var stdin_write = StdinWrite.init(request.io, stdin_file, request.prompt);
     var stdin_thread = std.Thread.spawn(.{}, StdinWrite.run, .{&stdin_write}) catch |err| {
@@ -206,7 +278,16 @@ pub fn executeTurn(request: TurnRequest) anyerror!TurnExecutionResult {
     };
     var stdout_buffer: [8192]u8 = undefined;
     var stdout_reader = stdout_file.readerStreaming(request.io, &stdout_buffer);
-    const stream_result = stream.readStreamRaw(request.allocator, &stdout_reader.interface, request.backend, &accumulator, &callback_state, StreamCallbackState.handle, &callback_state, if (request.log_pair != null) rawStdout else null);
+    const stream_result = stream.readStreamRaw(
+        request.allocator,
+        &stdout_reader.interface,
+        request.backend,
+        &accumulator,
+        &callback_state,
+        StreamCallbackState.handle,
+        &callback_state,
+        if (request.log_pair != null) rawStdout else null,
+    );
 
     if (stream_result) |_| {} else |_| stopChild(child_id);
     if (callback_state.callback_error != null) stopChild(child_id);
@@ -220,11 +301,23 @@ pub fn executeTurn(request: TurnRequest) anyerror!TurnExecutionResult {
     try stream_result;
     if (callback_state.callback_error) |err| return err;
     if (stderr_drain.log_error) |err| return err;
+    return completeTurn(request, term, accumulator, &stderr_drain, stdin_write);
+}
+
+fn completeTurn(
+    request: TurnRequest,
+    term: std.process.Child.Term,
+    accumulator: stream.TurnAccumulator,
+    stderr_drain: *const StderrDrain,
+    stdin_write: StdinWrite,
+) !TurnExecutionResult {
+    std.debug.assert(request.argv.len > 0);
+    std.debug.assert(request.loop_id.len > 0);
     if (stdin_write.write_error) return error.ChildStdinWriteFailed;
     if (stderr_drain.read_error) return error.ChildStderrReadFailed;
-
     const stderr_tail = try stderr_drain.toOwnedSlice(request.allocator);
     errdefer request.allocator.free(stderr_tail);
+    std.debug.assert(stderr_tail.len <= stderr_tail_capacity);
     return buildTurnResult(request.allocator, term, accumulator, stderr_tail);
 }
 
@@ -236,8 +329,16 @@ fn buildTurnResult(
 ) !TurnExecutionResult {
     const session_id = if (accumulator.session_id) |value| try allocator.dupe(u8, value) else null;
     errdefer if (session_id) |value| allocator.free(value);
-    const last_assistant_text = if (accumulator.last_assistant_message) |value| try allocator.dupe(u8, value) else null;
+    const last_assistant_text = if (accumulator.last_assistant_message) |value|
+        try allocator.dupe(u8, value)
+    else
+        null;
     errdefer if (last_assistant_text) |value| allocator.free(value);
+    std.debug.assert(stderr_tail.len <= stderr_tail_capacity);
+    std.debug.assert(session_id == null or accumulator.session_id != null);
+    std.debug.assert(last_assistant_text == null or accumulator.last_assistant_message != null);
+    std.debug.assert(last_assistant_text == null or
+        last_assistant_text.?.len == accumulator.last_assistant_message.?.len);
     return .{
         .allocator = allocator,
         .exit_code = switch (term) {
@@ -253,11 +354,14 @@ fn buildTurnResult(
 }
 
 fn writePromptFile(request: TurnRequest) !void {
+    std.debug.assert(request.loop_dir.len > 0);
+    std.debug.assert(request.prompt.len > 0);
     const prompt_path = try std.fmt.allocPrint(request.allocator, "{s}{c}current_prompt.md", .{
         request.loop_dir,
         std.Io.Dir.path.sep,
     });
     defer request.allocator.free(prompt_path);
+    std.debug.assert(prompt_path.len > request.loop_dir.len);
     const file = try std.Io.Dir.cwd().createFile(request.io, prompt_path, .{ .truncate = true });
     defer file.close(request.io);
     try file.writeStreamingAll(request.io, request.prompt);
@@ -269,14 +373,22 @@ const StreamCallbackState = struct {
     callback_error: ?anyerror = null,
 
     fn failed(self: *StreamCallbackState, err: anyerror) void {
+        std.debug.assert(self.child_id > 0);
         self.callback_error = err;
         stopChild(self.child_id);
     }
 
     pub fn handle(context: ?*anyopaque, event: stream.NormalizedEvent) void {
+        std.debug.assert(context != null);
         const self: *StreamCallbackState = @ptrCast(@alignCast(context.?));
-        if (event == .session_id and self.request.on_session_id != null and self.callback_error == null) {
-            self.request.on_session_id.?(self.request.session_context, event.session_id) catch |err| {
+        std.debug.assert(self.request.loop_id.len > 0);
+        std.debug.assert(self.request.argv.len > 0);
+        const is_session_event = event == .session_id and
+            self.request.on_session_id != null and
+            self.callback_error == null;
+        if (is_session_event) {
+            const callback = self.request.on_session_id.?;
+            callback(self.request.session_context, event.session_id) catch |err| {
                 self.failed(err);
             };
         }
@@ -286,7 +398,14 @@ const StreamCallbackState = struct {
                 .session_id => |value| .{ "session", value },
                 .assistant_text => |value| .{ "assistant", value },
                 .tool_call => |tool| blk: {
-                    pair.recordContext(self.request.io, self.request.loop_id, self.request.log_context, "tool", tool.name) catch |err| {
+                    pair.recordContext(
+                        self.request.allocator,
+                        self.request.io,
+                        self.request.loop_id,
+                        self.request.log_context,
+                        "tool",
+                        tool.name,
+                    ) catch |err| {
                         self.failed(err);
                     };
                     break :blk .{ "tool_detail", tool.detail };
@@ -294,15 +413,34 @@ const StreamCallbackState = struct {
                 .error_message => |value| .{ "error", value },
                 .token_usage => |usage| blk: {
                     var buffer: [80]u8 = undefined;
-                    const value = std.fmt.bufPrint(&buffer, "input={d} output={d} total={d}", .{ usage.input_tokens, usage.output_tokens, usage.total_tokens }) catch break :blk .{ "usage", "usage" };
-                    pair.recordContext(self.request.io, self.request.loop_id, self.request.log_context, "usage", value) catch |err| {
+                    const value = std.fmt.bufPrint(
+                        &buffer,
+                        "input={d} output={d} total={d}",
+                        .{ usage.input_tokens, usage.output_tokens, usage.total_tokens },
+                    ) catch break :blk .{ "usage", "usage" };
+                    pair.recordContext(
+                        self.request.allocator,
+                        self.request.io,
+                        self.request.loop_id,
+                        self.request.log_context,
+                        "usage",
+                        value,
+                    ) catch |err| {
                         self.failed(err);
                     };
                     return;
                 },
                 .ignored, .thinking => return,
             };
-            pair.recordContext(self.request.io, self.request.loop_id, self.request.log_context, kind, payload) catch |err| {
+            std.debug.assert(kind.len > 0);
+            pair.recordContext(
+                self.request.allocator,
+                self.request.io,
+                self.request.loop_id,
+                self.request.log_context,
+                kind,
+                payload,
+            ) catch |err| {
                 self.failed(err);
             };
         }
@@ -310,13 +448,25 @@ const StreamCallbackState = struct {
 };
 
 fn rawStdout(context: ?*anyopaque, bytes: []const u8) anyerror!void {
+    std.debug.assert(context != null);
     const state: *StreamCallbackState = @ptrCast(@alignCast(context.?));
     const request = state.request;
+    std.debug.assert(request.loop_id.len > 0);
+    std.debug.assert(state.child_id > 0);
     if (state.callback_error) |err| return err;
-    if (request.log_pair) |pair| pair.rawContext(request.io, request.loop_id, request.log_context, "stdout", bytes) catch |err| {
-        state.failed(err);
-        return err;
-    };
+    if (request.log_pair) |pair| {
+        pair.rawContext(
+            request.allocator,
+            request.io,
+            request.loop_id,
+            request.log_context,
+            "stdout",
+            bytes,
+        ) catch |err| {
+            state.failed(err);
+            return err;
+        };
+    }
 }
 
 const StdinWrite = struct {
@@ -326,10 +476,12 @@ const StdinWrite = struct {
     write_error: bool = false,
 
     fn init(io: std.Io, file: std.Io.File, prompt: []const u8) StdinWrite {
+        std.debug.assert(prompt.len > 0);
         return .{ .io = io, .file = file, .prompt = prompt };
     }
 
     fn run(self: *StdinWrite) void {
+        std.debug.assert(self.prompt.len > 0);
         self.file.writeStreamingAll(self.io, self.prompt) catch {
             self.write_error = true;
         };
@@ -338,6 +490,7 @@ const StdinWrite = struct {
 };
 
 const StderrDrain = struct {
+    allocator: std.mem.Allocator,
     io: std.Io,
     file: std.Io.File,
     bytes: [stderr_tail_capacity]u8 = undefined,
@@ -350,11 +503,30 @@ const StderrDrain = struct {
     log_context: loop_log.Pair.Context,
     child_id: std.process.Child.Id,
 
-    fn init(io: std.Io, file: std.Io.File, log_pair: ?*loop_log.Pair, loop_id: []const u8, log_context: loop_log.Pair.Context, child_id: std.process.Child.Id) StderrDrain {
-        return .{ .io = io, .file = file, .log_pair = log_pair, .loop_id = loop_id, .log_context = log_context, .child_id = child_id };
+    fn init(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        file: std.Io.File,
+        log_pair: ?*loop_log.Pair,
+        loop_id: []const u8,
+        log_context: loop_log.Pair.Context,
+        child_id: std.process.Child.Id,
+    ) StderrDrain {
+        std.debug.assert(loop_id.len > 0);
+        std.debug.assert(child_id > 0);
+        return .{
+            .allocator = allocator,
+            .io = io,
+            .file = file,
+            .log_pair = log_pair,
+            .loop_id = loop_id,
+            .log_context = log_context,
+            .child_id = child_id,
+        };
     }
 
     fn run(self: *StderrDrain) void {
+        std.debug.assert(self.len <= self.bytes.len);
         var buffer: [4096]u8 = undefined;
         while (true) {
             const count = self.file.readStreaming(self.io, &.{&buffer}) catch |err| switch (err) {
@@ -365,13 +537,27 @@ const StderrDrain = struct {
                 },
             };
             if (count == 0) break;
+            std.debug.assert(count <= buffer.len);
             if (self.log_pair) |pair| {
-                pair.rawContext(self.io, self.loop_id, self.log_context, "stderr", buffer[0..count]) catch |err| {
+                pair.rawContext(
+                    self.allocator,
+                    self.io,
+                    self.loop_id,
+                    self.log_context,
+                    "stderr",
+                    buffer[0..count],
+                ) catch |err| {
                     self.log_error = err;
                     stopChild(self.child_id);
                     break;
                 };
-                pair.stderr(self.io, self.loop_id, self.log_context, buffer[0..count]) catch |err| {
+                pair.stderr(
+                    self.allocator,
+                    self.io,
+                    self.loop_id,
+                    self.log_context,
+                    buffer[0..count],
+                ) catch |err| {
                     self.log_error = err;
                     stopChild(self.child_id);
                     break;
@@ -379,10 +565,14 @@ const StderrDrain = struct {
             }
             self.append(buffer[0..count]);
         }
+        std.debug.assert(self.len <= self.bytes.len);
         self.file.close(self.io);
     }
 
     fn append(self: *StderrDrain, incoming: []const u8) void {
+        std.debug.assert(self.start < self.bytes.len);
+        std.debug.assert(self.len <= self.bytes.len);
+        std.debug.assert(incoming.len > 0);
         if (incoming.len >= self.bytes.len) {
             @memcpy(&self.bytes, incoming[incoming.len - self.bytes.len ..]);
             self.start = 0;
@@ -401,8 +591,11 @@ const StderrDrain = struct {
     }
 
     fn toOwnedSlice(self: *const StderrDrain, allocator: std.mem.Allocator) ![]u8 {
+        std.debug.assert(self.len <= self.bytes.len);
+        std.debug.assert(self.start < self.bytes.len);
         const result = try allocator.alloc(u8, self.len);
         const first = @min(self.len, self.bytes.len - self.start);
+        std.debug.assert(first <= self.len);
         @memcpy(result[0..first], self.bytes[self.start .. self.start + first]);
         if (first < self.len) @memcpy(result[first..], self.bytes[0 .. self.len - first]);
         return result;
@@ -414,6 +607,7 @@ pub const Argv = struct {
     items: [][]const u8,
 
     pub fn deinit(self: *Argv) void {
+        std.debug.assert(self.items.len > 0);
         for (self.items) |item| self.allocator.free(item);
         self.allocator.free(self.items);
         self.* = undefined;
@@ -452,11 +646,22 @@ pub fn validatePolicy(config: BackendOptions, diagnostic: ?*std.Io.Writer) !void
             break;
         };
         if (!supported) {
-            if (diagnostic) |writer| try writer.print("Unsupported reasoning effort {s} for {s}\n", .{ effort, @tagName(config.backend) });
+            if (diagnostic) |writer| {
+                try writer.print(
+                    "Unsupported reasoning effort {s} for {s}\n",
+                    .{ effort, @tagName(config.backend) },
+                );
+            }
             return error.UnsupportedReasoningEffort;
         }
+        std.debug.assert(effort.len > 0);
         if (conflictingNativeReasoning(config.backend, config.extra_args)) |arg| {
-            if (diagnostic) |writer| try writer.print("Structured reasoning effort conflicts with native argument {s}\n", .{arg});
+            if (diagnostic) |writer| {
+                try writer.print(
+                    "Structured reasoning effort conflicts with native argument {s}\n",
+                    .{arg},
+                );
+            }
             return error.ConflictingNativeReasoning;
         }
     }
@@ -464,34 +669,70 @@ pub fn validatePolicy(config: BackendOptions, diagnostic: ?*std.Io.Writer) !void
         if (diagnostic) |writer| try writer.writeAll("sandbox and yolo cannot both be selected\n");
         return error.ConflictingPolicy;
     }
-    if (config.sandbox) |policy| {
-        if (policy == .@"read-only") {
-            if (diagnostic) |writer| try writer.writeAll("read-only cannot run a supervised loop: Matcha callbacks must write the loop store; no writable exception is added automatically. Choose workspace-write for Codex or backend-default.\n");
-            return error.ReadOnlyPreventsCallbacks;
-        }
-        if (config.backend != .codex and policy != .@"backend-default") {
-            if (diagnostic) |writer| try writer.print("Backend {s} cannot enforce sandbox {s} independently of approvals. Supported sandbox choices: backend-default. --yolo is a separate explicit bypass.\n", .{ @tagName(config.backend), @tagName(policy) });
-            return error.UnsupportedSandboxPolicy;
-        }
-    }
+    try validateSandboxPolicy(config, diagnostic);
     if (config.sandbox != null or (config.yolo and !config.legacy_policy_passthrough)) {
         if (conflictingNativePolicy(config.backend, config.extra_args)) |arg| {
-            if (diagnostic) |writer| try writer.print("Structured permission policy conflicts with native argument {s}; remove one policy source.\n", .{arg});
+            if (diagnostic) |writer| {
+                try writer.print(
+                    "Structured permission policy conflicts with native argument " ++
+                        "{s}; remove one policy source.\n",
+                    .{arg},
+                );
+            }
             return error.ConflictingNativePolicy;
         }
     }
+    std.debug.assert(!(config.yolo and config.sandbox != null));
+}
+
+fn validateSandboxPolicy(config: BackendOptions, diagnostic: ?*std.Io.Writer) !void {
+    const policy = config.sandbox orelse return;
+    std.debug.assert(!(config.yolo and config.sandbox != null));
+    std.debug.assert(config.sandbox != null);
+    if (policy == .@"read-only") {
+        if (diagnostic) |writer| {
+            try writer.writeAll(
+                "read-only cannot run a supervised loop: Matcha callbacks must " ++
+                    "write the loop store; no writable exception is added " ++
+                    "automatically. Choose workspace-write for Codex or " ++
+                    "backend-default.\n",
+            );
+        }
+        return error.ReadOnlyPreventsCallbacks;
+    }
+    if (config.backend != .codex and policy != .@"backend-default") {
+        if (diagnostic) |writer| {
+            try writer.print(
+                "Backend {s} cannot enforce sandbox {s} independently of " ++
+                    "approvals. Supported sandbox choices: backend-default. " ++
+                    "--yolo is a separate explicit bypass.\n",
+                .{ @tagName(config.backend), @tagName(policy) },
+            );
+        }
+        return error.UnsupportedSandboxPolicy;
+    }
+    std.debug.assert(policy != .@"read-only");
 }
 
 fn conflictingNativeReasoning(kind: BackendKind, args: []const []const u8) ?[]const u8 {
     for (args, 0..) |arg, index| {
+        std.debug.assert(index < args.len);
         switch (kind) {
             .codex => {
                 if (std.mem.startsWith(u8, arg, "model_reasoning_effort=")) return arg;
                 if (std.mem.startsWith(u8, arg, "--config=model_reasoning_effort=")) return arg;
                 if (std.mem.startsWith(u8, arg, "-cmodel_reasoning_effort=")) return arg;
-                if ((std.mem.eql(u8, arg, "-c") or std.mem.eql(u8, arg, "--config")) and index + 1 < args.len and std.mem.startsWith(u8, args[index + 1], "model_reasoning_effort=")) return arg;
+                const separated = std.mem.eql(u8, arg, "-c") or
+                    std.mem.eql(u8, arg, "--config");
+                if (separated and index + 1 < args.len) {
+                    if (std.mem.startsWith(u8, args[index + 1], "model_reasoning_effort=")) {
+                        return arg;
+                    }
+                }
             },
-            .droid => if (std.mem.eql(u8, arg, "-r") or flagMatches(arg, "--reasoning-effort")) return arg,
+            .droid => if (std.mem.eql(u8, arg, "-r") or flagMatches(arg, "--reasoning-effort")) {
+                return arg;
+            },
             .agy => if (flagMatches(arg, "--effort")) return arg,
         }
     }
@@ -499,30 +740,59 @@ fn conflictingNativeReasoning(kind: BackendKind, args: []const []const u8) ?[]co
 }
 
 fn flagMatches(arg: []const u8, flag: []const u8) bool {
-    return std.mem.eql(u8, arg, flag) or (std.mem.startsWith(u8, arg, flag) and arg.len > flag.len and arg[flag.len] == '=');
+    std.debug.assert(flag.len > 0);
+    std.debug.assert(flag[0] == '-');
+    return std.mem.eql(u8, arg, flag) or
+        (std.mem.startsWith(u8, arg, flag) and arg.len > flag.len and arg[flag.len] == '=');
 }
 
 fn codexPolicyConfig(raw_value: []const u8) bool {
     const value = if (std.mem.startsWith(u8, raw_value, "=")) raw_value[1..] else raw_value;
-    const key = std.mem.trim(u8, value[0 .. std.mem.indexOfScalar(u8, value, '=') orelse value.len], " \t\"'");
-    return std.mem.eql(u8, key, "sandbox_mode") or std.mem.eql(u8, key, "approval_policy") or
-        std.mem.eql(u8, key, "sandbox_permissions") or std.mem.eql(u8, key, "sandbox_workspace_write") or
-        std.mem.startsWith(u8, key, "sandbox_workspace_write.") or std.mem.startsWith(u8, key, "approval_policy.");
+    const separator = std.mem.indexOfScalar(u8, value, '=') orelse value.len;
+    std.debug.assert(separator <= value.len);
+    const key = std.mem.trim(u8, value[0..separator], " \t\"'");
+    std.debug.assert(key.len <= value.len);
+    return std.mem.eql(u8, key, "sandbox_mode") or
+        std.mem.eql(u8, key, "approval_policy") or
+        std.mem.eql(u8, key, "sandbox_permissions") or
+        std.mem.eql(u8, key, "sandbox_workspace_write") or
+        std.mem.startsWith(u8, key, "sandbox_workspace_write.") or
+        std.mem.startsWith(u8, key, "approval_policy.");
 }
 
 fn conflictingNativePolicy(kind: BackendKind, args: []const []const u8) ?[]const u8 {
     for (args, 0..) |arg, i| {
         const flags: []const []const u8 = switch (kind) {
-            .codex => &.{ "-s", "--sandbox", "-a", "--ask-for-approval", "--full-auto", "--approve-for-me", "--yolo", "--dangerously-bypass-approvals-and-sandbox", "--add-dir" },
+            .codex => &.{
+                "-s",
+                "--sandbox",
+                "-a",
+                "--ask-for-approval",
+                "--full-auto",
+                "--approve-for-me",
+                "--yolo",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "--add-dir",
+            },
             .droid => &.{ "--auto", "--skip-permissions-unsafe", "--settings" },
             .agy => &.{ "--sandbox", "--mode", "--dangerously-skip-permissions", "--settings" },
         };
+        std.debug.assert(flags.len > 0);
         for (flags) |flag| if (flagMatches(arg, flag)) return arg;
         if (kind == .codex) {
-            if ((std.mem.eql(u8, arg, "-c") or std.mem.eql(u8, arg, "--config")) and i + 1 < args.len and codexPolicyConfig(args[i + 1])) return arg;
-            if (std.mem.startsWith(u8, arg, "--config=") and codexPolicyConfig(arg["--config=".len..])) return arg;
-            if (std.mem.startsWith(u8, arg, "-c") and arg.len > 2 and codexPolicyConfig(arg[2..])) return arg;
-            if ((std.mem.startsWith(u8, arg, "-s") or std.mem.startsWith(u8, arg, "-a")) and arg.len > 2 and arg[1] != '-') return arg;
+            const separated = std.mem.eql(u8, arg, "-c") or std.mem.eql(u8, arg, "--config");
+            if (separated and i + 1 < args.len and codexPolicyConfig(args[i + 1])) return arg;
+            if (std.mem.startsWith(u8, arg, "--config=") and
+                codexPolicyConfig(arg["--config=".len..]))
+            {
+                return arg;
+            }
+            if (std.mem.startsWith(u8, arg, "-c") and arg.len > 2 and codexPolicyConfig(arg[2..])) {
+                return arg;
+            }
+            const short_policy = std.mem.startsWith(u8, arg, "-s") or
+                std.mem.startsWith(u8, arg, "-a");
+            if (short_policy and arg.len > 2 and arg[1] != '-') return arg;
         }
     }
     return null;
@@ -535,6 +805,8 @@ pub fn buildArgv(
     session_id: ?[]const u8,
     prompt_file: []const u8,
 ) !Argv {
+    std.debug.assert(loop_dir.len > 0);
+    std.debug.assert(prompt_file.len > 0);
     try validatePolicy(config, null);
     var builder = ArgvBuilder.init(allocator);
     errdefer builder.deinit();
@@ -544,11 +816,21 @@ pub fn buildArgv(
         .droid => try buildDroid(&builder, config, session_id, prompt_file),
         .agy => try buildAgy(&builder, config, loop_dir, session_id),
     }
-    return builder.finish();
+    const argv = try builder.finish();
+    std.debug.assert(argv.items.len > 0);
+    std.debug.assert(argv.items[0].len > 0);
+    return argv;
 }
 
-fn buildCodex(builder: *ArgvBuilder, config: BackendOptions, loop_dir: []const u8, session_id: ?[]const u8) !void {
+fn buildCodex(
+    builder: *ArgvBuilder,
+    config: BackendOptions,
+    loop_dir: []const u8,
+    session_id: ?[]const u8,
+) !void {
+    std.debug.assert(loop_dir.len > 0);
     try builder.add(config.backend_bin orelse "codex");
+    std.debug.assert(builder.items.items.len == 1);
     try builder.add("exec");
     if (config.yolo) {
         try builder.add("--dangerously-bypass-approvals-and-sandbox");
@@ -575,7 +857,11 @@ fn buildCodex(builder: *ArgvBuilder, config: BackendOptions, loop_dir: []const u
     }
     if (config.reasoning_effort) |effort| {
         try builder.add("-c");
-        const setting = try std.fmt.allocPrint(builder.allocator, "model_reasoning_effort=\"{s}\"", .{effort});
+        const setting = try std.fmt.allocPrint(
+            builder.allocator,
+            "model_reasoning_effort=\"{s}\"",
+            .{effort},
+        );
         defer builder.allocator.free(setting);
         try builder.add(setting);
     }
@@ -589,18 +875,29 @@ fn buildCodex(builder: *ArgvBuilder, config: BackendOptions, loop_dir: []const u
         try builder.add("--json");
         try builder.add("-");
     }
+    std.debug.assert(builder.items.items.len > 0);
 }
 
 fn hasSandboxOverride(args: []const []const u8) bool {
     for (args, 0..) |arg, i| {
-        if (std.mem.eql(u8, arg, "-s") or std.mem.eql(u8, arg, "--sandbox")) return i + 1 < args.len;
+        std.debug.assert(i < args.len);
+        if (std.mem.eql(u8, arg, "-s") or std.mem.eql(u8, arg, "--sandbox")) {
+            return i + 1 < args.len;
+        }
         if (std.mem.startsWith(u8, arg, "--sandbox=")) return true;
     }
     return false;
 }
 
-fn buildDroid(builder: *ArgvBuilder, config: BackendOptions, session_id: ?[]const u8, prompt_file: []const u8) !void {
+fn buildDroid(
+    builder: *ArgvBuilder,
+    config: BackendOptions,
+    session_id: ?[]const u8,
+    prompt_file: []const u8,
+) !void {
+    std.debug.assert(prompt_file.len > 0);
     try builder.add(config.backend_bin orelse "droid");
+    std.debug.assert(builder.items.items.len == 1);
     try builder.add("exec");
     if (config.yolo) {
         try builder.add("--skip-permissions-unsafe");
@@ -625,10 +922,18 @@ fn buildDroid(builder: *ArgvBuilder, config: BackendOptions, session_id: ?[]cons
     try builder.add("stream-json");
     try builder.add("-f");
     try builder.add(prompt_file);
+    std.debug.assert(builder.items.items.len > 0);
 }
 
-fn buildAgy(builder: *ArgvBuilder, config: BackendOptions, loop_dir: []const u8, session_id: ?[]const u8) !void {
+fn buildAgy(
+    builder: *ArgvBuilder,
+    config: BackendOptions,
+    loop_dir: []const u8,
+    session_id: ?[]const u8,
+) !void {
+    std.debug.assert(loop_dir.len > 0);
     try builder.add(config.backend_bin orelse "agy");
+    std.debug.assert(builder.items.items.len == 1);
     if (config.yolo) {
         try builder.add("--dangerously-skip-permissions");
     } else if (config.sandbox == null) {
@@ -654,6 +959,7 @@ fn buildAgy(builder: *ArgvBuilder, config: BackendOptions, loop_dir: []const u8,
     try builder.addMany(config.extra_args);
     try builder.add("--output-format");
     try builder.add("stream-json");
+    std.debug.assert(builder.items.items.len > 0);
 }
 
 pub fn buildChildEnvironment(
@@ -662,6 +968,7 @@ pub fn buildChildEnvironment(
     parent: *const std.process.Environ.Map,
     loop_id: []const u8,
 ) !ChildEnvironment {
+    std.debug.assert(loop_id.len > 0);
     return buildChildEnvironmentConfigured(allocator, io, parent, loop_id, &.{}, &.{});
 }
 
@@ -673,9 +980,18 @@ pub fn buildChildEnvironmentConfigured(
     overrides: []const options.EnvEntry,
     path_prepend: []const []const u8,
 ) !ChildEnvironment {
+    std.debug.assert(loop_id.len > 0);
     const executable_dir = try std.process.executableDirPathAlloc(io, allocator);
     defer allocator.free(executable_dir);
-    return buildChildEnvironmentWithSettings(allocator, parent, loop_id, executable_dir, overrides, path_prepend);
+    std.debug.assert(executable_dir.len > 0);
+    return buildChildEnvironmentWithSettings(
+        allocator,
+        parent,
+        loop_id,
+        executable_dir,
+        overrides,
+        path_prepend,
+    );
 }
 
 pub fn buildChildEnvironmentWithBinaryDir(
@@ -684,6 +1000,8 @@ pub fn buildChildEnvironmentWithBinaryDir(
     loop_id: []const u8,
     binary_dir: []const u8,
 ) !ChildEnvironment {
+    std.debug.assert(loop_id.len > 0);
+    std.debug.assert(binary_dir.len > 0);
     return buildChildEnvironmentWithSettings(allocator, parent, loop_id, binary_dir, &.{}, &.{});
 }
 
@@ -695,6 +1013,8 @@ pub fn buildChildEnvironmentWithSettings(
     overrides: []const options.EnvEntry,
     path_prepend: []const []const u8,
 ) !ChildEnvironment {
+    std.debug.assert(loop_id.len > 0);
+    std.debug.assert(binary_dir.len > 0);
     var map = try parent.clone(allocator);
     errdefer map.deinit();
     for (overrides) |entry| {
@@ -702,6 +1022,7 @@ pub fn buildChildEnvironmentWithSettings(
         try map.put(entry.key, entry.value);
     }
     try map.put("MATCHA_LOOP_ID", loop_id);
+    std.debug.assert(map.get("MATCHA_LOOP_ID") != null);
 
     const old_path = map.get("PATH") orelse "";
     const separator: u8 = if (@import("builtin").os.tag == .windows) ';' else ':';
@@ -718,10 +1039,18 @@ pub fn buildChildEnvironmentWithSettings(
         try path.appendSlice(allocator, old_path);
     }
     try map.put("PATH", path.items);
+    std.debug.assert(map.get("PATH").?.len >= binary_dir.len);
+    std.debug.assert(path.items.len > 0);
     return .{ .map = map };
 }
 
-pub fn formatNativeResumeCommand(allocator: std.mem.Allocator, backend: BackendKind, backend_bin: ?[]const u8, session_id: []const u8) ![]u8 {
+pub fn formatNativeResumeCommand(
+    allocator: std.mem.Allocator,
+    backend: BackendKind,
+    backend_bin: ?[]const u8,
+    session_id: []const u8,
+) ![]u8 {
+    std.debug.assert(backend_bin == null or backend_bin.?.len > 0);
     const command = try quoteShellWord(allocator, backend_bin orelse @tagName(backend));
     defer allocator.free(command);
     const session = try quoteShellWord(allocator, session_id);
@@ -731,19 +1060,34 @@ pub fn formatNativeResumeCommand(allocator: std.mem.Allocator, backend: BackendK
         .droid => "-r",
         .agy => "--conversation",
     };
-    return std.fmt.allocPrint(allocator, "{s} {s} {s}", .{ command, attach, session });
+    std.debug.assert(attach.len > 0);
+    const formatted = try std.fmt.allocPrint(
+        allocator,
+        "{s} {s} {s}",
+        .{ command, attach, session },
+    );
+    std.debug.assert(formatted.len > 0);
+    return formatted;
 }
 
 fn quoteShellWord(allocator: std.mem.Allocator, value: []const u8) ![]u8 {
     const safe = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_@%+=:,./-";
-    if (value.len > 0 and std.mem.indexOfNone(u8, value, safe) == null) return allocator.dupe(u8, value);
+    std.debug.assert(safe.len > 0);
+    if (value.len > 0 and std.mem.indexOfNone(u8, value, safe) == null) {
+        return allocator.dupe(u8, value);
+    }
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     try out.append(allocator, '\'');
     for (value) |byte| {
-        if (byte == '\'') try out.appendSlice(allocator, "'\\''") else try out.append(allocator, byte);
+        if (byte == '\'') {
+            try out.appendSlice(allocator, "'\\''");
+        } else {
+            try out.append(allocator, byte);
+        }
     }
     try out.append(allocator, '\'');
+    std.debug.assert(out.items.len >= 2);
     return out.toOwnedSlice(allocator);
 }
 
@@ -756,20 +1100,27 @@ const ArgvBuilder = struct {
     }
 
     fn add(self: *ArgvBuilder, value: []const u8) !void {
+        std.debug.assert(self.items.items.len <= self.items.capacity);
         const owned = try self.allocator.dupe(u8, value);
         errdefer self.allocator.free(owned);
         try self.items.append(self.allocator, owned);
     }
 
     fn addMany(self: *ArgvBuilder, values: []const []const u8) !void {
+        std.debug.assert(self.items.items.len <= self.items.capacity);
         for (values) |value| try self.add(value);
     }
 
     fn finish(self: *ArgvBuilder) !Argv {
-        return .{ .allocator = self.allocator, .items = try self.items.toOwnedSlice(self.allocator) };
+        std.debug.assert(self.items.items.len > 0);
+        return .{
+            .allocator = self.allocator,
+            .items = try self.items.toOwnedSlice(self.allocator),
+        };
     }
 
     fn deinit(self: *ArgvBuilder) void {
+        std.debug.assert(self.items.items.len <= self.items.capacity);
         for (self.items.items) |item| self.allocator.free(item);
         self.items.deinit(self.allocator);
     }

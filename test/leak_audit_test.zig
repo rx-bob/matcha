@@ -23,11 +23,13 @@ test "toon rendering releases partial allocations at every OOM point" {
         std.json.Value,
         arena.allocator(),
         "{\"title\":\"Leak audit\",\"metadata\":{\"nested\":{\"a\":[1,\"x\"]}}," ++
-            "\"sections\":[{\"title\":\"Items\",\"items\":[{\"title\":\"one\",\"text\":\"two\"}]}]," ++
+            "\"sections\":[{\"title\":\"Items\"," ++
+            "\"items\":[{\"title\":\"one\",\"text\":\"two\"}]}]," ++
             "\"rows\":[" ++
             "{\"id\":1,\"customer\":{\"name\":\"Ada\",\"country\":\"DK\"},\"total\":99}," ++
             "{\"id\":2,\"customer\":{\"name\":\"Bob\",\"country\":\"UK\"},\"total\":149}]," ++
-            "\"servers\":{\"alpha\":{\"host\":\"a\",\"port\":1},\"beta\":{\"host\":\"b\",\"port\":2}}," ++
+            "\"servers\":{\"alpha\":{\"host\":\"a\",\"port\":1}," ++
+            "\"beta\":{\"host\":\"b\",\"port\":2}}," ++
             "\"mixed\":[1,[2,3],{\"a\":1},{\"t\":[{\"x\":1},{\"x\":2}]}]}",
         .{},
     );
@@ -35,7 +37,10 @@ test "toon rendering releases partial allocations at every OOM point" {
 
     var saw_success = false;
     for (0..1024) |fail_index| {
-        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
+        var failing = std.testing.FailingAllocator.init(
+            std.testing.allocator,
+            .{ .fail_index = fail_index },
+        );
         if (toon.renderPlanToon(failing.allocator(), parsed.value)) |output| {
             failing.allocator().free(output);
             saw_success = true;
@@ -62,7 +67,10 @@ test "prompt rendering releases allocations at every OOM point" {
 
     var saw_success = false;
     for (0..8) |fail_index| {
-        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
+        var failing = std.testing.FailingAllocator.init(
+            std.testing.allocator,
+            .{ .fail_index = fail_index },
+        );
         if (prompts.renderVerifierPrompt(failing.allocator(), context)) |output| {
             failing.allocator().free(output);
             saw_success = true;
@@ -76,7 +84,10 @@ test "prompt rendering releases allocations at every OOM point" {
 test "route encoding and parsing release allocations at every OOM point" {
     var saw_encode_success = false;
     for (0..16) |fail_index| {
-        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
+        var failing = std.testing.FailingAllocator.init(
+            std.testing.allocator,
+            .{ .fail_index = fail_index },
+        );
         if (routes.encodeArtifactPath(failing.allocator(), "project/plan one.html")) |value| {
             failing.allocator().free(value);
             saw_encode_success = true;
@@ -88,8 +99,14 @@ test "route encoding and parsing release allocations at every OOM point" {
 
     var saw_parse_success = false;
     for (0..16) |fail_index| {
-        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
-        if (routes.parseArtifactRoute(failing.allocator(), "/artifacts/project/plan%20one.html")) |value| {
+        var failing = std.testing.FailingAllocator.init(
+            std.testing.allocator,
+            .{ .fail_index = fail_index },
+        );
+        if (routes.parseArtifactRoute(
+            failing.allocator(),
+            "/artifacts/project/plan%20one.html",
+        )) |value| {
             failing.allocator().free(value);
             saw_parse_success = true;
         } else |_| {}
@@ -102,7 +119,10 @@ test "route encoding and parsing release allocations at every OOM point" {
 test "home path expansion releases allocations at every OOM point" {
     var saw_success = false;
     for (0..8) |fail_index| {
-        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
+        var failing = std.testing.FailingAllocator.init(
+            std.testing.allocator,
+            .{ .fail_index = fail_index },
+        );
         if (path.expandHomePath(failing.allocator(), "~/matcha/a.json")) |value| {
             if (path.isHomeRelative("~/matcha/a.json")) failing.allocator().free(value);
             saw_success = true;
@@ -116,7 +136,10 @@ test "home path expansion releases allocations at every OOM point" {
 test "backend argument construction releases partial allocations at every OOM point" {
     var saw_success = false;
     for (0..64) |fail_index| {
-        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
+        var failing = std.testing.FailingAllocator.init(
+            std.testing.allocator,
+            .{ .fail_index = fail_index },
+        );
         if (backend.buildArgv(failing.allocator(), .{
             .backend = .codex,
             .model = "audit-model",
@@ -136,7 +159,10 @@ test "loop option parsing releases partial prompt allocations at every OOM point
     const args = [_][]const u8{ "first", "second", "third" };
     var saw_success = false;
     for (0..16) |fail_index| {
-        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
+        var failing = std.testing.FailingAllocator.init(
+            std.testing.allocator,
+            .{ .fail_index = fail_index },
+        );
         const result = loop_options.parseLoopCommand(failing.allocator(), &args, true, "");
         switch (result) {
             .ok => |command| switch (command) {
@@ -159,7 +185,11 @@ test "JSON document reading releases allocations at every OOM point" {
     defer tmp.cleanup();
     const cwd = try std.process.currentPathAlloc(std.testing.io, std.testing.allocator);
     defer std.testing.allocator.free(cwd);
-    const input_path = try std.fmt.allocPrint(std.testing.allocator, "{s}/.zig-cache/tmp/{s}/input.json", .{ cwd, tmp.sub_path });
+    const input_path = try std.fmt.allocPrint(
+        std.testing.allocator,
+        "{s}/.zig-cache/tmp/{s}/input.json",
+        .{ cwd, tmp.sub_path },
+    );
     defer std.testing.allocator.free(input_path);
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = "input.json",
@@ -168,8 +198,15 @@ test "JSON document reading releases allocations at every OOM point" {
 
     var saw_success = false;
     for (0..64) |fail_index| {
-        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
-        if (json_input.readJsonDocument(std.testing.io, failing.allocator(), input_path)) |document| {
+        var failing = std.testing.FailingAllocator.init(
+            std.testing.allocator,
+            .{ .fail_index = fail_index },
+        );
+        if (json_input.readJsonDocument(
+            std.testing.io,
+            failing.allocator(),
+            input_path,
+        )) |document| {
             var owned = document;
             owned.deinit(failing.allocator());
             saw_success = true;
@@ -185,7 +222,11 @@ test "plan read parsing releases allocations at every OOM point" {
     defer tmp.cleanup();
     const cwd = try std.process.currentPathAlloc(std.testing.io, std.testing.allocator);
     defer std.testing.allocator.free(cwd);
-    const input_path = try std.fmt.allocPrint(std.testing.allocator, "{s}/.zig-cache/tmp/{s}/plan.json", .{ cwd, tmp.sub_path });
+    const input_path = try std.fmt.allocPrint(
+        std.testing.allocator,
+        "{s}/.zig-cache/tmp/{s}/plan.json",
+        .{ cwd, tmp.sub_path },
+    );
     defer std.testing.allocator.free(input_path);
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = "plan.json",
@@ -195,7 +236,10 @@ test "plan read parsing releases allocations at every OOM point" {
 
     var saw_success = false;
     for (0..64) |fail_index| {
-        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
+        var failing = std.testing.FailingAllocator.init(
+            std.testing.allocator,
+            .{ .fail_index = fail_index },
+        );
         if (plan_read.parsePlanReadInput(std.testing.io, failing.allocator(), &args)) |document| {
             var owned = document;
             owned.deinit(failing.allocator());
@@ -212,7 +256,10 @@ test "catalog scanning releases partial allocations at every OOM point" {
     defer tmp.cleanup();
     var html: std.ArrayList(u8) = .empty;
     defer html.deinit(std.testing.allocator);
-    try html.appendSlice(std.testing.allocator, "<html><script type=\"application/json\" id=\"plan-data\">{\"title\":\"");
+    try html.appendSlice(
+        std.testing.allocator,
+        "<html><script type=\"application/json\" id=\"plan-data\">{\"title\":\"",
+    );
     try html.appendNTimes(std.testing.allocator, 'x', 2048);
     try html.appendSlice(std.testing.allocator, "\",\"project\":\"demo\"}</script></html>");
     try tmp.dir.writeFile(std.testing.io, .{
@@ -221,12 +268,19 @@ test "catalog scanning releases partial allocations at every OOM point" {
     });
     const cwd = try std.process.currentPathAlloc(std.testing.io, std.testing.allocator);
     defer std.testing.allocator.free(cwd);
-    const root = try std.fmt.allocPrint(std.testing.allocator, "{s}/.zig-cache/tmp/{s}", .{ cwd, tmp.sub_path });
+    const root = try std.fmt.allocPrint(
+        std.testing.allocator,
+        "{s}/.zig-cache/tmp/{s}",
+        .{ cwd, tmp.sub_path },
+    );
     defer std.testing.allocator.free(root);
 
     var saw_success = false;
     for (0..128) |fail_index| {
-        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
+        var failing = std.testing.FailingAllocator.init(
+            std.testing.allocator,
+            .{ .fail_index = fail_index },
+        );
         if (catalog.scan(std.testing.io, failing.allocator(), root)) |result| {
             catalog.freeScanResult(failing.allocator(), result);
             saw_success = true;
@@ -245,7 +299,10 @@ test "catalog JSON rendering releases the transferred buffer on OOM" {
     var saw_success = false;
     var saw_induced_failure = false;
     for (0..256) |fail_index| {
-        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
+        var failing = std.testing.FailingAllocator.init(
+            std.testing.allocator,
+            .{ .fail_index = fail_index },
+        );
         if (catalog.catalogJsonAlloc(failing.allocator(), &built)) |json| {
             failing.allocator().free(json);
             saw_success = true;
@@ -260,13 +317,24 @@ test "catalog JSON rendering releases the transferred buffer on OOM" {
 
 test "JSONL stream processing releases partial allocations at every OOM point" {
     const input = "{\"type\":\"thread.started\",\"thread_id\":\"audit-session\"}\n" ++
-        "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"some progress\"}}\n";
+        "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"some " ++
+        "progress\"}}\n";
     var saw_success = false;
     for (0..64) |fail_index| {
-        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
+        var failing = std.testing.FailingAllocator.init(
+            std.testing.allocator,
+            .{ .fail_index = fail_index },
+        );
         var reader: std.Io.Reader = .fixed(input);
         var accumulator: stream.TurnAccumulator = .{};
-        stream.readStream(failing.allocator(), &reader, .codex, &accumulator, null, ignoreStreamEvent) catch {};
+        stream.readStream(
+            failing.allocator(),
+            &reader,
+            .codex,
+            &accumulator,
+            null,
+            ignoreStreamEvent,
+        ) catch {};
         accumulator.deinit(failing.allocator());
         if (!failing.has_induced_failure) saw_success = true;
         try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
@@ -278,7 +346,10 @@ test "JSONL stream processing releases partial allocations at every OOM point" {
 test "loop config path allocation releases partial allocations" {
     var saw_success = false;
     for (0..16) |fail_index| {
-        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
+        var failing = std.testing.FailingAllocator.init(
+            std.testing.allocator,
+            .{ .fail_index = fail_index },
+        );
         if (loop_config.configPathAlloc(failing.allocator())) |path_value| {
             failing.allocator().free(path_value);
             saw_success = true;
@@ -298,11 +369,16 @@ test "loop summary rendering releases partial allocations" {
         .started_at_ms = 0,
         .updated_at_ms = 0,
     };
-    const history = "{\"turn\":1,\"role\":\"worker\",\"backend\":\"codex\",\"outcome\":\"continued\",\"summary\":\"first report\"}\n" ++
-        "{\"turn\":2,\"role\":\"worker\",\"backend\":\"codex\",\"outcome\":\"complete\",\"summary\":\"final report passed\"}\n";
+    const history = "{\"turn\":1,\"role\":\"worker\",\"backend\":\"codex\"," ++
+        "\"outcome\":\"continued\",\"summary\":\"first report\"}\n" ++
+        "{\"turn\":2,\"role\":\"worker\",\"backend\":\"codex\"," ++
+        "\"outcome\":\"complete\",\"summary\":\"final report passed\"}\n";
     var saw_success = false;
     for (0..64) |fail_index| {
-        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
+        var failing = std.testing.FailingAllocator.init(
+            std.testing.allocator,
+            .{ .fail_index = fail_index },
+        );
         if (loop_summary.render(failing.allocator(), loop_state, history)) |summary| {
             failing.allocator().free(summary);
             saw_success = true;

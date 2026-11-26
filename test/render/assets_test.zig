@@ -56,16 +56,16 @@ test "theme assets are non-empty and in CLI order" {
 }
 
 test "format documents are available without file IO" {
-    try std.testing.expect(std.mem.indexOf(u8, llm_output_format.contents, "schemaVersion") != null);
-    try std.testing.expect(std.mem.indexOf(u8, llm_output_format.contents, "Output exactly one JSON object") != null);
-    try std.testing.expect(std.mem.indexOf(u8, llm_output_format.contents, "\"heroTitle\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, llm_output_format.contents, "\"firstStorySummary\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, llm_output_format.contents, "\"shortTitle\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, llm_output_format.contents, "\"workflows\"") == null);
-    try std.testing.expect(std.mem.indexOf(u8, llm_output_format.contents, "\"commandsToRun\"") == null);
+    try expectContains(llm_output_format.contents, "schemaVersion");
+    try expectContains(llm_output_format.contents, "Output exactly one JSON object");
+    try expectContains(llm_output_format.contents, "\"heroTitle\"");
+    try expectContains(llm_output_format.contents, "\"firstStorySummary\"");
+    try expectContains(llm_output_format.contents, "\"shortTitle\"");
+    try expectMissing(llm_output_format.contents, "\"workflows\"");
+    try expectMissing(llm_output_format.contents, "\"commandsToRun\"");
     try std.testing.expect(std.mem.indexOf(u8, llm_output_format.contents, "\"blockers\"") == null);
-    try std.testing.expect(std.mem.indexOf(u8, llm_uml_output_format.contents, "diagramKind") != null);
-    try std.testing.expect(std.mem.indexOf(u8, llm_uml_output_format.contents, "Output exactly one JSON object") != null);
+    try expectContains(llm_uml_output_format.contents, "diagramKind");
+    try expectContains(llm_uml_output_format.contents, "Output exactly one JSON object");
 }
 
 test "embedded serve assets are non-empty and lookup-able" {
@@ -97,16 +97,16 @@ test "embedded loop prompts are non-empty, registered, and contain required guar
         try std.testing.expectEqualStrings(prompt.contents, registered.contents);
     }
     try std.testing.expect(std.mem.indexOf(u8, loop_initial.contents, "<loop_objective>") != null);
-    try std.testing.expect(std.mem.indexOf(u8, loop_continuation.contents, "<loop_objective>") != null);
-    try std.testing.expect(std.mem.indexOf(u8, loop_continuation.contents, "{{ budget_section }}") != null);
-    try std.testing.expect(std.mem.indexOf(u8, loop_continuation.contents, "{{ verifier_section }}") != null);
-    try std.testing.expect(std.mem.indexOf(u8, loop_continuation.contents, "<verifier_rejection>") != null);
-    try std.testing.expect(std.mem.indexOf(u8, loop_continuation.contents, "{{ blocked_strikes }}/50") != null);
-    try std.testing.expect(std.mem.indexOf(u8, loop_initial.contents, "matcha loop update") != null);
-    try std.testing.expect(std.mem.indexOf(u8, loop_continuation.contents, "matcha loop update") != null);
-    try std.testing.expect(std.mem.indexOf(u8, loop_verifier.contents, "matcha loop verify --pass") != null);
-    try std.testing.expect(std.mem.indexOf(u8, loop_verifier.contents, "matcha loop verify --fail --reason") != null);
-    try std.testing.expect(std.mem.indexOf(u8, loop_verifier.contents, "Do not modify tracked project files") != null);
+    try expectContains(loop_continuation.contents, "<loop_objective>");
+    try expectContains(loop_continuation.contents, "{{ budget_section }}");
+    try expectContains(loop_continuation.contents, "{{ verifier_section }}");
+    try expectContains(loop_continuation.contents, "<verifier_rejection>");
+    try expectContains(loop_continuation.contents, "{{ blocked_strikes }}/50");
+    try expectContains(loop_initial.contents, "matcha loop update");
+    try expectContains(loop_continuation.contents, "matcha loop update");
+    try expectContains(loop_verifier.contents, "matcha loop verify --pass");
+    try expectContains(loop_verifier.contents, "matcha loop verify --fail --reason");
+    try expectContains(loop_verifier.contents, "Do not modify tracked project files");
 }
 
 test "theme css can be streamed in manifest order" {
@@ -116,4 +116,12 @@ test "theme css can be streamed in manifest order" {
     try writeThemeCss(&output.writer);
     try std.testing.expect(output.written().len > 0);
     try std.testing.expectEqual(themeCssByteLength(), output.written().len);
+}
+
+fn expectContains(haystack: []const u8, needle: []const u8) !void {
+    try std.testing.expect(std.mem.indexOf(u8, haystack, needle) != null);
+}
+
+fn expectMissing(haystack: []const u8, needle: []const u8) !void {
+    try std.testing.expect(std.mem.indexOf(u8, haystack, needle) == null);
 }

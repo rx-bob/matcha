@@ -6,7 +6,6 @@ const Services = subject.Services;
 const SignalGuard = subject.SignalGuard;
 const Sleeper = subject.Sleeper;
 const backend = subject.backend;
-const caught_signal = subject.caught_signal;
 const etiquette = subject.etiquette;
 const loopSignalHandler = subject.loopSignalHandler;
 const loop_log = subject.loop_log;
@@ -62,21 +61,54 @@ test "resume overrides persist across invocations and follow same-backend inheri
     defer a.free(old_log_dir);
     const env_file = try std.fmt.allocPrint(a, "{s}/new.env", .{root});
     defer a.free(env_file);
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "new.env", .data = "NEW_VAR=from-file\nJAVA_HOME=from-file\n" });
+    try tmp.dir.writeFile(
+        std.testing.io,
+        .{ .sub_path = "new.env", .data = "NEW_VAR=from-file\nJAVA_HOME=from-file\n" },
+    );
     var store = try store_mod.Store.init(a, std.testing.io, store_dir);
-    defer store.deinit();
+    defer store.deinit(std.testing.allocator);
     const id = "resume-overrides";
     var prior_pair = try loop_log.open(a, std.testing.io, old_log_dir, id);
-    try prior_pair.record(std.testing.io, id, "prior", "keep this invocation");
+    try prior_pair.record(a, std.testing.io, id, "prior", "keep this invocation");
     try prior_pair.sync(std.testing.io, .final_sync);
     const prior_invocation = try a.dupe(u8, prior_pair.invocation_id);
     defer a.free(prior_invocation);
-    prior_pair.deinit(std.testing.io);
-    const old_event_path = try std.fmt.allocPrint(a, "{s}/{s}.jsonl", .{ old_log_dir, prior_invocation });
+    prior_pair.deinit(a, std.testing.io);
+    const old_event_path = try std.fmt.allocPrint(
+        a,
+        "{s}/{s}.jsonl",
+        .{ old_log_dir, prior_invocation },
+    );
     defer a.free(old_event_path);
-    const old_events = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, old_event_path, a, .unlimited);
+    const old_events = try std.Io.Dir.cwd().readFileAlloc(
+        std.testing.io,
+        old_event_path,
+        a,
+        .unlimited,
+    );
     defer a.free(old_events);
-    try store.createLoop(.{ .id = id, .status = .paused, .backend = .codex, .verifier_backend = .codex, .separate_verifier_settings = true, .backend_bin = "/bin/sh", .model = "old-model", .log_dir = old_log_dir, .last_invocation_id = prior_invocation, .cwd = "/saved/child", .objective = "old objective", .worker_session_id = "saved-session", .blocked_strikes = 2, .last_blocker_summary = "old blocker", .started_at_ms = 1, .updated_at_ms = 1, .env = &.{.{ .key = "JAVA_HOME", .value = "captured" }} });
+    try store.createLoop(
+        std.testing.allocator,
+        .{
+            .id = id,
+            .status = .paused,
+            .backend = .codex,
+            .verifier_backend = .codex,
+            .separate_verifier_settings = true,
+            .backend_bin = "/bin/sh",
+            .model = "old-model",
+            .log_dir = old_log_dir,
+            .last_invocation_id = prior_invocation,
+            .cwd = "/saved/child",
+            .objective = "old objective",
+            .worker_session_id = "saved-session",
+            .blocked_strikes = 2,
+            .last_blocker_summary = "old blocker",
+            .started_at_ms = 1,
+            .updated_at_ms = 1,
+            .env = &.{.{ .key = "JAVA_HOME", .value = "captured" }},
+        },
+    );
     var environment = std.process.Environ.Map.init(a);
     defer environment.deinit();
     try environment.put("PATH", "/bin:/usr/bin");
@@ -86,16 +118,54 @@ test "resume overrides persist across invocations and follow same-backend inheri
     defer output.deinit();
     var diagnostic = std.Io.Writer.Allocating.init(a);
     defer diagnostic.deinit();
-    var fake = FakeRunner{ .store = &store, .script = &.{ .worker_interrupted, .worker_interrupted } };
+    var fake = FakeRunner{
+        .store = &store,
+        .script = &.{ .worker_interrupted, .worker_interrupted },
+    };
     defer fake.deinit(a);
-    const services: Services = .{ .allocator = a, .io = std.testing.io, .store = &store, .parent_environment = &environment, .runner = fake.runner(), .stdout = &output.writer, .stderr = &diagnostic.writer };
-    try std.testing.expectEqual(ExitCode.failure, try resumeLoopWithOptions(services, id, .{ .objective = "new objective", .backend_bin = "/bin/cat", .model = "new-model", .model_explicit = true, .reasoning_effort = "high", .reasoning_explicit = true, .env_files = &.{env_file}, .env = &.{.{ .key = "JAVA_HOME", .value = "/new-jdk" }}, .path_prepend = &.{"./new-bin"}, .path_prepend_explicit = true, .log_dir = log_dir }));
+    const services: Services = .{
+        .allocator = a,
+        .io = std.testing.io,
+        .store = &store,
+        .parent_environment = &environment,
+        .runner = fake.runner(),
+        .stdout = &output.writer,
+        .stderr = &diagnostic.writer,
+    };
+    try std.testing.expectEqual(
+        ExitCode.failure,
+        try resumeLoopWithOptions(
+            services,
+            id,
+            .{
+                .objective = "new objective",
+                .backend_bin = "/bin/cat",
+                .model = "new-model",
+                .model_explicit = true,
+                .reasoning_effort = "high",
+                .reasoning_explicit = true,
+                .env_files = &.{env_file},
+                .env = &.{.{ .key = "JAVA_HOME", .value = "/new-jdk" }},
+                .path_prepend = &.{"./new-bin"},
+                .path_prepend_explicit = true,
+                .log_dir = log_dir,
+            },
+        ),
+    );
     try std.testing.expectEqual(@as(usize, 1), fake.calls.items.len);
     try std.testing.expectEqualStrings("/new-jdk", fake.calls.items[0].java_home.?);
-    try std.testing.expect(std.mem.indexOf(u8, fake.calls.items[0].prompt, "new objective") != null);
+    try std.testing.expect(std.mem.indexOf(
+        u8,
+        fake.calls.items[0].prompt,
+        "new objective",
+    ) != null);
     try std.testing.expectEqualStrings("first", fake.calls.items[0].unrelated.?);
-    try std.testing.expect(std.mem.indexOf(u8, fake.calls.items[0].child_path.?, "new-bin") != null);
-    var first = try store.loadState(id);
+    try std.testing.expect(std.mem.indexOf(
+        u8,
+        fake.calls.items[0].child_path.?,
+        "new-bin",
+    ) != null);
+    var first = try store.loadState(std.testing.allocator, id);
     defer first.deinit();
     try std.testing.expectEqualStrings("new objective", first.value.objective);
     try std.testing.expectEqual(@as(u8, 0), first.value.blocked_strikes);
@@ -103,14 +173,25 @@ test "resume overrides persist across invocations and follow same-backend inheri
     try std.testing.expectEqualStrings("/saved/child", first.value.cwd);
     try std.testing.expectEqualStrings("/bin/cat", first.value.backend_bin.?);
     try std.testing.expectEqualStrings("new-model", roleSettings(first.value, .verifier).model.?);
-    try std.testing.expectEqualStrings("high", roleSettings(first.value, .verifier).reasoning_effort.?);
-    try std.testing.expectEqualStrings("/bin/cat", roleSettings(first.value, .verifier).backend_bin.?);
+    try std.testing.expectEqualStrings(
+        "high",
+        roleSettings(first.value, .verifier).reasoning_effort.?,
+    );
+    try std.testing.expectEqualStrings(
+        "/bin/cat",
+        roleSettings(first.value, .verifier).backend_bin.?,
+    );
     const invocation_cwd = try std.process.currentPathAlloc(std.testing.io, a);
     defer a.free(invocation_cwd);
     const absolute_log_dir = try std.fs.path.resolve(a, &.{ invocation_cwd, log_dir });
     defer a.free(absolute_log_dir);
     try std.testing.expectEqualStrings(absolute_log_dir, first.value.log_dir.?);
-    const old_events_after = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, old_event_path, a, .unlimited);
+    const old_events_after = try std.Io.Dir.cwd().readFileAlloc(
+        std.testing.io,
+        old_event_path,
+        a,
+        .unlimited,
+    );
     defer a.free(old_events_after);
     try std.testing.expectEqualStrings(old_events, old_events_after);
     try std.testing.expect(!std.mem.eql(u8, prior_invocation, first.value.last_invocation_id.?));
@@ -118,16 +199,35 @@ test "resume overrides persist across invocations and follow same-backend inheri
     try environment.put("UNRELATED", "second");
     try environment.put("JAVA_HOME", "new-ambient");
     try environment.put("PATH", "/new-ambient-bin:/bin");
-    try std.testing.expectEqual(ExitCode.failure, try resumeLoopWithOptions(services, id, .{ .verifier_reasoning_effort = "medium", .verifier_reasoning_explicit = true }));
+    try std.testing.expectEqual(
+        ExitCode.failure,
+        try resumeLoopWithOptions(
+            services,
+            id,
+            .{ .verifier_reasoning_effort = "medium", .verifier_reasoning_explicit = true },
+        ),
+    );
     try std.testing.expectEqual(@as(usize, 2), fake.calls.items.len);
     try std.testing.expectEqualStrings("/new-jdk", fake.calls.items[1].java_home.?);
     try std.testing.expectEqualStrings("second", fake.calls.items[1].unrelated.?);
-    try std.testing.expect(std.mem.indexOf(u8, fake.calls.items[1].child_path.?, "/new-ambient-bin") != null);
-    try std.testing.expect(std.mem.indexOf(u8, fake.calls.items[1].child_path.?, "new-bin") != null);
-    var second = try store.loadState(id);
+    try std.testing.expect(
+        std.mem.indexOf(u8, fake.calls.items[1].child_path.?, "/new-ambient-bin") != null,
+    );
+    try std.testing.expect(std.mem.indexOf(
+        u8,
+        fake.calls.items[1].child_path.?,
+        "new-bin",
+    ) != null);
+    var second = try store.loadState(std.testing.allocator, id);
     defer second.deinit();
-    try std.testing.expectEqualStrings("medium", roleSettings(second.value, .verifier).reasoning_effort.?);
-    try std.testing.expectEqualStrings("high", roleSettings(second.value, .worker).reasoning_effort.?);
+    try std.testing.expectEqualStrings(
+        "medium",
+        roleSettings(second.value, .verifier).reasoning_effort.?,
+    );
+    try std.testing.expectEqualStrings(
+        "high",
+        roleSettings(second.value, .worker).reasoning_effort.?,
+    );
     try std.testing.expectEqual(options.BackendKind.codex, second.value.backend);
     try std.testing.expectEqual(options.BackendKind.codex, second.value.verifier_backend.?);
 }
@@ -144,14 +244,33 @@ test "invalid resume candidate leaves durable snapshot and objective untouched" 
     defer a.free(bad_env);
     const file_destination = try std.fmt.allocPrint(a, "{s}/regular-file", .{root});
     defer a.free(file_destination);
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "bad.env", .data = "BROKEN=\"unterminated\n" });
+    try tmp.dir.writeFile(
+        std.testing.io,
+        .{ .sub_path = "bad.env", .data = "BROKEN=\"unterminated\n" },
+    );
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "regular-file", .data = "keep" });
     var store = try store_mod.Store.init(a, std.testing.io, store_dir);
-    defer store.deinit();
+    defer store.deinit(std.testing.allocator);
     const id = "invalid-resume";
     const cwd = try std.process.currentPathAlloc(std.testing.io, a);
     defer a.free(cwd);
-    try store.createLoop(.{ .id = id, .status = .paused, .backend = .codex, .backend_bin = "/bin/sh", .verify_enabled = true, .cwd = cwd, .objective = "original objective", .worker_session_id = "original-session", .turns_completed = 2, .tokens_used = 42, .started_at_ms = 1, .updated_at_ms = 1 });
+    try store.createLoop(
+        std.testing.allocator,
+        .{
+            .id = id,
+            .status = .paused,
+            .backend = .codex,
+            .backend_bin = "/bin/sh",
+            .verify_enabled = true,
+            .cwd = cwd,
+            .objective = "original objective",
+            .worker_session_id = "original-session",
+            .turns_completed = 2,
+            .tokens_used = 42,
+            .started_at_ms = 1,
+            .updated_at_ms = 1,
+        },
+    );
     const state_path = try std.fmt.allocPrint(a, "{s}/{s}/state.json", .{ store_dir, id });
     defer a.free(state_path);
     const before = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, state_path, a, .unlimited);
@@ -165,17 +284,32 @@ test "invalid resume candidate leaves durable snapshot and objective untouched" 
     defer diagnostic.deinit();
     var fake = FakeRunner{ .store = &store, .script = &.{}, .validate_executables = true };
     defer fake.deinit(a);
-    const services: Services = .{ .allocator = a, .io = std.testing.io, .store = &store, .parent_environment = &environment, .runner = fake.runner(), .stdout = &output.writer, .stderr = &diagnostic.writer };
+    const services: Services = .{
+        .allocator = a,
+        .io = std.testing.io,
+        .store = &store,
+        .parent_environment = &environment,
+        .runner = fake.runner(),
+        .stdout = &output.writer,
+        .stderr = &diagnostic.writer,
+    };
     const cases = [_]options.ResumeOptions{
         .{ .objective = "wrong", .backend_bin = "/definitely/missing/matcha-backend" },
-        .{ .objective = "wrong", .verifier_bin = "/definitely/missing/matcha-verifier", .verifier_bin_explicit = true },
+        .{
+            .objective = "wrong",
+            .verifier_bin = "/definitely/missing/matcha-verifier",
+            .verifier_bin_explicit = true,
+        },
         .{ .objective = "wrong", .sandbox = .@"read-only" },
         .{ .objective = "wrong", .reasoning_effort = "unsupported", .reasoning_explicit = true },
         .{ .objective = "wrong", .env_files = &.{bad_env} },
         .{ .objective = "wrong", .log_dir = file_destination },
     };
     for (cases) |patch| {
-        try std.testing.expectEqual(ExitCode.failure, try resumeLoopWithOptions(services, id, patch));
+        try std.testing.expectEqual(
+            ExitCode.failure,
+            try resumeLoopWithOptions(services, id, patch),
+        );
         const after = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, state_path, a, .unlimited);
         defer a.free(after);
         try std.testing.expectEqualStrings(before, after);
@@ -193,13 +327,29 @@ test "resume candidate frees owned paths and env entries on allocation failure" 
     defer a.free(store_dir);
     const bad_env = try std.fmt.allocPrint(a, "{s}/bad.env", .{root});
     defer a.free(bad_env);
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "bad.env", .data = "A=one\nB=\"broken\n" });
+    try tmp.dir.writeFile(
+        std.testing.io,
+        .{ .sub_path = "bad.env", .data = "A=one\nB=\"broken\n" },
+    );
     var store = try store_mod.Store.init(a, std.testing.io, store_dir);
-    defer store.deinit();
+    defer store.deinit(std.testing.allocator);
     const id = "resume-oom";
     const cwd = try std.process.currentPathAlloc(std.testing.io, a);
     defer a.free(cwd);
-    try store.createLoop(.{ .id = id, .status = .paused, .backend = .codex, .backend_bin = "/bin/sh", .verify_enabled = false, .cwd = cwd, .objective = "original", .started_at_ms = 1, .updated_at_ms = 1 });
+    try store.createLoop(
+        std.testing.allocator,
+        .{
+            .id = id,
+            .status = .paused,
+            .backend = .codex,
+            .backend_bin = "/bin/sh",
+            .verify_enabled = false,
+            .cwd = cwd,
+            .objective = "original",
+            .started_at_ms = 1,
+            .updated_at_ms = 1,
+        },
+    );
     var environment = std.process.Environ.Map.init(a);
     defer environment.deinit();
     var output = std.Io.Writer.Allocating.init(a);
@@ -211,8 +361,24 @@ test "resume candidate frees owned paths and env entries on allocation failure" 
     var saw_complete = false;
     for (0..64) |fail_index| {
         var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = fail_index });
-        const services: Services = .{ .allocator = failing.allocator(), .io = std.testing.io, .store = &store, .parent_environment = &environment, .runner = fake.runner(), .stdout = &output.writer, .stderr = &diagnostic.writer };
-        const result = resumeLoopWithOptions(services, id, .{ .backend_bin = "/bin/cat", .env = &.{.{ .key = "JAVA_HOME", .value = "jdk" }}, .env_files = &.{bad_env} });
+        const services: Services = .{
+            .allocator = failing.allocator(),
+            .io = std.testing.io,
+            .store = &store,
+            .parent_environment = &environment,
+            .runner = fake.runner(),
+            .stdout = &output.writer,
+            .stderr = &diagnostic.writer,
+        };
+        const result = resumeLoopWithOptions(
+            services,
+            id,
+            .{
+                .backend_bin = "/bin/cat",
+                .env = &.{.{ .key = "JAVA_HOME", .value = "jdk" }},
+                .env_files = &.{bad_env},
+            },
+        );
         if (result) |code| try std.testing.expectEqual(ExitCode.failure, code) else |_| {}
         try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
         if (!failing.has_induced_failure) {
@@ -231,7 +397,7 @@ test "worker continuation, independent verifier rejection, repair, and pass" {
     const root = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
     defer allocator.free(root);
     var store = try store_mod.Store.init(allocator, std.testing.io, root);
-    defer store.deinit();
+    defer store.deinit(std.testing.allocator);
     var environment = std.process.Environ.Map.init(allocator);
     defer environment.deinit();
     try environment.put("PATH", "/bin:/usr/bin");
@@ -259,8 +425,12 @@ test "worker continuation, independent verifier rejection, repair, and pass" {
     });
     try std.testing.expectEqual(ExitCode.ok, exit_code);
     try std.testing.expectEqual(@as(usize, 5), fake.calls.items.len);
-    try std.testing.expect(std.mem.indexOf(u8, output.written(), "\nSummary\nfake progress\n") != null);
-    for (fake.calls.items) |call| try std.testing.expect(std.mem.indexOf(u8, call.prompt, "soft wrap-up turn") == null);
+    try std.testing.expect(
+        std.mem.indexOf(u8, output.written(), "\nSummary\nfake progress\n") != null,
+    );
+    for (fake.calls.items) |call| try std.testing.expect(
+        std.mem.indexOf(u8, call.prompt, "soft wrap-up turn") == null,
+    );
     try expectFakeCall(&fake.calls.items[0], .codex, false, "Implement the feature");
     try expectFakeCall(&fake.calls.items[1], .codex, true, "Implement the feature");
     try expectFakeCall(&fake.calls.items[2], .agy, false, "Implement the feature");
@@ -268,16 +438,21 @@ test "worker continuation, independent verifier rejection, repair, and pass" {
     try expectFakeCall(&fake.calls.items[4], .agy, false, "Implement the feature");
     try std.testing.expect(fake.calls.items[2].session_id_absent);
     try std.testing.expect(fake.calls.items[4].session_id_absent);
-    const final_id = try store.resolveLatestLoopId();
+    const final_id = try store.resolveLatestLoopId(
+        std.testing.allocator,
+    );
     defer allocator.free(final_id.?);
-    var final_state = try store.loadState(final_id.?);
+    var final_state = try store.loadState(std.testing.allocator, final_id.?);
     defer final_state.deinit();
     try std.testing.expectEqual(store_mod.LoopStatus.complete, final_state.value.status);
-    try std.testing.expectEqualStrings("All requested checks pass.", final_state.value.completion_summary.?);
+    try std.testing.expectEqualStrings(
+        "All requested checks pass.",
+        final_state.value.completion_summary.?,
+    );
     try std.testing.expectEqualStrings("worker-session", final_state.value.worker_session_id.?);
     try std.testing.expectEqual(@as(u32, 5), final_state.value.turns_completed);
     try std.testing.expectEqual(@as(u64, 50), final_state.value.tokens_used);
-    const log = try store.readRecentTurnLog(final_id.?, 5);
+    const log = try store.readRecentTurnLog(std.testing.allocator, final_id.?, 5);
     defer allocator.free(log);
     try std.testing.expectEqual(@as(usize, 5), std.mem.count(u8, log, "\"role\""));
 }
@@ -298,7 +473,7 @@ test "final audit failure pauses completed snapshot and prevents success" {
     const store_dir = try std.fmt.allocPrint(allocator, "{s}/loops", .{root});
     defer allocator.free(store_dir);
     var store = try store_mod.Store.init(allocator, std.testing.io, store_dir);
-    defer store.deinit();
+    defer store.deinit(std.testing.allocator);
     var environment = std.process.Environ.Map.init(allocator);
     defer environment.deinit();
     var output = std.Io.Writer.Allocating.init(allocator);
@@ -320,14 +495,18 @@ test "final audit failure pauses completed snapshot and prevents success" {
     }, .{ .backend = .codex, .verify_enabled = false, .prompt = "complete", .log_dir = log_dir });
     try std.testing.expectEqual(ExitCode.failure, result);
     try std.testing.expectEqual(@as(usize, 1), fake.calls.items.len);
-    const id = (try store.resolveLatestLoopId()).?;
+    const id = (try store.resolveLatestLoopId(
+        std.testing.allocator,
+    )).?;
     defer allocator.free(id);
-    var state = try store.loadState(id);
+    var state = try store.loadState(std.testing.allocator, id);
     defer state.deinit();
     try std.testing.expectEqual(store_mod.LoopStatus.paused, state.value.status);
     try std.testing.expectEqualStrings("Ready for verification.", state.value.completion_summary.?);
     try std.testing.expect(std.mem.indexOf(u8, state.value.last_audit_failure.?, "sync") != null);
-    try std.testing.expect(std.mem.indexOf(u8, diagnostics.written(), "Resume: matcha loop resume") != null);
+    try std.testing.expect(
+        std.mem.indexOf(u8, diagnostics.written(), "Resume: matcha loop resume") != null,
+    );
 }
 
 test "open and turn audit faults prevent backend retry and verifier launch" {
@@ -349,7 +528,7 @@ test "open and turn audit faults prevent backend retry and verifier launch" {
         const log_dir = try std.fmt.allocPrint(allocator, "{s}/logs", .{root});
         defer allocator.free(log_dir);
         var store = try store_mod.Store.init(allocator, std.testing.io, store_dir);
-        defer store.deinit();
+        defer store.deinit(std.testing.allocator);
         var environment = std.process.Environ.Map.init(allocator);
         defer environment.deinit();
         var output = std.Io.Writer.Allocating.init(allocator);
@@ -370,14 +549,23 @@ test "open and turn audit faults prevent backend retry and verifier launch" {
             .log_fault = .{ .context = &fault, .check = Fault.check },
         }, .{ .backend = .codex, .prompt = "complete", .log_dir = log_dir });
         try std.testing.expectEqual(ExitCode.failure, result);
-        try std.testing.expectEqual(@as(usize, if (phase == .turn_sync) 1 else 0), fake.calls.items.len);
-        const id = (try store.resolveLatestLoopId()).?;
+        try std.testing.expectEqual(
+            @as(usize, if (phase == .turn_sync) 1 else 0),
+            fake.calls.items.len,
+        );
+        const id = (try store.resolveLatestLoopId(
+            std.testing.allocator,
+        )).?;
         defer allocator.free(id);
-        var state = try store.loadState(id);
+        var state = try store.loadState(std.testing.allocator, id);
         defer state.deinit();
         try std.testing.expectEqual(store_mod.LoopStatus.paused, state.value.status);
-        try std.testing.expect(std.mem.indexOf(u8, diagnostics.written(), "Audit logging failed:") != null);
-        try std.testing.expect(std.mem.indexOf(u8, diagnostics.written(), "Resume: matcha loop resume") != null);
+        try std.testing.expect(
+            std.mem.indexOf(u8, diagnostics.written(), "Audit logging failed:") != null,
+        );
+        try std.testing.expect(
+            std.mem.indexOf(u8, diagnostics.written(), "Resume: matcha loop resume") != null,
+        );
     }
 }
 
@@ -388,7 +576,7 @@ test "no-verify completes immediately after worker update" {
     const root = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
     defer allocator.free(root);
     var store = try store_mod.Store.init(allocator, std.testing.io, root);
-    defer store.deinit();
+    defer store.deinit(std.testing.allocator);
     var environment = std.process.Environ.Map.init(allocator);
     defer environment.deinit();
     var output = std.Io.Writer.Allocating.init(allocator);
@@ -406,9 +594,11 @@ test "no-verify completes immediately after worker update" {
     try std.testing.expectEqual(ExitCode.ok, exit_code);
     try std.testing.expectEqual(@as(usize, 1), fake.calls.items.len);
     try std.testing.expect(!fake.calls.items[0].is_verifier);
-    const id = try store.resolveLatestLoopId();
+    const id = try store.resolveLatestLoopId(
+        std.testing.allocator,
+    );
     defer allocator.free(id.?);
-    var state = try store.loadState(id.?);
+    var state = try store.loadState(std.testing.allocator, id.?);
     defer state.deinit();
     try std.testing.expectEqual(store_mod.LoopStatus.complete, state.value.status);
 }
@@ -420,7 +610,7 @@ test "verifier without a verdict retries once then feeds worker" {
     const root = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
     defer allocator.free(root);
     var store = try store_mod.Store.init(allocator, std.testing.io, root);
-    defer store.deinit();
+    defer store.deinit(std.testing.allocator);
     var environment = std.process.Environ.Map.init(allocator);
     defer environment.deinit();
     var output = std.Io.Writer.Allocating.init(allocator);
@@ -445,7 +635,13 @@ test "verifier without a verdict retries once then feeds worker" {
     try std.testing.expectEqual(@as(usize, 5), fake.calls.items.len);
     try std.testing.expect(fake.calls.items[1].session_id_absent);
     try std.testing.expect(fake.calls.items[2].session_id_absent);
-    try std.testing.expect(std.mem.indexOf(u8, fake.calls.items[3].prompt, "without calling 'matcha loop verify'") != null);
+    try std.testing.expect(
+        std.mem.indexOf(
+            u8,
+            fake.calls.items[3].prompt,
+            "without calling 'matcha loop verify'",
+        ) != null,
+    );
 }
 
 test "blocker strikes count only consecutive reports" {
@@ -455,7 +651,7 @@ test "blocker strikes count only consecutive reports" {
     const root = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
     defer allocator.free(root);
     var store = try store_mod.Store.init(allocator, std.testing.io, root);
-    defer store.deinit();
+    defer store.deinit(std.testing.allocator);
     var environment = std.process.Environ.Map.init(allocator);
     defer environment.deinit();
     var output = std.Io.Writer.Allocating.init(allocator);
@@ -479,9 +675,11 @@ test "blocker strikes count only consecutive reports" {
     }, .{ .backend = .codex, .verify_enabled = false, .prompt = "Do it." });
     try std.testing.expectEqual(ExitCode.ok, exit_code);
     try std.testing.expectEqual(@as(usize, 6), fake.calls.items.len);
-    const id = try store.resolveLatestLoopId();
+    const id = try store.resolveLatestLoopId(
+        std.testing.allocator,
+    );
     defer allocator.free(id.?);
-    var state = try store.loadState(id.?);
+    var state = try store.loadState(std.testing.allocator, id.?);
     defer state.deinit();
     try std.testing.expectEqual(store_mod.LoopStatus.complete, state.value.status);
     try std.testing.expectEqual(@as(u8, 0), state.value.blocked_strikes);
@@ -494,7 +692,7 @@ test "consecutive blocker reports stop the loop" {
     const root = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
     defer allocator.free(root);
     var store = try store_mod.Store.init(allocator, std.testing.io, root);
-    defer store.deinit();
+    defer store.deinit(std.testing.allocator);
     var environment = std.process.Environ.Map.init(allocator);
     defer environment.deinit();
     var output = std.Io.Writer.Allocating.init(allocator);
@@ -512,12 +710,17 @@ test "consecutive blocker reports stop the loop" {
     }, .{ .backend = .codex, .verify_enabled = false, .prompt = "Do it." });
     try std.testing.expectEqual(ExitCode.failure, exit_code);
     try std.testing.expectEqual(@as(usize, store_mod.max_blocked_strikes), fake.calls.items.len);
-    const id = try store.resolveLatestLoopId();
+    const id = try store.resolveLatestLoopId(
+        std.testing.allocator,
+    );
     defer allocator.free(id.?);
-    var state = try store.loadState(id.?);
+    var state = try store.loadState(std.testing.allocator, id.?);
     defer state.deinit();
     try std.testing.expectEqual(store_mod.LoopStatus.blocked, state.value.status);
-    try std.testing.expectEqual(@as(u8, store_mod.max_blocked_strikes), state.value.blocked_strikes);
+    try std.testing.expectEqual(
+        @as(u8, store_mod.max_blocked_strikes),
+        state.value.blocked_strikes,
+    );
 }
 
 test "max turns runs one budget wrap-up and ends budget-limited" {
@@ -527,12 +730,15 @@ test "max turns runs one budget wrap-up and ends budget-limited" {
     const root = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
     defer allocator.free(root);
     var store = try store_mod.Store.init(allocator, std.testing.io, root);
-    defer store.deinit();
+    defer store.deinit(std.testing.allocator);
     var environment = std.process.Environ.Map.init(allocator);
     defer environment.deinit();
     var output = std.Io.Writer.Allocating.init(allocator);
     defer output.deinit();
-    var fake = FakeRunner{ .store = &store, .script = &.{ .worker_progress, .worker_progress, .worker_budget_wrapup } };
+    var fake = FakeRunner{
+        .store = &store,
+        .script = &.{ .worker_progress, .worker_progress, .worker_budget_wrapup },
+    };
     defer fake.deinit(allocator);
     const exit_code = try run(.{
         .allocator = allocator,
@@ -541,7 +747,12 @@ test "max turns runs one budget wrap-up and ends budget-limited" {
         .parent_environment = &environment,
         .runner = fake.runner(),
         .stdout = &output.writer,
-    }, .{ .backend = .codex, .verify_enabled = false, .max_turns = 2, .prompt = "Finish the work." });
+    }, .{
+        .backend = .codex,
+        .verify_enabled = false,
+        .max_turns = 2,
+        .prompt = "Finish the work.",
+    });
     try expectBudgetRun(&store, &fake, output.written(), allocator, exit_code, 3, 30);
 }
 
@@ -552,12 +763,16 @@ test "token budget runs one budget wrap-up and ends budget-limited" {
     const root = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
     defer allocator.free(root);
     var store = try store_mod.Store.init(allocator, std.testing.io, root);
-    defer store.deinit();
+    defer store.deinit(std.testing.allocator);
     var environment = std.process.Environ.Map.init(allocator);
     defer environment.deinit();
     var output = std.Io.Writer.Allocating.init(allocator);
     defer output.deinit();
-    var fake = FakeRunner{ .store = &store, .script = &.{ .worker_progress, .worker_progress, .worker_budget_wrapup }, .tokens_per_turn = 25000 };
+    var fake = FakeRunner{
+        .store = &store,
+        .script = &.{ .worker_progress, .worker_progress, .worker_budget_wrapup },
+        .tokens_per_turn = 25000,
+    };
     defer fake.deinit(allocator);
     const exit_code = try run(.{
         .allocator = allocator,
@@ -566,7 +781,12 @@ test "token budget runs one budget wrap-up and ends budget-limited" {
         .parent_environment = &environment,
         .runner = fake.runner(),
         .stdout = &output.writer,
-    }, .{ .backend = .codex, .verify_enabled = false, .token_budget = 50000, .prompt = "Finish the work." });
+    }, .{
+        .backend = .codex,
+        .verify_enabled = false,
+        .token_budget = 50000,
+        .prompt = "Finish the work.",
+    });
     try expectBudgetRun(&store, &fake, output.written(), allocator, exit_code, 3, 75000);
 }
 
@@ -577,7 +797,7 @@ test "timeout uses the injected clock and runs one budget wrap-up" {
     const root = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
     defer allocator.free(root);
     var store = try store_mod.Store.init(allocator, std.testing.io, root);
-    defer store.deinit();
+    defer store.deinit(std.testing.allocator);
     var environment = std.process.Environ.Map.init(allocator);
     defer environment.deinit();
     var output = std.Io.Writer.Allocating.init(allocator);
@@ -598,7 +818,12 @@ test "timeout uses the injected clock and runs one budget wrap-up" {
         .runner = fake.runner(),
         .stdout = &output.writer,
         .clock = fake_clock.reader(),
-    }, .{ .backend = .codex, .verify_enabled = false, .timeout_seconds = 1, .prompt = "Finish the work." });
+    }, .{
+        .backend = .codex,
+        .verify_enabled = false,
+        .timeout_seconds = 1,
+        .prompt = "Finish the work.",
+    });
     try expectBudgetRun(&store, &fake, output.written(), allocator, exit_code, 2, 20);
 }
 
@@ -609,12 +834,15 @@ test "budget wrap-up completion must pass the independent verifier" {
     const root = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
     defer allocator.free(root);
     var store = try store_mod.Store.init(allocator, std.testing.io, root);
-    defer store.deinit();
+    defer store.deinit(std.testing.allocator);
     var environment = std.process.Environ.Map.init(allocator);
     defer environment.deinit();
     var output = std.Io.Writer.Allocating.init(allocator);
     defer output.deinit();
-    var fake = FakeRunner{ .store = &store, .script = &.{ .worker_progress, .worker_complete, .verifier_pass } };
+    var fake = FakeRunner{
+        .store = &store,
+        .script = &.{ .worker_progress, .worker_complete, .verifier_pass },
+    };
     defer fake.deinit(allocator);
     const exit_code = try run(.{
         .allocator = allocator,
@@ -626,11 +854,15 @@ test "budget wrap-up completion must pass the independent verifier" {
     }, .{ .backend = .codex, .max_turns = 1, .prompt = "Finish the work." });
     try std.testing.expectEqual(ExitCode.ok, exit_code);
     try std.testing.expectEqual(@as(usize, 3), fake.calls.items.len);
-    try std.testing.expect(std.mem.indexOf(u8, fake.calls.items[1].prompt, "soft wrap-up turn") != null);
+    try std.testing.expect(
+        std.mem.indexOf(u8, fake.calls.items[1].prompt, "soft wrap-up turn") != null,
+    );
     try std.testing.expect(fake.calls.items[2].session_id_absent);
-    const id = try store.resolveLatestLoopId();
+    const id = try store.resolveLatestLoopId(
+        std.testing.allocator,
+    );
     defer allocator.free(id.?);
-    var state = try store.loadState(id.?);
+    var state = try store.loadState(std.testing.allocator, id.?);
     defer state.deinit();
     try std.testing.expectEqual(store_mod.LoopStatus.complete, state.value.status);
 }
@@ -642,7 +874,7 @@ test "budget wrap-up cannot claim unverified completion when verification is dis
     const root = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
     defer allocator.free(root);
     var store = try store_mod.Store.init(allocator, std.testing.io, root);
-    defer store.deinit();
+    defer store.deinit(std.testing.allocator);
     var environment = std.process.Environ.Map.init(allocator);
     defer environment.deinit();
     var output = std.Io.Writer.Allocating.init(allocator);
@@ -656,11 +888,18 @@ test "budget wrap-up cannot claim unverified completion when verification is dis
         .parent_environment = &environment,
         .runner = fake.runner(),
         .stdout = &output.writer,
-    }, .{ .backend = .codex, .verify_enabled = false, .max_turns = 1, .prompt = "Finish the work." });
+    }, .{
+        .backend = .codex,
+        .verify_enabled = false,
+        .max_turns = 1,
+        .prompt = "Finish the work.",
+    });
     try std.testing.expectEqual(ExitCode.failure, exit_code);
-    const id = try store.resolveLatestLoopId();
+    const id = try store.resolveLatestLoopId(
+        std.testing.allocator,
+    );
     defer allocator.free(id.?);
-    var state = try store.loadState(id.?);
+    var state = try store.loadState(std.testing.allocator, id.?);
     defer state.deinit();
     try std.testing.expectEqual(store_mod.LoopStatus.budget_limited, state.value.status);
 }
@@ -672,14 +911,17 @@ test "transient backend failure recovers on retry after injectable backoff" {
     const root = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
     defer allocator.free(root);
     var store = try store_mod.Store.init(allocator, std.testing.io, root);
-    defer store.deinit();
+    defer store.deinit(std.testing.allocator);
     var environment = std.process.Environ.Map.init(allocator);
     defer environment.deinit();
     var output = std.Io.Writer.Allocating.init(allocator);
     defer output.deinit();
     var sleeper = FakeSleeper{ .allocator = allocator };
     defer sleeper.deinit();
-    var fake = FakeRunner{ .store = &store, .script = &.{ .worker_retry_fail, .worker_progress, .worker_complete } };
+    var fake = FakeRunner{
+        .store = &store,
+        .script = &.{ .worker_retry_fail, .worker_progress, .worker_complete },
+    };
     defer fake.deinit(allocator);
     const exit_code = try run(.{
         .allocator = allocator,
@@ -689,7 +931,11 @@ test "transient backend failure recovers on retry after injectable backoff" {
         .runner = fake.runner(),
         .stdout = &output.writer,
         .sleeper = sleeper.sleeper(),
-    }, .{ .backend = .codex, .verify_enabled = false, .prompt = "Recover from a transient error." });
+    }, .{
+        .backend = .codex,
+        .verify_enabled = false,
+        .prompt = "Recover from a transient error.",
+    });
     try std.testing.expectEqual(ExitCode.ok, exit_code);
     try std.testing.expectEqual(@as(usize, 3), fake.calls.items.len);
     try std.testing.expectEqual(@as(usize, 1), sleeper.delays.items.len);
@@ -703,14 +949,22 @@ test "three retry delays run before exhausted backend turn pauses with diagnosti
     const root = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
     defer allocator.free(root);
     var store = try store_mod.Store.init(allocator, std.testing.io, root);
-    defer store.deinit();
+    defer store.deinit(std.testing.allocator);
     var environment = std.process.Environ.Map.init(allocator);
     defer environment.deinit();
     var output = std.Io.Writer.Allocating.init(allocator);
     defer output.deinit();
     var sleeper = FakeSleeper{ .allocator = allocator };
     defer sleeper.deinit();
-    var fake = FakeRunner{ .store = &store, .script = &.{ .worker_retry_fail, .worker_retry_fail, .worker_retry_fail, .worker_retry_fail } };
+    var fake = FakeRunner{
+        .store = &store,
+        .script = &.{
+            .worker_retry_fail,
+            .worker_retry_fail,
+            .worker_retry_fail,
+            .worker_retry_fail,
+        },
+    };
     defer fake.deinit(allocator);
     const exit_code = try run(.{
         .allocator = allocator,
@@ -720,18 +974,26 @@ test "three retry delays run before exhausted backend turn pauses with diagnosti
         .runner = fake.runner(),
         .stdout = &output.writer,
         .sleeper = sleeper.sleeper(),
-    }, .{ .backend = .codex, .verify_enabled = false, .prompt = "Recover from a transient error." });
+    }, .{
+        .backend = .codex,
+        .verify_enabled = false,
+        .prompt = "Recover from a transient error.",
+    });
     try std.testing.expectEqual(ExitCode.failure, exit_code);
     try std.testing.expectEqual(@as(usize, 4), fake.calls.items.len);
     try std.testing.expectEqualSlices(u64, &.{ 5000, 15000, 45000 }, sleeper.delays.items);
     try std.testing.expect(std.mem.indexOf(u8, output.written(), "matcha loop resume") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output.written(), "codex resume worker-session") != null);
-    const id = try store.resolveLatestLoopId();
+    try std.testing.expect(
+        std.mem.indexOf(u8, output.written(), "codex resume worker-session") != null,
+    );
+    const id = try store.resolveLatestLoopId(
+        std.testing.allocator,
+    );
     defer allocator.free(id.?);
-    var state = try store.loadState(id.?);
+    var state = try store.loadState(std.testing.allocator, id.?);
     defer state.deinit();
     try std.testing.expectEqual(store_mod.LoopStatus.paused, state.value.status);
-    const log = try store.readRecentTurnLog(id.?, 1);
+    const log = try store.readRecentTurnLog(std.testing.allocator, id.?, 1);
     defer allocator.free(log);
     try std.testing.expect(std.mem.indexOf(u8, log, "transient backend outage") != null);
 }
@@ -747,7 +1009,7 @@ test "interrupted turn pauses and prints both resume commands" {
     const log_dir = try std.fmt.allocPrint(allocator, "{s}/logs", .{root});
     defer allocator.free(log_dir);
     var store = try store_mod.Store.init(allocator, std.testing.io, store_dir);
-    defer store.deinit();
+    defer store.deinit(std.testing.allocator);
     var environment = std.process.Environ.Map.init(allocator);
     defer environment.deinit();
     var output = std.Io.Writer.Allocating.init(allocator);
@@ -764,20 +1026,42 @@ test "interrupted turn pauses and prints both resume commands" {
         .runner = fake.runner(),
         .stdout = &output.writer,
         .sleeper = sleeper.sleeper(),
-    }, .{ .backend = .droid, .verify_enabled = false, .prompt = "Handle an interrupt.", .log_dir = log_dir });
+    }, .{
+        .backend = .droid,
+        .verify_enabled = false,
+        .prompt = "Handle an interrupt.",
+        .log_dir = log_dir,
+    });
     try std.testing.expectEqual(ExitCode.failure, exit_code);
     try std.testing.expectEqual(@as(usize, 0), sleeper.delays.items.len);
-    try std.testing.expect(std.mem.indexOf(u8, output.written(), "Loop paused by SIGINT or SIGTERM.") != null);
+    try std.testing.expect(
+        std.mem.indexOf(u8, output.written(), "Loop paused by SIGINT or SIGTERM.") != null,
+    );
     try std.testing.expect(std.mem.indexOf(u8, output.written(), "matcha loop resume") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output.written(), "droid -r worker-session") != null);
-    const id = try store.resolveLatestLoopId();
+    try std.testing.expect(std.mem.indexOf(
+        u8,
+        output.written(),
+        "droid -r worker-session",
+    ) != null);
+    const id = try store.resolveLatestLoopId(
+        std.testing.allocator,
+    );
     defer allocator.free(id.?);
-    var state = try store.loadState(id.?);
+    var state = try store.loadState(std.testing.allocator, id.?);
     defer state.deinit();
     try std.testing.expectEqual(store_mod.LoopStatus.paused, state.value.status);
-    const event_path = try std.fmt.allocPrint(allocator, "{s}/{s}.jsonl", .{ log_dir, state.value.last_invocation_id.? });
+    const event_path = try std.fmt.allocPrint(
+        allocator,
+        "{s}/{s}.jsonl",
+        .{ log_dir, state.value.last_invocation_id.? },
+    );
     defer allocator.free(event_path);
-    const events = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, event_path, allocator, .unlimited);
+    const events = try std.Io.Dir.cwd().readFileAlloc(
+        std.testing.io,
+        event_path,
+        allocator,
+        .unlimited,
+    );
     defer allocator.free(events);
     try std.testing.expect(std.mem.indexOf(u8, events, "\"kind\":\"final\"") != null);
 }
@@ -787,7 +1071,7 @@ test "signal guard records interrupt and terminate without child" {
     defer guard.deinit();
     loopSignalHandler(.INT);
     try std.testing.expect(signalWasCaught());
-    caught_signal.store(0, .release);
+    subject.caught_signal.store(0, .release);
     loopSignalHandler(.TERM);
     try std.testing.expect(signalWasCaught());
 }
@@ -799,10 +1083,24 @@ test "captured inputs survive deletion and legacy resume preserves shared execut
     const root = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
     defer allocator.free(root);
     var store = try store_mod.Store.init(allocator, std.testing.io, root);
-    defer store.deinit();
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "task.md", .data = "  captured\nmultiline objective\n" });
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = ".matcha.json", .data = "{\"schema_version\":1,\"loop\":{\"prompt_file\":\"task.md\"}}" });
-    const objective = try tmp.dir.readFileAlloc(std.testing.io, "task.md", allocator, .limited(1024));
+    defer store.deinit(std.testing.allocator);
+    try tmp.dir.writeFile(
+        std.testing.io,
+        .{ .sub_path = "task.md", .data = "  captured\nmultiline objective\n" },
+    );
+    try tmp.dir.writeFile(
+        std.testing.io,
+        .{
+            .sub_path = ".matcha.json",
+            .data = "{\"schema_version\":1,\"loop\":{\"prompt_file\":\"task.md\"}}",
+        },
+    );
+    const objective = try tmp.dir.readFileAlloc(
+        std.testing.io,
+        "task.md",
+        allocator,
+        .limited(1024),
+    );
     defer allocator.free(objective);
     const prompt_path = try std.fs.path.join(allocator, &.{ root, "task.md" });
     defer allocator.free(prompt_path);
@@ -812,7 +1110,10 @@ test "captured inputs survive deletion and legacy resume preserves shared execut
     defer environment.deinit();
     var output = std.Io.Writer.Allocating.init(allocator);
     defer output.deinit();
-    var fake = FakeRunner{ .store = &store, .script = &.{ .worker_interrupted, .worker_complete, .verifier_pass } };
+    var fake = FakeRunner{
+        .store = &store,
+        .script = &.{ .worker_interrupted, .worker_complete, .verifier_pass },
+    };
     defer fake.deinit(allocator);
     const services: Services = .{
         .allocator = allocator,
@@ -836,9 +1137,11 @@ test "captured inputs survive deletion and legacy resume preserves shared execut
         .config_path = config_path,
         .extra_backend_args = &.{"--captured-arg"},
     }));
-    const id = (try store.resolveLatestLoopId()).?;
+    const id = (try store.resolveLatestLoopId(
+        std.testing.allocator,
+    )).?;
     defer allocator.free(id);
-    var paused = try store.loadState(id);
+    var paused = try store.loadState(std.testing.allocator, id);
     defer paused.deinit();
     try std.testing.expectEqual(@as(u32, 2), paused.value.schema_version);
     try std.testing.expectEqual(store_mod.LoopStatus.paused, paused.value.status);
@@ -846,18 +1149,21 @@ test "captured inputs survive deletion and legacy resume preserves shared execut
     legacy.schema_version = 1;
     legacy.turns_completed = 4;
     legacy.tokens_used = 123;
-    try store.saveState(legacy);
+    try store.saveState(std.testing.allocator, legacy);
     try tmp.dir.deleteFile(std.testing.io, "task.md");
     try tmp.dir.deleteFile(std.testing.io, ".matcha.json");
     try std.testing.expectEqual(ExitCode.ok, try resumeLoop(services, id, null));
-    var completed = try store.loadState(id);
+    var completed = try store.loadState(std.testing.allocator, id);
     defer completed.deinit();
     try std.testing.expectEqual(@as(u32, 2), completed.value.schema_version);
     try std.testing.expectEqualStrings(objective, completed.value.objective);
     try std.testing.expectEqualStrings(paused.value.cwd, completed.value.cwd);
     try std.testing.expectEqualStrings("captured-model", completed.value.model.?);
     try std.testing.expectEqualStrings("/captured/tool with spaces", completed.value.backend_bin.?);
-    try std.testing.expectEqualStrings("/captured/tool with spaces", fake.calls.items[1].executable);
+    try std.testing.expectEqualStrings(
+        "/captured/tool with spaces",
+        fake.calls.items[1].executable,
+    );
     try std.testing.expectEqualStrings("agy", fake.calls.items[2].executable);
     try std.testing.expectEqual(options.OutputMode.quiet, completed.value.output_mode);
     try std.testing.expectEqualStrings("--captured-arg", completed.value.extra_args[0]);
@@ -880,33 +1186,91 @@ test "custom executable survives retries continuation and resume with role isola
             const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
             defer a.free(root);
             var store = try store_mod.Store.init(a, std.testing.io, root);
-            defer store.deinit();
+            defer store.deinit(std.testing.allocator);
             var env = std.process.Environ.Map.init(a);
             defer env.deinit();
             var output: std.Io.Writer.Allocating = .init(a);
             defer output.deinit();
-            var fake = FakeRunner{ .store = &store, .script = &.{ .worker_retry_fail, .worker_progress, .worker_interrupted, .worker_complete, .verifier_pass } };
+            var fake = FakeRunner{
+                .store = &store,
+                .script = &.{
+                    .worker_retry_fail,
+                    .worker_progress,
+                    .worker_interrupted,
+                    .worker_complete,
+                    .verifier_pass,
+                },
+            };
             defer fake.deinit(a);
             var sleeper = FakeSleeper{ .allocator = a };
             defer sleeper.deinit();
-            const verifier: options.BackendKind = if (!different_verifier) kind else if (kind == .codex) .agy else .codex;
-            const services: Services = .{ .allocator = a, .io = std.testing.io, .store = &store, .parent_environment = &env, .runner = fake.runner(), .stdout = &output.writer, .sleeper = sleeper.sleeper() };
-            try std.testing.expectEqual(ExitCode.failure, try run(services, .{ .backend = kind, .backend_bin = "/custom/tool with spaces", .verifier = verifier, .prompt = "task", .output_mode = .quiet }));
-            const id = (try store.resolveLatestLoopId()).?;
+            const verifier: options.BackendKind = if (!different_verifier)
+                kind
+            else if (kind == .codex)
+                .agy
+            else
+                .codex;
+            const services: Services = .{
+                .allocator = a,
+                .io = std.testing.io,
+                .store = &store,
+                .parent_environment = &env,
+                .runner = fake.runner(),
+                .stdout = &output.writer,
+                .sleeper = sleeper.sleeper(),
+            };
+            try std.testing.expectEqual(
+                ExitCode.failure,
+                try run(
+                    services,
+                    .{
+                        .backend = kind,
+                        .backend_bin = "/custom/tool with spaces",
+                        .verifier = verifier,
+                        .prompt = "task",
+                        .output_mode = .quiet,
+                    },
+                ),
+            );
+            const id = (try store.resolveLatestLoopId(
+                std.testing.allocator,
+            )).?;
             defer a.free(id);
             try std.testing.expectEqual(ExitCode.ok, try resumeLoop(services, id, null));
             try std.testing.expectEqual(@as(usize, 5), fake.calls.items.len);
-            for (fake.calls.items[0..4]) |call| try std.testing.expectEqualStrings("/custom/tool with spaces", call.executable);
-            try std.testing.expectEqualStrings(if (different_verifier) @tagName(verifier) else "/custom/tool with spaces", fake.calls.items[4].executable);
-            var state = try store.loadState(id);
+            for (fake.calls.items[0..4]) |call| try std.testing.expectEqualStrings(
+                "/custom/tool with spaces",
+                call.executable,
+            );
+            try std.testing.expectEqualStrings(
+                if (different_verifier) @tagName(verifier) else "/custom/tool with spaces",
+                fake.calls.items[4].executable,
+            );
+            var state = try store.loadState(std.testing.allocator, id);
             defer state.deinit();
-            try std.testing.expectEqualStrings("/custom/tool with spaces", state.value.backend_bin.?);
+            try std.testing.expectEqualStrings(
+                "/custom/tool with spaces",
+                state.value.backend_bin.?,
+            );
         }
     }
 }
 
 test "role settings distinguish inherited native and explicit choices with legacy compatibility" {
-    var state: store_mod.LoopState = .{ .id = "role", .backend = .codex, .backend_bin = "/worker", .model = "worker-model", .reasoning_effort = "high", .cwd = "/repo", .objective = "task", .started_at_ms = 1, .updated_at_ms = 1, .yolo = true, .extra_args = &.{"--worker-only"}, .separate_verifier_settings = true };
+    var state: store_mod.LoopState = .{
+        .id = "role",
+        .backend = .codex,
+        .backend_bin = "/worker",
+        .model = "worker-model",
+        .reasoning_effort = "high",
+        .cwd = "/repo",
+        .objective = "task",
+        .started_at_ms = 1,
+        .updated_at_ms = 1,
+        .yolo = true,
+        .extra_args = &.{"--worker-only"},
+        .separate_verifier_settings = true,
+    };
     const same = roleSettings(state, .verifier);
     try std.testing.expectEqualStrings("worker-model", same.model.?);
     try std.testing.expectEqualStrings("/worker", same.backend_bin.?);
@@ -914,7 +1278,13 @@ test "role settings distinguish inherited native and explicit choices with legac
     try std.testing.expectEqual(@as(usize, 0), same.extra_args.len);
     state.model = "updated-worker";
     try std.testing.expectEqualStrings("updated-worker", roleSettings(state, .verifier).model.?);
-    state.verifier_options = .{ .model_explicit = true, .backend_bin_explicit = true, .reasoning_explicit = true, .args = &.{ "--verifier-only", "literal arg" }, .args_explicit = true };
+    state.verifier_options = .{
+        .model_explicit = true,
+        .backend_bin_explicit = true,
+        .reasoning_explicit = true,
+        .args = &.{ "--verifier-only", "literal arg" },
+        .args_explicit = true,
+    };
     const native = roleSettings(state, .verifier);
     try std.testing.expect(native.model == null);
     try std.testing.expect(native.backend_bin == null);
@@ -947,7 +1317,7 @@ test "new worker and verifier execute isolated arguments after preflight" {
         const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
         defer a.free(root);
         var store = try store_mod.Store.init(a, std.testing.io, root);
-        defer store.deinit();
+        defer store.deinit(std.testing.allocator);
         var env = std.process.Environ.Map.init(a);
         defer env.deinit();
         try env.put("ROLE_TEST", "shared-value");
@@ -955,13 +1325,52 @@ test "new worker and verifier execute isolated arguments after preflight" {
         defer output.deinit();
         var fake = FakeRunner{ .store = &store, .script = &.{ .worker_complete, .verifier_pass } };
         defer fake.deinit(a);
-        const services: Services = .{ .allocator = a, .io = std.testing.io, .store = &store, .parent_environment = &env, .runner = fake.runner(), .stdout = &output.writer };
-        try std.testing.expectEqual(ExitCode.ok, try run(services, .{ .backend = .codex, .backend_bin = "/worker", .model = "worker-model", .verifier = if (different) .agy else .codex, .verifier_options = .{ .model = "verifier-model", .model_explicit = true, .backend_bin = "/verifier", .backend_bin_explicit = true, .args = &.{ "--example", "literal --value" }, .args_explicit = true }, .extra_backend_args = &.{"--worker-only"}, .prompt = "task", .output_mode = .json }));
+        const services: Services = .{
+            .allocator = a,
+            .io = std.testing.io,
+            .store = &store,
+            .parent_environment = &env,
+            .runner = fake.runner(),
+            .stdout = &output.writer,
+        };
+        try std.testing.expectEqual(
+            ExitCode.ok,
+            try run(
+                services,
+                .{
+                    .backend = .codex,
+                    .backend_bin = "/worker",
+                    .model = "worker-model",
+                    .verifier = if (different) .agy else .codex,
+                    .verifier_options = .{
+                        .model = "verifier-model",
+                        .model_explicit = true,
+                        .backend_bin = "/verifier",
+                        .backend_bin_explicit = true,
+                        .args = &.{ "--example", "literal --value" },
+                        .args_explicit = true,
+                    },
+                    .extra_backend_args = &.{"--worker-only"},
+                    .prompt = "task",
+                    .output_mode = .json,
+                },
+            ),
+        );
         try std.testing.expectEqual(@as(usize, 2), fake.preflight_calls.items.len);
         try std.testing.expectEqual(@as(usize, 2), fake.calls.items.len);
-        const worker = try std.json.parseFromSlice([]const []const u8, a, fake.calls.items[0].argv_json, .{});
+        const worker = try std.json.parseFromSlice(
+            []const []const u8,
+            a,
+            fake.calls.items[0].argv_json,
+            .{},
+        );
         defer worker.deinit();
-        const verifier = try std.json.parseFromSlice([]const []const u8, a, fake.calls.items[1].argv_json, .{});
+        const verifier = try std.json.parseFromSlice(
+            []const []const u8,
+            a,
+            fake.calls.items[1].argv_json,
+            .{},
+        );
         defer verifier.deinit();
         try std.testing.expect(argvHas(worker.value, "--worker-only"));
         try std.testing.expect(!argvHas(worker.value, "--example"));
@@ -971,7 +1380,9 @@ test "new worker and verifier execute isolated arguments after preflight" {
         try std.testing.expect(argvHas(verifier.value, "verifier-model"));
         try std.testing.expectEqualStrings("/verifier", verifier.value[0]);
         try std.testing.expect(fake.calls.items[1].session_id_absent);
-        try std.testing.expect(std.mem.indexOf(u8, output.written(), "\"model\":\"verifier-model\"") != null);
+        try std.testing.expect(
+            std.mem.indexOf(u8, output.written(), "\"model\":\"verifier-model\"") != null,
+        );
     }
 }
 
@@ -983,18 +1394,46 @@ test "disabled verifier skips preflight and failing enabled preflight creates no
         const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
         defer a.free(root);
         var store = try store_mod.Store.init(a, std.testing.io, root);
-        defer store.deinit();
+        defer store.deinit(std.testing.allocator);
         var env = std.process.Environ.Map.init(a);
         defer env.deinit();
         var output: std.Io.Writer.Allocating = .init(a);
         defer output.deinit();
-        var fake = FakeRunner{ .store = &store, .script = &.{.worker_complete}, .fail_second_preflight = true };
+        var fake = FakeRunner{
+            .store = &store,
+            .script = &.{.worker_complete},
+            .fail_second_preflight = true,
+        };
         defer fake.deinit(a);
-        const services: Services = .{ .allocator = a, .io = std.testing.io, .store = &store, .parent_environment = &env, .runner = fake.runner(), .stdout = &output.writer };
-        try std.testing.expectEqual(if (enabled) ExitCode.failure else ExitCode.ok, try run(services, .{ .backend = .codex, .verifier = .agy, .verify_enabled = enabled, .prompt = "task", .output_mode = .quiet }));
-        try std.testing.expectEqual(@as(usize, if (enabled) 2 else 1), fake.preflight_calls.items.len);
+        const services: Services = .{
+            .allocator = a,
+            .io = std.testing.io,
+            .store = &store,
+            .parent_environment = &env,
+            .runner = fake.runner(),
+            .stdout = &output.writer,
+        };
+        try std.testing.expectEqual(
+            if (enabled) ExitCode.failure else ExitCode.ok,
+            try run(
+                services,
+                .{
+                    .backend = .codex,
+                    .verifier = .agy,
+                    .verify_enabled = enabled,
+                    .prompt = "task",
+                    .output_mode = .quiet,
+                },
+            ),
+        );
+        try std.testing.expectEqual(
+            @as(usize, if (enabled) 2 else 1),
+            fake.preflight_calls.items.len,
+        );
         try std.testing.expectEqual(@as(usize, if (enabled) 0 else 1), fake.calls.items.len);
-        const ids = try store.listLoopIds();
+        const ids = try store.listLoopIds(
+            std.testing.allocator,
+        );
         defer {
             for (ids) |id| a.free(id);
             a.free(ids);
@@ -1011,18 +1450,44 @@ test "unsupported verifier policy prevents all preflight and worker calls unless
         const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
         defer a.free(root);
         var store = try store_mod.Store.init(a, std.testing.io, root);
-        defer store.deinit();
+        defer store.deinit(std.testing.allocator);
         var env = std.process.Environ.Map.init(a);
         defer env.deinit();
         var output: std.Io.Writer.Allocating = .init(a);
         defer output.deinit();
         var fake = FakeRunner{ .store = &store, .script = &.{.worker_complete} };
         defer fake.deinit(a);
-        const services: Services = .{ .allocator = a, .io = std.testing.io, .store = &store, .parent_environment = &env, .runner = fake.runner(), .stdout = &output.writer, .stderr = &output.writer };
-        try std.testing.expectEqual(if (enabled) ExitCode.failure else ExitCode.ok, try run(services, .{ .backend = .codex, .verifier = .agy, .sandbox = .@"workspace-write", .verify_enabled = enabled, .prompt = "task", .output_mode = .quiet }));
-        try std.testing.expectEqual(@as(usize, if (enabled) 0 else 1), fake.preflight_calls.items.len);
+        const services: Services = .{
+            .allocator = a,
+            .io = std.testing.io,
+            .store = &store,
+            .parent_environment = &env,
+            .runner = fake.runner(),
+            .stdout = &output.writer,
+            .stderr = &output.writer,
+        };
+        try std.testing.expectEqual(
+            if (enabled) ExitCode.failure else ExitCode.ok,
+            try run(
+                services,
+                .{
+                    .backend = .codex,
+                    .verifier = .agy,
+                    .sandbox = .@"workspace-write",
+                    .verify_enabled = enabled,
+                    .prompt = "task",
+                    .output_mode = .quiet,
+                },
+            ),
+        );
+        try std.testing.expectEqual(
+            @as(usize, if (enabled) 0 else 1),
+            fake.preflight_calls.items.len,
+        );
         try std.testing.expectEqual(@as(usize, if (enabled) 0 else 1), fake.calls.items.len);
-        if (enabled) try std.testing.expect(std.mem.indexOf(u8, output.written(), "verifier") != null);
+        if (enabled) try std.testing.expect(
+            std.mem.indexOf(u8, output.written(), "verifier") != null,
+        );
     }
 }
 
@@ -1035,15 +1500,26 @@ test "unsupported worker and verifier efforts reject before any backend starts" 
             const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
             defer a.free(root);
             var store = try store_mod.Store.init(a, std.testing.io, root);
-            defer store.deinit();
+            defer store.deinit(std.testing.allocator);
             var env = std.process.Environ.Map.init(a);
             defer env.deinit();
             var diagnostic: std.Io.Writer.Allocating = .init(a);
             defer diagnostic.deinit();
             var fake = FakeRunner{ .store = &store, .script = &.{} };
             defer fake.deinit(a);
-            const services: Services = .{ .allocator = a, .io = std.testing.io, .store = &store, .parent_environment = &env, .runner = fake.runner(), .stdout = &diagnostic.writer, .stderr = &diagnostic.writer };
-            const verifier_settings: options.VerifierOptions = .{ .reasoning_effort = "unsupported", .reasoning_explicit = true };
+            const services: Services = .{
+                .allocator = a,
+                .io = std.testing.io,
+                .store = &store,
+                .parent_environment = &env,
+                .runner = fake.runner(),
+                .stdout = &diagnostic.writer,
+                .stderr = &diagnostic.writer,
+            };
+            const verifier_settings: options.VerifierOptions = .{
+                .reasoning_effort = "unsupported",
+                .reasoning_explicit = true,
+            };
             const result = try run(services, .{
                 .backend = kind,
                 .verifier = kind,
@@ -1055,8 +1531,12 @@ test "unsupported worker and verifier efforts reject before any backend starts" 
             try std.testing.expectEqual(ExitCode.failure, result);
             try std.testing.expectEqual(@as(usize, 0), fake.preflight_calls.items.len);
             try std.testing.expectEqual(@as(usize, 0), fake.calls.items.len);
-            try std.testing.expect(std.mem.indexOf(u8, diagnostic.written(), "Unsupported reasoning effort") != null);
-            const ids = try store.listLoopIds();
+            try std.testing.expect(
+                std.mem.indexOf(u8, diagnostic.written(), "Unsupported reasoning effort") != null,
+            );
+            const ids = try store.listLoopIds(
+                std.testing.allocator,
+            );
             defer {
                 for (ids) |id| a.free(id);
                 a.free(ids);
@@ -1066,7 +1546,7 @@ test "unsupported worker and verifier efforts reject before any backend starts" 
     }
 }
 
-test "resume sandbox candidate downgrades captured yolo and rejects invalid candidate without a write" {
+test "resume sandbox candidate downgrades captured yolo and rejects invalid candidate" {
     const a = std.testing.allocator;
     for ([_]bool{ false, true }) |unsupported_verifier| {
         var tmp = std.testing.tmpDir(.{});
@@ -1074,14 +1554,31 @@ test "resume sandbox candidate downgrades captured yolo and rejects invalid cand
         const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
         defer a.free(root);
         var store = try store_mod.Store.init(a, std.testing.io, root);
-        defer store.deinit();
+        defer store.deinit(std.testing.allocator);
         const cwd = try std.process.currentPathAlloc(std.testing.io, a);
         defer a.free(cwd);
-        const initial: store_mod.LoopState = .{ .id = "saved-policy", .status = .paused, .backend = .codex, .verifier_backend = .agy, .verify_enabled = unsupported_verifier, .yolo = true, .cwd = cwd, .objective = "saved objective", .worker_session_id = "saved-session", .started_at_ms = 1, .updated_at_ms = 1 };
-        try store.createLoop(initial);
+        const initial: store_mod.LoopState = .{
+            .id = "saved-policy",
+            .status = .paused,
+            .backend = .codex,
+            .verifier_backend = .agy,
+            .verify_enabled = unsupported_verifier,
+            .yolo = true,
+            .cwd = cwd,
+            .objective = "saved objective",
+            .worker_session_id = "saved-session",
+            .started_at_ms = 1,
+            .updated_at_ms = 1,
+        };
+        try store.createLoop(std.testing.allocator, initial);
         const state_path = try std.fs.path.join(a, &.{ root, initial.id, "state.json" });
         defer a.free(state_path);
-        const before = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, state_path, a, .limited(65536));
+        const before = try std.Io.Dir.cwd().readFileAlloc(
+            std.testing.io,
+            state_path,
+            a,
+            .limited(65536),
+        );
         defer a.free(before);
         var env = std.process.Environ.Map.init(a);
         defer env.deinit();
@@ -1089,25 +1586,57 @@ test "resume sandbox candidate downgrades captured yolo and rejects invalid cand
         defer output.deinit();
         var fake = FakeRunner{ .store = &store, .script = &.{.worker_complete} };
         defer fake.deinit(a);
-        const services: Services = .{ .allocator = a, .io = std.testing.io, .store = &store, .parent_environment = &env, .runner = fake.runner(), .stdout = &output.writer, .stderr = &output.writer };
-        const result = try resumeLoopWithPolicy(services, initial.id, "candidate objective", .@"workspace-write", false);
-        try std.testing.expectEqual(if (unsupported_verifier) ExitCode.failure else ExitCode.ok, result);
-        var after = try store.loadState(initial.id);
+        const services: Services = .{
+            .allocator = a,
+            .io = std.testing.io,
+            .store = &store,
+            .parent_environment = &env,
+            .runner = fake.runner(),
+            .stdout = &output.writer,
+            .stderr = &output.writer,
+        };
+        const result = try resumeLoopWithPolicy(
+            services,
+            initial.id,
+            "candidate objective",
+            .@"workspace-write",
+            false,
+        );
+        try std.testing.expectEqual(
+            if (unsupported_verifier) ExitCode.failure else ExitCode.ok,
+            result,
+        );
+        var after = try store.loadState(std.testing.allocator, initial.id);
         defer after.deinit();
         if (unsupported_verifier) {
-            const durable = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, state_path, a, .limited(65536));
+            const durable = try std.Io.Dir.cwd().readFileAlloc(
+                std.testing.io,
+                state_path,
+                a,
+                .limited(65536),
+            );
             defer a.free(durable);
             try std.testing.expectEqualStrings(before, durable);
             try std.testing.expectEqual(@as(usize, 0), fake.preflight_calls.items.len);
             try std.testing.expectEqual(@as(usize, 0), fake.calls.items.len);
         } else {
             try std.testing.expect(!after.value.yolo);
-            try std.testing.expectEqual(options.SandboxPolicy.@"workspace-write", after.value.sandbox.?);
+            try std.testing.expectEqual(
+                options.SandboxPolicy.@"workspace-write",
+                after.value.sandbox.?,
+            );
             try std.testing.expectEqualStrings("candidate objective", after.value.objective);
-            const argv = try std.json.parseFromSlice([]const []const u8, a, fake.calls.items[0].argv_json, .{});
+            const argv = try std.json.parseFromSlice(
+                []const []const u8,
+                a,
+                fake.calls.items[0].argv_json,
+                .{},
+            );
             defer argv.deinit();
             try std.testing.expect(argvHas(argv.value, "workspace-write"));
-            try std.testing.expect(!argvHas(argv.value, "--dangerously-bypass-approvals-and-sandbox"));
+            try std.testing.expect(
+                !argvHas(argv.value, "--dangerously-bypass-approvals-and-sandbox"),
+            );
         }
     }
 }
@@ -1119,15 +1648,34 @@ test "contradictory structured native policy fails before runner preflight" {
     const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
     defer a.free(root);
     var store = try store_mod.Store.init(a, std.testing.io, root);
-    defer store.deinit();
+    defer store.deinit(std.testing.allocator);
     var env = std.process.Environ.Map.init(a);
     defer env.deinit();
     var output: std.Io.Writer.Allocating = .init(a);
     defer output.deinit();
     var fake = FakeRunner{ .store = &store, .script = &.{} };
     defer fake.deinit(a);
-    const services: Services = .{ .allocator = a, .io = std.testing.io, .store = &store, .parent_environment = &env, .runner = fake.runner(), .stdout = &output.writer, .stderr = &output.writer };
-    try std.testing.expectEqual(ExitCode.failure, try run(services, .{ .backend = .codex, .sandbox = .@"workspace-write", .extra_backend_args = &.{"--sandbox=danger-full-access"}, .prompt = "task" }));
+    const services: Services = .{
+        .allocator = a,
+        .io = std.testing.io,
+        .store = &store,
+        .parent_environment = &env,
+        .runner = fake.runner(),
+        .stdout = &output.writer,
+        .stderr = &output.writer,
+    };
+    try std.testing.expectEqual(
+        ExitCode.failure,
+        try run(
+            services,
+            .{
+                .backend = .codex,
+                .sandbox = .@"workspace-write",
+                .extra_backend_args = &.{"--sandbox=danger-full-access"},
+                .prompt = "task",
+            },
+        ),
+    );
     try std.testing.expectEqual(@as(usize, 0), fake.preflight_calls.items.len);
     try std.testing.expectEqual(@as(usize, 0), fake.calls.items.len);
 }
@@ -1140,26 +1688,65 @@ test "resume explicit yolo replaces saved sandbox and backend default clears sav
         const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
         defer a.free(root);
         var store = try store_mod.Store.init(a, std.testing.io, root);
-        defer store.deinit();
+        defer store.deinit(std.testing.allocator);
         const cwd = try std.process.currentPathAlloc(std.testing.io, a);
         defer a.free(cwd);
-        const initial: store_mod.LoopState = .{ .id = "policy-reset", .status = .paused, .backend = .codex, .verify_enabled = false, .yolo = !select_yolo, .sandbox = if (select_yolo) .@"workspace-write" else null, .cwd = cwd, .objective = "task", .worker_session_id = "saved-session", .started_at_ms = 1, .updated_at_ms = 1 };
-        try store.createLoop(initial);
+        const initial: store_mod.LoopState = .{
+            .id = "policy-reset",
+            .status = .paused,
+            .backend = .codex,
+            .verify_enabled = false,
+            .yolo = !select_yolo,
+            .sandbox = if (select_yolo) .@"workspace-write" else null,
+            .cwd = cwd,
+            .objective = "task",
+            .worker_session_id = "saved-session",
+            .started_at_ms = 1,
+            .updated_at_ms = 1,
+        };
+        try store.createLoop(std.testing.allocator, initial);
         var env = std.process.Environ.Map.init(a);
         defer env.deinit();
         var output: std.Io.Writer.Allocating = .init(a);
         defer output.deinit();
         var fake = FakeRunner{ .store = &store, .script = &.{.worker_complete} };
         defer fake.deinit(a);
-        const services: Services = .{ .allocator = a, .io = std.testing.io, .store = &store, .parent_environment = &env, .runner = fake.runner(), .stdout = &output.writer };
-        try std.testing.expectEqual(ExitCode.ok, try resumeLoopWithPolicy(services, initial.id, null, if (select_yolo) null else .@"backend-default", select_yolo));
-        var saved = try store.loadState(initial.id);
+        const services: Services = .{
+            .allocator = a,
+            .io = std.testing.io,
+            .store = &store,
+            .parent_environment = &env,
+            .runner = fake.runner(),
+            .stdout = &output.writer,
+        };
+        try std.testing.expectEqual(
+            ExitCode.ok,
+            try resumeLoopWithPolicy(
+                services,
+                initial.id,
+                null,
+                if (select_yolo) null else .@"backend-default",
+                select_yolo,
+            ),
+        );
+        var saved = try store.loadState(std.testing.allocator, initial.id);
         defer saved.deinit();
         try std.testing.expectEqual(select_yolo, saved.value.yolo);
-        try std.testing.expectEqual(@as(?options.SandboxPolicy, if (select_yolo) null else .@"backend-default"), saved.value.sandbox);
-        const argv = try std.json.parseFromSlice([]const []const u8, a, fake.calls.items[0].argv_json, .{});
+        try std.testing.expectEqual(
+            @as(?options.SandboxPolicy, if (select_yolo) null else .@"backend-default"),
+            saved.value.sandbox,
+        );
+        const argv = try std.json.parseFromSlice(
+            []const []const u8,
+            a,
+            fake.calls.items[0].argv_json,
+            .{},
+        );
         defer argv.deinit();
-        try std.testing.expectEqual(select_yolo, argvHas(argv.value, "--dangerously-bypass-approvals-and-sandbox"));
+        try std.testing.expectEqual(
+            select_yolo,
+            argvHas(argv.value, "--dangerously-bypass-approvals-and-sandbox"),
+        );
         try std.testing.expect(!argvHas(argv.value, "workspace-write"));
     }
 }
@@ -1173,17 +1760,34 @@ test "legacy native policy passthrough survives ordinary resume but explicit sel
         const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
         defer a.free(root);
         var store = try store_mod.Store.init(a, std.testing.io, root);
-        defer store.deinit();
+        defer store.deinit(std.testing.allocator);
         const cwd = try std.process.currentPathAlloc(std.testing.io, a);
         defer a.free(cwd);
-        const state: store_mod.LoopState = .{ .id = "historical-policy", .status = .paused, .backend = .codex, .verify_enabled = false, .yolo = true, .extra_args = &.{"--sandbox=workspace-write"}, .cwd = cwd, .objective = "saved", .worker_session_id = "saved-session", .started_at_ms = 1, .updated_at_ms = 1 };
+        const state: store_mod.LoopState = .{
+            .id = "historical-policy",
+            .status = .paused,
+            .backend = .codex,
+            .verify_enabled = false,
+            .yolo = true,
+            .extra_args = &.{"--sandbox=workspace-write"},
+            .cwd = cwd,
+            .objective = "saved",
+            .worker_session_id = "saved-session",
+            .started_at_ms = 1,
+            .updated_at_ms = 1,
+        };
         const state_path = try std.fs.path.join(a, &.{ root, state.id, "state.json" });
         defer a.free(state_path);
         var original: ?[]u8 = null;
         defer if (original) |bytes| a.free(bytes);
         if (case != .new_loop) {
-            try store.createLoop(state);
-            original = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, state_path, a, .limited(65536));
+            try store.createLoop(std.testing.allocator, state);
+            original = try std.Io.Dir.cwd().readFileAlloc(
+                std.testing.io,
+                state_path,
+                a,
+                .limited(65536),
+            );
         }
         var env = std.process.Environ.Map.init(a);
         defer env.deinit();
@@ -1191,25 +1795,64 @@ test "legacy native policy passthrough survives ordinary resume but explicit sel
         defer output.deinit();
         var fake = FakeRunner{ .store = &store, .script = &.{.worker_complete} };
         defer fake.deinit(a);
-        const services: Services = .{ .allocator = a, .io = std.testing.io, .store = &store, .parent_environment = &env, .runner = fake.runner(), .stdout = &output.writer, .stderr = &output.writer };
+        const services: Services = .{
+            .allocator = a,
+            .io = std.testing.io,
+            .store = &store,
+            .parent_environment = &env,
+            .runner = fake.runner(),
+            .stdout = &output.writer,
+            .stderr = &output.writer,
+        };
         const result = switch (case) {
             .legacy_resume => try resumeLoop(services, state.id, null),
             .explicit_resume => try resumeLoopWithPolicy(services, state.id, null, null, true),
-            .new_loop => try run(services, .{ .backend = .codex, .verify_enabled = false, .yolo = true, .extra_backend_args = state.extra_args, .prompt = "task" }),
+            .new_loop => try run(
+                services,
+                .{
+                    .backend = .codex,
+                    .verify_enabled = false,
+                    .yolo = true,
+                    .extra_backend_args = state.extra_args,
+                    .prompt = "task",
+                },
+            ),
         };
-        try std.testing.expectEqual(if (case == .legacy_resume) ExitCode.ok else ExitCode.failure, result);
-        try std.testing.expectEqual(@as(usize, if (case == .legacy_resume) 1 else 0), fake.calls.items.len);
-        try std.testing.expectEqual(@as(usize, if (case == .legacy_resume) 1 else 0), fake.preflight_calls.items.len);
+        try std.testing.expectEqual(
+            if (case == .legacy_resume) ExitCode.ok else ExitCode.failure,
+            result,
+        );
+        try std.testing.expectEqual(
+            @as(usize, if (case == .legacy_resume) 1 else 0),
+            fake.calls.items.len,
+        );
+        try std.testing.expectEqual(
+            @as(usize, if (case == .legacy_resume) 1 else 0),
+            fake.preflight_calls.items.len,
+        );
         if (case == .legacy_resume) {
-            var saved = try store.loadState(state.id);
+            var saved = try store.loadState(std.testing.allocator, state.id);
             defer saved.deinit();
             try std.testing.expect(!saved.value.policy_validation_enabled);
-            const argv = try std.json.parseFromSlice([]const []const u8, a, fake.calls.items[0].argv_json, .{});
+            const argv = try std.json.parseFromSlice(
+                []const []const u8,
+                a,
+                fake.calls.items[0].argv_json,
+                .{},
+            );
             defer argv.deinit();
             try std.testing.expect(argvHas(argv.value, "--sandbox=workspace-write"));
-            try std.testing.expect(argvHas(argv.value, "--dangerously-bypass-approvals-and-sandbox"));
+            try std.testing.expect(argvHas(
+                argv.value,
+                "--dangerously-bypass-approvals-and-sandbox",
+            ));
         } else if (case == .explicit_resume) {
-            const durable = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, state_path, a, .limited(65536));
+            const durable = try std.Io.Dir.cwd().readFileAlloc(
+                std.testing.io,
+                state_path,
+                a,
+                .limited(65536),
+            );
             defer a.free(durable);
             try std.testing.expectEqualStrings(original.?, durable);
         }
@@ -1249,22 +1892,31 @@ test "first worker turn carries project etiquette for every backend" {
     defer allocator.free(root);
     try tmp.dir.createDirPath(io, etiquette.directory_name);
     const build_rule = "Build using {{objective}} and keep  double spaces.\n";
-    try tmp.dir.writeFile(io, .{ .sub_path = "etiquette/20-style.md", .data = "Style applies after build.\n" });
+    try tmp.dir.writeFile(
+        io,
+        .{ .sub_path = "etiquette/20-style.md", .data = "Style applies after build.\n" },
+    );
     try tmp.dir.writeFile(io, .{ .sub_path = "etiquette/10-build.md", .data = build_rule });
 
     const expected_block = (try etiquette.loadBlock(allocator, io, root, null)).?;
     defer allocator.free(expected_block);
-    try std.testing.expect(std.mem.indexOf(u8, expected_block, "10-build.md").? < std.mem.indexOf(u8, expected_block, "20-style.md").?);
+    try std.testing.expect(
+        std.mem.indexOf(
+            u8,
+            expected_block,
+            "10-build.md",
+        ).? < std.mem.indexOf(u8, expected_block, "20-style.md").?,
+    );
 
     const kinds = [_]backend.BackendKind{ .codex, .agy, .droid };
     for (kinds, 0..) |kind, index| {
         const store_dir = try std.fmt.allocPrint(allocator, "{s}/loops-{d}", .{ root, index });
         defer allocator.free(store_dir);
         var store = try store_mod.Store.init(allocator, io, store_dir);
-        defer store.deinit();
+        defer store.deinit(std.testing.allocator);
         const id = try std.fmt.allocPrint(allocator, "etiquette-{s}", .{@tagName(kind)});
         defer allocator.free(id);
-        try store.createLoop(.{
+        try store.createLoop(std.testing.allocator, .{
             .id = id,
             .status = .paused,
             .backend = kind,
@@ -1297,11 +1949,17 @@ test "first worker turn carries project etiquette for every backend" {
         const call = &fake.calls.items[0];
         try std.testing.expectEqual(kind, call.backend);
         try std.testing.expect(!call.is_verifier);
-        try std.testing.expect(std.mem.indexOf(u8, call.prompt, "Ship {{objective}} verbatim.") != null);
+        try std.testing.expect(
+            std.mem.indexOf(u8, call.prompt, "Ship {{objective}} verbatim.") != null,
+        );
         try std.testing.expect(std.mem.indexOf(u8, call.prompt, build_rule) != null);
-        try std.testing.expect(std.mem.indexOf(u8, call.prompt, "Style applies after build.") != null);
+        try std.testing.expect(
+            std.mem.indexOf(u8, call.prompt, "Style applies after build.") != null,
+        );
         try std.testing.expect(std.mem.endsWith(u8, call.prompt, expected_block));
-        try std.testing.expect(std.mem.indexOf(u8, diagnostics.written(), "Project etiquette") == null);
+        try std.testing.expect(
+            std.mem.indexOf(u8, diagnostics.written(), "Project etiquette") == null,
+        );
     }
 }
 
@@ -1316,7 +1974,7 @@ test "fresh verifier startup leaves the worker reminder position intact" {
     try tmp.dir.writeFile(io, .{ .sub_path = "etiquette/10-build.md", .data = "Build cleanly.\n" });
 
     var store = try store_mod.Store.init(allocator, io, root);
-    defer store.deinit();
+    defer store.deinit(std.testing.allocator);
     const state: store_mod.LoopState = .{
         .id = "verifier-etiquette",
         .status = .verifying,
@@ -1332,14 +1990,17 @@ test "fresh verifier startup leaves the worker reminder position intact" {
         .started_at_ms = 1,
         .updated_at_ms = 1,
     };
-    try store.createLoop(state);
+    try store.createLoop(std.testing.allocator, state);
     var environment = std.process.Environ.Map.init(allocator);
     defer environment.deinit();
     var output = std.Io.Writer.Allocating.init(allocator);
     defer output.deinit();
     var diagnostics = std.Io.Writer.Allocating.init(allocator);
     defer diagnostics.deinit();
-    var fake = FakeRunner{ .store = &store, .script = &.{ .verifier_reject, .worker_complete, .verifier_pass } };
+    var fake = FakeRunner{
+        .store = &store,
+        .script = &.{ .verifier_reject, .worker_complete, .verifier_pass },
+    };
     defer fake.deinit(allocator);
     const services: Services = .{
         .allocator = allocator,
@@ -1350,19 +2011,46 @@ test "fresh verifier startup leaves the worker reminder position intact" {
         .stdout = &output.writer,
         .stderr = &diagnostics.writer,
     };
-    try std.testing.expectEqual(ExitCode.ok, try runExisting(services, runOptionsFromState(state), state.id, false));
+    try std.testing.expectEqual(
+        ExitCode.ok,
+        try runExisting(services, runOptionsFromState(state), state.id, false),
+    );
     try std.testing.expectEqual(@as(usize, 3), fake.calls.items.len);
     try std.testing.expect(fake.calls.items[0].is_verifier);
-    try std.testing.expect(std.mem.indexOf(u8, fake.calls.items[0].prompt, "Follow all project etiquette below") != null);
-    try std.testing.expect(std.mem.indexOf(u8, fake.calls.items[0].prompt, etiquette.reminder_sentence) == null);
+    try std.testing.expect(
+        std.mem.indexOf(
+            u8,
+            fake.calls.items[0].prompt,
+            "Follow all project etiquette below",
+        ) != null,
+    );
+    try std.testing.expect(
+        std.mem.indexOf(u8, fake.calls.items[0].prompt, etiquette.reminder_sentence) == null,
+    );
     try std.testing.expect(!fake.calls.items[1].is_verifier);
-    try std.testing.expect(std.mem.indexOf(u8, fake.calls.items[1].prompt, "missing edge test") != null);
-    try std.testing.expect(std.mem.indexOf(u8, fake.calls.items[1].prompt, etiquette.reminder_sentence) != null);
-    try std.testing.expect(std.mem.indexOf(u8, fake.calls.items[1].prompt, "Follow all project etiquette below") == null);
+    try std.testing.expect(
+        std.mem.indexOf(u8, fake.calls.items[1].prompt, "missing edge test") != null,
+    );
+    try std.testing.expect(
+        std.mem.indexOf(u8, fake.calls.items[1].prompt, etiquette.reminder_sentence) != null,
+    );
+    try std.testing.expect(
+        std.mem.indexOf(
+            u8,
+            fake.calls.items[1].prompt,
+            "Follow all project etiquette below",
+        ) == null,
+    );
     try std.testing.expect(fake.calls.items[2].is_verifier);
-    try std.testing.expect(std.mem.indexOf(u8, fake.calls.items[2].prompt, "Follow all project etiquette below") != null);
+    try std.testing.expect(
+        std.mem.indexOf(
+            u8,
+            fake.calls.items[2].prompt,
+            "Follow all project etiquette below",
+        ) != null,
+    );
 
-    var final_state = try store.loadState(state.id);
+    var final_state = try store.loadState(std.testing.allocator, state.id);
     defer final_state.deinit();
     try std.testing.expectEqual(store_mod.LoopStatus.complete, final_state.value.status);
     try std.testing.expectEqual(@as(u32, 6), final_state.value.etiquette_submissions);
@@ -1380,7 +2068,7 @@ test "retry reuses etiquette and verifier feedback once and advances one submiss
     try tmp.dir.writeFile(io, .{ .sub_path = "etiquette/10-build.md", .data = "Build cleanly.\n" });
 
     var store = try store_mod.Store.init(allocator, io, root);
-    defer store.deinit();
+    defer store.deinit(std.testing.allocator);
     const state: store_mod.LoopState = .{
         .id = "retry-etiquette",
         .status = .paused,
@@ -1398,7 +2086,7 @@ test "retry reuses etiquette and verifier feedback once and advances one submiss
         .started_at_ms = 1,
         .updated_at_ms = 1,
     };
-    try store.createLoop(state);
+    try store.createLoop(std.testing.allocator, state);
     var environment = std.process.Environ.Map.init(allocator);
     defer environment.deinit();
     var output = std.Io.Writer.Allocating.init(allocator);
@@ -1407,7 +2095,10 @@ test "retry reuses etiquette and verifier feedback once and advances one submiss
     defer diagnostics.deinit();
     var sleeper = FakeSleeper{ .allocator = allocator };
     defer sleeper.deinit();
-    var fake = FakeRunner{ .store = &store, .script = &.{ .worker_retry_fail, .worker_progress, .worker_complete } };
+    var fake = FakeRunner{
+        .store = &store,
+        .script = &.{ .worker_retry_fail, .worker_progress, .worker_complete },
+    };
     defer fake.deinit(allocator);
     const services: Services = .{
         .allocator = allocator,
@@ -1423,13 +2114,21 @@ test "retry reuses etiquette and verifier feedback once and advances one submiss
     try std.testing.expectEqual(@as(usize, 3), fake.calls.items.len);
     try std.testing.expectEqualStrings(fake.calls.items[0].prompt, fake.calls.items[1].prompt);
     for (fake.calls.items[0..2]) |call| {
-        try std.testing.expect(std.mem.indexOf(u8, call.prompt, etiquette.reminder_sentence) != null);
+        try std.testing.expect(std.mem.indexOf(
+            u8,
+            call.prompt,
+            etiquette.reminder_sentence,
+        ) != null);
         try std.testing.expect(std.mem.indexOf(u8, call.prompt, "repair the edge case") != null);
     }
-    try std.testing.expect(std.mem.indexOf(u8, fake.calls.items[2].prompt, "repair the edge case") == null);
-    try std.testing.expect(std.mem.indexOf(u8, fake.calls.items[2].prompt, etiquette.reminder_sentence) == null);
+    try std.testing.expect(
+        std.mem.indexOf(u8, fake.calls.items[2].prompt, "repair the edge case") == null,
+    );
+    try std.testing.expect(
+        std.mem.indexOf(u8, fake.calls.items[2].prompt, etiquette.reminder_sentence) == null,
+    );
 
-    var final_state = try store.loadState(state.id);
+    var final_state = try store.loadState(std.testing.allocator, state.id);
     defer final_state.deinit();
     try std.testing.expectEqual(@as(u32, 7), final_state.value.etiquette_submissions);
     try std.testing.expect(final_state.value.last_verifier_feedback == null);
@@ -1442,7 +2141,10 @@ test "pre-feature state activates from its saved cwd on the next worker turn" {
     defer allocator.free(original_cwd);
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const root = try std.fs.path.resolve(allocator, &.{ original_cwd, ".zig-cache/tmp", tmp.sub_path[0..] });
+    const root = try std.fs.path.resolve(
+        allocator,
+        &.{ original_cwd, ".zig-cache/tmp", tmp.sub_path[0..] },
+    );
     defer allocator.free(root);
     try tmp.dir.createDirPath(io, etiquette.directory_name);
     try tmp.dir.writeFile(io, .{ .sub_path = "etiquette/10-build.md", .data = "Build cleanly.\n" });
@@ -1474,7 +2176,7 @@ test "pre-feature state activates from its saved cwd on the next worker turn" {
     try tmp.dir.writeFile(io, .{ .sub_path = "legacy-etiquette/state.json", .data = raw });
 
     var store = try store_mod.Store.init(allocator, io, root);
-    defer store.deinit();
+    defer store.deinit(std.testing.allocator);
     var environment = std.process.Environ.Map.init(allocator);
     defer environment.deinit();
     var output = std.Io.Writer.Allocating.init(allocator);
@@ -1494,11 +2196,29 @@ test "pre-feature state activates from its saved cwd on the next worker turn" {
     }, "legacy-etiquette", .{});
     try std.testing.expectEqual(ExitCode.ok, result);
     try std.testing.expectEqual(@as(usize, 2), fake.calls.items.len);
-    try std.testing.expect(std.mem.indexOf(u8, fake.calls.items[0].prompt, "The active Matcha loop objective was updated") != null);
-    try std.testing.expect(std.mem.indexOf(u8, fake.calls.items[0].prompt, "Follow all project etiquette below") != null);
-    try std.testing.expect(std.mem.indexOf(u8, fake.calls.items[1].prompt, "Follow all project etiquette below") == null);
+    try std.testing.expect(
+        std.mem.indexOf(
+            u8,
+            fake.calls.items[0].prompt,
+            "The active Matcha loop objective was updated",
+        ) != null,
+    );
+    try std.testing.expect(
+        std.mem.indexOf(
+            u8,
+            fake.calls.items[0].prompt,
+            "Follow all project etiquette below",
+        ) != null,
+    );
+    try std.testing.expect(
+        std.mem.indexOf(
+            u8,
+            fake.calls.items[1].prompt,
+            "Follow all project etiquette below",
+        ) == null,
+    );
 
-    var final_state = try store.loadState("legacy-etiquette");
+    var final_state = try store.loadState(std.testing.allocator, "legacy-etiquette");
     defer final_state.deinit();
     try std.testing.expectEqual(@as(u32, 2), final_state.value.schema_version);
     try std.testing.expectEqualStrings(root, final_state.value.cwd);
@@ -1519,7 +2239,7 @@ test "budget wrap-up at a reminder boundary suppresses etiquette and does not ad
     try tmp.dir.writeFile(io, .{ .sub_path = "etiquette/10-build.md", .data = "Build cleanly.\n" });
 
     var store = try store_mod.Store.init(allocator, io, root);
-    defer store.deinit();
+    defer store.deinit(std.testing.allocator);
     const state: store_mod.LoopState = .{
         .id = "budget-etiquette",
         .status = .active,
@@ -1537,7 +2257,7 @@ test "budget wrap-up at a reminder boundary suppresses etiquette and does not ad
         .started_at_ms = 1,
         .updated_at_ms = 1,
     };
-    try store.createLoop(state);
+    try store.createLoop(std.testing.allocator, state);
     var environment = std.process.Environ.Map.init(allocator);
     defer environment.deinit();
     var output = std.Io.Writer.Allocating.init(allocator);
@@ -1555,13 +2275,26 @@ test "budget wrap-up at a reminder boundary suppresses etiquette and does not ad
         .stdout = &output.writer,
         .stderr = &diagnostics.writer,
     };
-    try std.testing.expectEqual(ExitCode.failure, try runExisting(services, runOptionsFromState(state), state.id, false));
+    try std.testing.expectEqual(
+        ExitCode.failure,
+        try runExisting(services, runOptionsFromState(state), state.id, false),
+    );
     try std.testing.expectEqual(@as(usize, 1), fake.calls.items.len);
-    try std.testing.expect(std.mem.indexOf(u8, fake.calls.items[0].prompt, "soft wrap-up turn") != null);
-    try std.testing.expect(std.mem.indexOf(u8, fake.calls.items[0].prompt, etiquette.reminder_sentence) == null);
-    try std.testing.expect(std.mem.indexOf(u8, fake.calls.items[0].prompt, "Follow all project etiquette below") == null);
+    try std.testing.expect(
+        std.mem.indexOf(u8, fake.calls.items[0].prompt, "soft wrap-up turn") != null,
+    );
+    try std.testing.expect(
+        std.mem.indexOf(u8, fake.calls.items[0].prompt, etiquette.reminder_sentence) == null,
+    );
+    try std.testing.expect(
+        std.mem.indexOf(
+            u8,
+            fake.calls.items[0].prompt,
+            "Follow all project etiquette below",
+        ) == null,
+    );
 
-    var final_state = try store.loadState(state.id);
+    var final_state = try store.loadState(std.testing.allocator, state.id);
     defer final_state.deinit();
     try std.testing.expectEqual(store_mod.LoopStatus.budget_limited, final_state.value.status);
     try std.testing.expectEqual(@as(u32, 5), final_state.value.etiquette_submissions);
@@ -1576,7 +2309,7 @@ test "completed and blocked loops start no child on resume" {
     const root = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
     defer allocator.free(root);
     var store = try store_mod.Store.init(allocator, io, root);
-    defer store.deinit();
+    defer store.deinit(std.testing.allocator);
     var fake = FakeRunner{ .store = &store, .script = &.{} };
     defer fake.deinit(allocator);
     var environment = std.process.Environ.Map.init(allocator);
@@ -1596,7 +2329,7 @@ test "completed and blocked loops start no child on resume" {
         .{ .id = "blocked-loop", .status = .blocked },
     };
     for (cases) |case| {
-        try store.createLoop(.{
+        try store.createLoop(std.testing.allocator, .{
             .id = case.id,
             .status = case.status,
             .backend = .codex,
@@ -1606,7 +2339,10 @@ test "completed and blocked loops start no child on resume" {
             .started_at_ms = 1,
             .updated_at_ms = 1,
         });
-        try std.testing.expectError(error.LoopCannotResume, resumeLoopWithOptions(services, case.id, .{}));
+        try std.testing.expectError(
+            error.LoopCannotResume,
+            resumeLoopWithOptions(services, case.id, .{}),
+        );
     }
     try std.testing.expectEqual(@as(usize, 0), fake.calls.items.len);
 }
@@ -1621,25 +2357,44 @@ pub fn expectBudgetRun(
     expected_tokens: u64,
 ) !void {
     try std.testing.expectEqual(ExitCode.failure, exit_code);
-    try std.testing.expectEqual(@as(usize, if (expected_turns == 3) 3 else 2), fake.calls.items.len);
+    try std.testing.expectEqual(
+        @as(usize, if (expected_turns == 3) 3 else 2),
+        fake.calls.items.len,
+    );
     for (fake.calls.items, 0..) |call, index| {
         const is_wrapup = index + 1 == fake.calls.items.len;
-        try std.testing.expectEqual(is_wrapup, std.mem.indexOf(u8, call.prompt, "soft wrap-up turn") != null);
+        try std.testing.expectEqual(
+            is_wrapup,
+            std.mem.indexOf(u8, call.prompt, "soft wrap-up turn") != null,
+        );
     }
     try std.testing.expect(std.mem.indexOf(u8, output, "matcha loop resume") != null);
     try std.testing.expect(std.mem.indexOf(u8, output, "Turns:") != null);
     try std.testing.expect(std.mem.indexOf(u8, output, "Tokens:") != null);
     try std.testing.expect(std.mem.indexOf(u8, output, "Elapsed:") != null);
-    const id = try store.resolveLatestLoopId();
+    const id = try store.resolveLatestLoopId(
+        std.testing.allocator,
+    );
     defer allocator.free(id.?);
-    var state = try store.loadState(id.?);
+    var state = try store.loadState(std.testing.allocator, id.?);
     defer state.deinit();
     try std.testing.expectEqual(store_mod.LoopStatus.budget_limited, state.value.status);
     try std.testing.expectEqual(expected_turns, state.value.turns_completed);
     try std.testing.expectEqual(expected_tokens, state.value.tokens_used);
 }
 
-pub const FakeStep = enum { worker_progress, worker_complete, verifier_reject, verifier_no_verdict, worker_repaired, verifier_pass, worker_blocked, worker_budget_wrapup, worker_retry_fail, worker_interrupted };
+pub const FakeStep = enum {
+    worker_progress,
+    worker_complete,
+    verifier_reject,
+    verifier_no_verdict,
+    worker_repaired,
+    verifier_pass,
+    worker_blocked,
+    worker_budget_wrapup,
+    worker_retry_fail,
+    worker_interrupted,
+};
 
 pub const FakeSleeper = struct {
     allocator: std.mem.Allocator,
@@ -1706,17 +2461,22 @@ pub const FakeRunner = struct {
     advance_clock_ms: u64 = 0,
 
     fn runner(self: *FakeRunner) backend.BackendRunner {
-        return .{ .context = @ptrCast(self), .runTurnFn = FakeRunner.runTurn, .preflightFn = FakeRunner.preflight };
+        return .{
+            .context = @ptrCast(self),
+            .runTurnFn = FakeRunner.runTurn,
+            .preflightFn = FakeRunner.preflight,
+        };
     }
 
     fn preflight(context: *anyopaque, request: backend.PreflightRequest) anyerror!void {
         const self: *FakeRunner = @ptrCast(@alignCast(context));
-        try self.preflight_calls.append(self.store.allocator, request.config.backend);
+        try self.preflight_calls.append(request.allocator, request.config.backend);
         if (self.validate_executables) {
             var real: backend.RealBackendRunner = .{};
             try real.runner().preflight(request);
         }
-        if (self.fail_second_preflight and self.preflight_calls.items.len == 2) return error.FakeVerifierUnavailable;
+        if (self.fail_second_preflight and self.preflight_calls.items.len == 2)
+            return error.FakeVerifierUnavailable;
     }
 
     fn deinit(self: *FakeRunner, allocator: std.mem.Allocator) void {
@@ -1731,19 +2491,34 @@ pub const FakeRunner = struct {
         is_verifier: bool,
         has_session_flag: bool,
     ) !void {
-        const executable = try self.store.allocator.dupe(u8, request.argv[0]);
-        errdefer self.store.allocator.free(executable);
-        const prompt = try self.store.allocator.dupe(u8, request.prompt);
-        errdefer self.store.allocator.free(prompt);
-        const argv_json = try std.json.Stringify.valueAlloc(self.store.allocator, request.argv, .{});
-        errdefer self.store.allocator.free(argv_json);
-        const java_home = if (request.environ_map.get("JAVA_HOME")) |value| try self.store.allocator.dupe(u8, value) else null;
-        errdefer if (java_home) |value| self.store.allocator.free(value);
-        const unrelated = if (request.environ_map.get("UNRELATED")) |value| try self.store.allocator.dupe(u8, value) else null;
-        errdefer if (unrelated) |value| self.store.allocator.free(value);
-        const child_path = if (request.environ_map.get("PATH")) |value| try self.store.allocator.dupe(u8, value) else null;
-        errdefer if (child_path) |value| self.store.allocator.free(value);
-        try self.calls.append(self.store.allocator, .{
+        const executable = try request.allocator.dupe(u8, request.argv[0]);
+        errdefer request.allocator.free(executable);
+        const prompt = try request.allocator.dupe(u8, request.prompt);
+        errdefer request.allocator.free(prompt);
+        const argv_json = try std.json.Stringify.valueAlloc(request.allocator, request.argv, .{});
+        errdefer request.allocator.free(argv_json);
+        const java_home = if (request.environ_map.get("JAVA_HOME")) |value|
+            try request.allocator.dupe(
+                u8,
+                value,
+            )
+        else
+            null;
+        errdefer if (java_home) |value| request.allocator.free(value);
+        const unrelated = if (request.environ_map.get("UNRELATED")) |value|
+            try request.allocator.dupe(
+                u8,
+                value,
+            )
+        else
+            null;
+        errdefer if (unrelated) |value| request.allocator.free(value);
+        const child_path = if (request.environ_map.get("PATH")) |value| try request.allocator.dupe(
+            u8,
+            value,
+        ) else null;
+        errdefer if (child_path) |value| request.allocator.free(value);
+        try self.calls.append(request.allocator, .{
             .argv_json = argv_json,
             .executable = executable,
             .backend = request.backend,
@@ -1755,21 +2530,34 @@ pub const FakeRunner = struct {
             .child_path = child_path,
         });
         if (is_verifier or request.on_session_id == null) return;
-        const state_parsed = try self.store.loadState(request.loop_id);
+        const state_parsed = try self.store.loadState(std.testing.allocator, request.loop_id);
         const has_existing_session = state_parsed.value.worker_session_id != null;
         state_parsed.deinit();
-        if (!has_existing_session) try request.on_session_id.?(request.session_context, "worker-session");
+        if (!has_existing_session) try request.on_session_id.?(
+            request.session_context,
+            "worker-session",
+        );
     }
 
-    fn runTurn(context: *anyopaque, request: backend.TurnRequest) anyerror!backend.TurnExecutionResult {
+    fn runTurn(
+        context: *anyopaque,
+        request: backend.TurnRequest,
+    ) anyerror!backend.TurnExecutionResult {
         const self: *FakeRunner = @ptrCast(@alignCast(context));
         if (self.next_step >= self.script.len) return error.UnexpectedFakeTurn;
         const step = self.script[self.next_step];
         self.next_step += 1;
-        const is_verifier = step == .verifier_reject or step == .verifier_no_verdict or step == .verifier_pass;
+        const is_verifier = step == .verifier_reject or step == .verifier_no_verdict or
+            step == .verifier_pass;
         try std.testing.expectEqual(!is_verifier, request.on_session_id != null);
-        try std.testing.expectEqualStrings(request.loop_id, request.environ_map.get("MATCHA_LOOP_ID").?);
-        if (request.environ_map.get("ROLE_TEST")) |value| try std.testing.expectEqualStrings("shared-value", value);
+        try std.testing.expectEqualStrings(
+            request.loop_id,
+            request.environ_map.get("MATCHA_LOOP_ID").?,
+        );
+        if (request.environ_map.get("ROLE_TEST")) |value| try std.testing.expectEqualStrings(
+            "shared-value",
+            value,
+        );
         const has_session_flag = switch (request.backend) {
             .codex => argvHas(request.argv, "resume"),
             .droid => argvHas(request.argv, "-s"),
@@ -1779,24 +2567,28 @@ pub const FakeRunner = struct {
 
         if (step == .worker_retry_fail or step == .worker_interrupted) {
             return .{
-                .allocator = self.store.allocator,
+                .allocator = request.allocator,
                 .exit_code = if (step == .worker_interrupted) -1 else 7,
-                .session_id = try self.store.allocator.dupe(u8, "worker-session"),
+                .session_id = try request.allocator.dupe(u8, "worker-session"),
                 .tokens_used = 0,
                 .last_assistant_text = null,
-                .stderr_tail = try self.store.allocator.dupe(u8, if (step == .worker_interrupted) "" else "transient backend outage"),
+                .stderr_tail = try request.allocator.dupe(
+                    u8,
+                    if (step == .worker_interrupted) "" else "transient backend outage",
+                ),
                 .was_interrupted = step == .worker_interrupted,
             };
         }
 
-        var loaded = try self.store.loadState(request.loop_id);
+        var loaded = try self.store.loadState(std.testing.allocator, request.loop_id);
         defer loaded.deinit();
         var state = loaded.value;
         switch (step) {
             .worker_progress => {},
             .worker_complete, .worker_repaired => {
                 state.status = if (state.verify_enabled) .verifying else .complete;
-                state.completion_summary = if (step == .worker_repaired) "Fixed the verifier finding." else "Ready for verification.";
+                state.completion_summary = if (step == .worker_repaired) "Fixed the verifier " ++
+                    "finding." else "Ready for verification.";
             },
             .verifier_reject => {
                 state.status = .active;
@@ -1809,23 +2601,35 @@ pub const FakeRunner = struct {
                 state.completion_summary = "All requested checks pass.";
             },
             .worker_blocked => {
-                state.blocked_strikes = @min(state.blocked_strikes +| 1, store_mod.max_blocked_strikes);
+                state.blocked_strikes = @min(
+                    state.blocked_strikes +| 1,
+                    store_mod.max_blocked_strikes,
+                );
                 state.last_blocker_summary = "Need another path.";
-                state.status = if (state.blocked_strikes >= store_mod.max_blocked_strikes) .blocked else .active;
+                state.status = if (state.blocked_strikes >= store_mod.max_blocked_strikes)
+                    .blocked
+                else
+                    .active;
             },
             .worker_budget_wrapup => {},
             .worker_retry_fail, .worker_interrupted => unreachable,
         }
-        try self.store.saveState(state);
+        try self.store.saveState(std.testing.allocator, state);
         if (self.clock) |clock| clock.now_ms +|= self.advance_clock_ms;
-        if (request.event_handler) |handler| handler(request.event_context, .{ .assistant_text = "fake progress" });
+        if (request.event_handler) |handler| handler(
+            request.event_context,
+            .{ .assistant_text = "fake progress" },
+        );
         return .{
-            .allocator = self.store.allocator,
+            .allocator = request.allocator,
             .exit_code = 0,
-            .session_id = if (is_verifier) try self.store.allocator.dupe(u8, "verifier-session") else try self.store.allocator.dupe(u8, "worker-session"),
+            .session_id = if (is_verifier) try request.allocator.dupe(
+                u8,
+                "verifier-session",
+            ) else try request.allocator.dupe(u8, "worker-session"),
             .tokens_used = self.tokens_per_turn,
-            .last_assistant_text = try self.store.allocator.dupe(u8, "fake progress"),
-            .stderr_tail = try self.store.allocator.dupe(u8, ""),
+            .last_assistant_text = try request.allocator.dupe(u8, "fake progress"),
+            .stderr_tail = try request.allocator.dupe(u8, ""),
             .was_interrupted = false,
         };
     }
@@ -1836,7 +2640,12 @@ pub fn argvHas(argv: []const []const u8, needle: []const u8) bool {
     return false;
 }
 
-pub fn expectFakeCall(call: *const FakeCall, expected_backend: backend.BackendKind, expected_resume: bool, expected_prompt_fragment: []const u8) !void {
+pub fn expectFakeCall(
+    call: *const FakeCall,
+    expected_backend: backend.BackendKind,
+    expected_resume: bool,
+    expected_prompt_fragment: []const u8,
+) !void {
     try std.testing.expectEqual(expected_backend, call.backend);
     try std.testing.expectEqual(expected_backend == .agy, call.is_verifier);
     try std.testing.expectEqual(expected_resume, !call.session_id_absent);
@@ -1858,13 +2667,21 @@ pub fn runReminderCase(
     case_index: usize,
     backend_index: usize,
 ) !void {
-    const store_dir = try std.fmt.allocPrint(allocator, "{s}/loops-{d}-{d}", .{ root, case_index, backend_index });
+    const store_dir = try std.fmt.allocPrint(
+        allocator,
+        "{s}/loops-{d}-{d}",
+        .{ root, case_index, backend_index },
+    );
     defer allocator.free(store_dir);
     var store = try store_mod.Store.init(allocator, io, store_dir);
-    defer store.deinit();
-    const id = try std.fmt.allocPrint(allocator, "reminders-{d}-{s}", .{ case_index, @tagName(kind) });
+    defer store.deinit(std.testing.allocator);
+    const id = try std.fmt.allocPrint(
+        allocator,
+        "reminders-{d}-{s}",
+        .{ case_index, @tagName(kind) },
+    );
     defer allocator.free(id);
-    try store.createLoop(.{
+    try store.createLoop(std.testing.allocator, .{
         .id = id,
         .status = .paused,
         .backend = kind,
@@ -1902,11 +2719,24 @@ pub fn runReminderCase(
     try std.testing.expectEqual(ExitCode.ok, result);
     try std.testing.expectEqual(case.calls, fake.calls.items.len);
 
-    for (fake.calls.items, 0..) |call, index| {
+    try expectReminderCalls(fake.calls.items, kind, case);
+    try expectReminderFinalState(&store, id, case);
+}
+
+fn expectReminderCalls(
+    calls: []const FakeCall,
+    kind: backend.BackendKind,
+    case: ReminderCase,
+) !void {
+    for (calls, 0..) |call, index| {
         try std.testing.expectEqual(kind, call.backend);
         try std.testing.expect(!call.is_verifier);
         try std.testing.expect(std.mem.indexOf(u8, call.prompt, "Keep working.") != null);
-        const has_startup = std.mem.indexOf(u8, call.prompt, "Follow all project etiquette below") != null;
+        const has_startup = std.mem.indexOf(
+            u8,
+            call.prompt,
+            "Follow all project etiquette below",
+        ) != null;
         const has_reminder = std.mem.indexOf(u8, call.prompt, etiquette.reminder_sentence) != null;
         try std.testing.expectEqual(index == 0, has_startup);
         var expected_reminder = false;
@@ -1915,11 +2745,16 @@ pub fn runReminderCase(
         }
         try std.testing.expectEqual(expected_reminder, has_reminder);
     }
+}
 
-    var final_state = try store.loadState(id);
+fn expectReminderFinalState(store: *store_mod.Store, id: []const u8, case: ReminderCase) !void {
+    var final_state = try store.loadState(std.testing.allocator, id);
     defer final_state.deinit();
     try std.testing.expect(final_state.value.etiquette_active);
     try std.testing.expect(final_state.value.etiquette_initialized);
     try std.testing.expectEqual(case.interval, final_state.value.etiquette_interval);
-    try std.testing.expectEqual(@as(u32, @intCast(case.calls)), final_state.value.etiquette_submissions);
+    try std.testing.expectEqual(
+        @as(u32, @intCast(case.calls)),
+        final_state.value.etiquette_submissions,
+    );
 }

@@ -2,7 +2,7 @@ const std = @import("std");
 
 pub const assets = @import("../render/assets.zig");
 pub const serve_options = @import("serve_options.zig");
-const serve_catalog = @import("serve_catalog.zig");
+pub const serve_catalog = @import("serve_catalog.zig");
 const serve_routes = @import("serve_routes.zig");
 
 pub const net = std.Io.net;
@@ -14,6 +14,7 @@ extern "c" fn close(fd: std.posix.fd_t) c_int;
 fn signalHandler(sig: std.posix.SIG) callconv(.c) void {
     _ = sig;
     const fd = listen_fd.load(.acquire);
+    std.debug.assert(fd >= -1);
     if (fd != -1) {
         _ = close(fd);
         listen_fd.store(-1, .release);
@@ -21,17 +22,20 @@ fn signalHandler(sig: std.posix.SIG) callconv(.c) void {
 }
 
 fn setListenFd(fd: std.posix.fd_t) void {
+    std.debug.assert(fd >= -1);
     listen_fd.store(fd, .release);
 }
 
 fn resetListenFd() void {
     const fd = listen_fd.swap(-1, .acq_rel);
+    std.debug.assert(listen_fd.load(.acquire) == -1);
     if (fd != -1) {
         _ = close(fd);
     }
 }
 
 fn installShutdownHandler() void {
+    std.debug.assert(@sizeOf(std.posix.Sigaction) > 0);
     const handler: std.posix.Sigaction = .{
         .handler = .{ .handler = signalHandler },
         .mask = std.posix.sigemptyset(),
@@ -48,6 +52,9 @@ pub fn run(
     stdout: *std.Io.Writer,
     stderr: *std.Io.Writer,
 ) !serve_options.ExitCode {
+    std.debug.assert(options.host.len > 0);
+    std.debug.assert(options.interval_seconds > 0);
+    std.debug.assert(options.directory.len > 0);
     const address = resolveAddress(options.host, options.port) catch |err| {
         try stderr.print("matcha serve: cannot resolve {s}: {s}\n", .{
             options.host,
@@ -68,21 +75,21 @@ pub fn run(
 
     var scanner = serve_catalog.Scanner.init(
         io,
-        allocator,
         options.directory,
         options.interval_seconds,
         serve_catalog.scan,
     );
     scanner.enableDiagnostics(stderr);
-    scanner.initialScan();
-    defer scanner.stop();
+    scanner.initialScan(allocator);
+    defer scanner.stop(allocator);
 
-    try scanner.start();
+    try scanner.start(allocator);
 
     setListenFd(server.socket.handle);
     installShutdownHandler();
 
     const bound_port = server.socket.address.getPort();
+    std.debug.assert(options.port == 0 or bound_port == options.port);
     try writeStartupReport(stdout, options, bound_port, &scanner);
     try stdout.flush();
 
@@ -104,13 +111,20 @@ pub fn run(
 }
 
 pub fn resolveAddress(host: []const u8, port: u16) !net.IpAddress {
+    std.debug.assert(host.len > 0);
     if (std.mem.eql(u8, host, "0.0.0.0")) {
-        return .{ .ip4 = net.Ip4Address.unspecified(port) };
+        const address: net.IpAddress = .{ .ip4 = net.Ip4Address.unspecified(port) };
+        std.debug.assert(address.getPort() == port);
+        return address;
     }
     if (std.mem.eql(u8, host, "127.0.0.1")) {
-        return .{ .ip4 = net.Ip4Address.loopback(port) };
+        const address: net.IpAddress = .{ .ip4 = net.Ip4Address.loopback(port) };
+        std.debug.assert(address.getPort() == port);
+        return address;
     }
-    return net.IpAddress.parseIp4(host, port);
+    const parsed = try net.IpAddress.parseIp4(host, port);
+    std.debug.assert(parsed.getPort() == port);
+    return parsed;
 }
 
 pub fn writeStartupReport(
@@ -119,6 +133,10 @@ pub fn writeStartupReport(
     bound_port: u16,
     scanner: *serve_catalog.Scanner,
 ) !void {
+    std.debug.assert(bound_port > 0);
+    std.debug.assert(scanner.root.len > 0);
+    std.debug.assert(options.host.len > 0);
+    std.debug.assert(options.interval_seconds > 0);
     var artifact_count: usize = 0;
     {
         var guard = scanner.snapshotLock();
@@ -149,7 +167,13 @@ pub fn writeStartupReport(
     );
 }
 
-pub fn handleConnection(allocator: std.mem.Allocator, io: std.Io, stream: net.Stream, scanner: *serve_catalog.Scanner) !void {
+pub fn handleConnection(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    stream: net.Stream,
+    scanner: *serve_catalog.Scanner,
+) !void {
+    std.debug.assert(scanner.root.len > 0);
     var read_buffer: [4096]u8 = undefined;
     var write_buffer: [8192]u8 = undefined;
     var stream_reader = stream.reader(io, &read_buffer);
@@ -160,12 +184,19 @@ pub fn handleConnection(allocator: std.mem.Allocator, io: std.Io, stream: net.St
     const request_line = try readRequestLine(reader, writer) orelse return;
     const trimmed = std.mem.trim(u8, request_line, " \t\r");
     const method_end = std.mem.indexOfScalar(u8, trimmed, ' ') orelse {
-        try writeStatus(writer, .bad_request, "text/plain; charset=utf-8", "malformed request line");
+        try writeStatus(
+            writer,
+            .bad_request,
+            "text/plain; charset=utf-8",
+            "malformed request line",
+        );
         try writer.flush();
         return;
     };
     const method = trimmed[0..method_end];
+    std.debug.assert(method_end <= trimmed.len);
     const rest = trimmed[method_end + 1 ..];
+    std.debug.assert(method_end + 1 <= trimmed.len);
     const path_end = std.mem.indexOfScalar(u8, rest, ' ') orelse rest.len;
     const path = rest[0..path_end];
 
@@ -175,27 +206,40 @@ pub fn handleConnection(allocator: std.mem.Allocator, io: std.Io, stream: net.St
 }
 
 fn readRequestLine(reader: *std.Io.Reader, writer: *std.Io.Writer) !?[]const u8 {
-    return reader.takeDelimiter('\n') catch |err| switch (err) {
+    const line = reader.takeDelimiter('\n') catch |err| switch (err) {
         error.StreamTooLong => {
-            try writeStatus(writer, .bad_request, "text/plain; charset=utf-8", "request line too long");
+            try writeStatus(
+                writer,
+                .bad_request,
+                "text/plain; charset=utf-8",
+                "request line too long",
+            );
             try writer.flush();
             return null;
         },
         else => return err,
     };
+    if (line) |value| std.debug.assert(value.len <= std.math.maxInt(u32));
+    return line;
 }
 
 fn drainRequestHeaders(reader: *std.Io.Reader, writer: *std.Io.Writer) !void {
     while (true) {
         const header = reader.takeDelimiter('\n') catch |err| switch (err) {
             error.StreamTooLong => {
-                try writeStatus(writer, .bad_request, "text/plain; charset=utf-8", "headers too large");
+                try writeStatus(
+                    writer,
+                    .bad_request,
+                    "text/plain; charset=utf-8",
+                    "headers too large",
+                );
                 try writer.flush();
                 return;
             },
             else => return err,
         } orelse return;
         const header_trimmed = std.mem.trim(u8, header, " \t\r");
+        std.debug.assert(header_trimmed.len <= header.len);
         if (header_trimmed.len == 0) return;
     }
 }
@@ -208,8 +252,15 @@ fn dispatchRequest(
     method: []const u8,
     path: []const u8,
 ) !void {
+    std.debug.assert(method.len > 0);
+    std.debug.assert(path.len > 0);
     if (!std.mem.eql(u8, method, "GET") and !std.mem.eql(u8, method, "HEAD")) {
-        try writeStatus(writer, .method_not_allowed, "text/plain; charset=utf-8", "method not allowed");
+        try writeStatus(
+            writer,
+            .method_not_allowed,
+            "text/plain; charset=utf-8",
+            "method not allowed",
+        );
         return;
     }
     if (std.mem.eql(u8, path, "/api/catalog")) {
@@ -236,22 +287,33 @@ fn writeCatalogResponse(
     writer: *std.Io.Writer,
     scanner: *serve_catalog.Scanner,
 ) !void {
+    std.debug.assert(scanner.root.len > 0);
     var guard = scanner.snapshotLock();
     defer guard.release();
 
     const catalog = guard.get() orelse {
-        try writeStatus(writer, .ok, "application/json; charset=utf-8", "{\"projects\":[],\"warnings\":[]}");
+        try writeStatus(
+            writer,
+            .ok,
+            "application/json; charset=utf-8",
+            "{\"projects\":[],\"warnings\":[]}",
+        );
         return;
     };
+    std.debug.assert(catalog.entries.len <= std.math.maxInt(u32));
 
     const json = serve_catalog.catalogJsonAlloc(allocator, catalog) catch {
         try writeStatus(writer, .not_found, "text/plain; charset=utf-8", "catalog unavailable");
         return;
     };
     defer allocator.free(json);
+    std.debug.assert(json.len > 0);
 
     try writer.print(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 200 OK\r\n" ++
+            "Content-Type: application/json; charset=utf-8\r\n" ++
+            "Content-Length: {d}\r\n" ++
+            "Connection: close\r\n\r\n",
         .{json.len},
     );
     try writer.writeAll(json);
@@ -263,64 +325,53 @@ const artifact_extra_headers: []const u8 =
     "X-Content-Type-Options: nosniff\r\n" ++
     "Cache-Control: no-cache, no-store, must-revalidate\r\n";
 
-fn writeArtifactResponse(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    writer: *std.Io.Writer,
-    scanner: *serve_catalog.Scanner,
-    request_path: []const u8,
-) !void {
-    const rel_path = serve_routes.parseArtifactRoute(allocator, request_path) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => {
-            try writeStatus(writer, .not_found, "text/plain; charset=utf-8", "not found");
-            return;
-        },
-    };
-    defer allocator.free(rel_path);
+const OpenArtifact = struct {
+    root_dir: std.Io.Dir,
+    file: std.Io.File,
+    size: u64,
+};
 
-    {
-        var guard = scanner.snapshotLock();
-        defer guard.release();
-        if (guard.get()) |catalog| {
-            if (catalog.findEntry(rel_path) == null) {
-                try writeStatus(writer, .not_found, "text/plain; charset=utf-8", "not found");
-                return;
-            }
-        } else {
-            try writeStatus(writer, .not_found, "text/plain; charset=utf-8", "not found");
-            return;
-        }
-    }
+fn artifactInCatalog(scanner: *serve_catalog.Scanner, rel_path: []const u8) bool {
+    std.debug.assert(rel_path.len > 0);
+    std.debug.assert(scanner.root.len > 0);
+    var guard = scanner.snapshotLock();
+    defer guard.release();
+    const catalog = guard.get() orelse return false;
+    std.debug.assert(catalog.entries.len <= std.math.maxInt(u32));
+    return catalog.findEntry(rel_path) != null;
+}
 
-    var root_dir = std.Io.Dir.openDirAbsolute(io, scanner.root, .{
+fn openArtifact(io: std.Io, root: []const u8, rel_path: []const u8) ?OpenArtifact {
+    std.debug.assert(root.len > 0);
+    std.debug.assert(rel_path.len > 0);
+    var root_dir = std.Io.Dir.openDirAbsolute(io, root, .{
         .follow_symlinks = false,
-    }) catch {
-        try writeStatus(writer, .not_found, "text/plain; charset=utf-8", "not found");
-        return;
-    };
-    defer root_dir.close(io);
-
+    }) catch return null;
     var file = root_dir.openFile(io, rel_path, .{
         .mode = .read_only,
         .allow_directory = false,
         .follow_symlinks = false,
     }) catch {
-        try writeStatus(writer, .not_found, "text/plain; charset=utf-8", "not found");
-        return;
+        root_dir.close(io);
+        return null;
     };
-    defer file.close(io);
-
     const stat = file.stat(io) catch {
-        try writeStatus(writer, .not_found, "text/plain; charset=utf-8", "not found");
-        return;
+        file.close(io);
+        root_dir.close(io);
+        return null;
     };
     if (stat.kind != .file) {
-        try writeStatus(writer, .not_found, "text/plain; charset=utf-8", "not found");
-        return;
+        file.close(io);
+        root_dir.close(io);
+        return null;
     }
-    const content_length: u64 = stat.size;
+    std.debug.assert(stat.kind == .file);
+    return .{ .root_dir = root_dir, .file = file, .size = stat.size };
+}
 
+fn writeArtifactHeader(writer: *std.Io.Writer, content_length: u64) !void {
+    std.debug.assert(artifact_extra_headers.len > 0);
+    std.debug.assert(content_length <= std.math.maxInt(u64));
     try writer.print(
         "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n" ++
             "Content-Length: {d}\r\n" ++
@@ -328,7 +379,10 @@ fn writeArtifactResponse(
             "Connection: close\r\n\r\n",
         .{ content_length, artifact_extra_headers },
     );
+}
 
+fn streamArtifact(io: std.Io, writer: *std.Io.Writer, file: *std.Io.File) !void {
+    std.debug.assert(artifact_stream_buffer_len > 0);
     var file_read_buffer: [artifact_stream_buffer_len]u8 = undefined;
     var file_reader = file.readerStreaming(io, &file_read_buffer);
     var read_buffer: [artifact_stream_buffer_len]u8 = undefined;
@@ -338,9 +392,48 @@ fn writeArtifactResponse(
         const got = reader.readSliceShort(&read_buffer) catch |err| switch (err) {
             error.ReadFailed => return err,
         };
+        std.debug.assert(got <= read_buffer.len);
         if (got == 0) break;
         try writer.writeAll(read_buffer[0..got]);
     }
+}
+
+fn writeArtifactResponse(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    writer: *std.Io.Writer,
+    scanner: *serve_catalog.Scanner,
+    request_path: []const u8,
+) !void {
+    std.debug.assert(request_path.len > 0);
+    std.debug.assert(scanner.root.len > 0);
+    const rel_path = serve_routes.parseArtifactRoute(
+        allocator,
+        request_path,
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            try writeStatus(writer, .not_found, "text/plain; charset=utf-8", "not found");
+            return;
+        },
+    };
+    defer allocator.free(rel_path);
+    std.debug.assert(rel_path.len > 0);
+
+    if (!artifactInCatalog(scanner, rel_path)) {
+        try writeStatus(writer, .not_found, "text/plain; charset=utf-8", "not found");
+        return;
+    }
+
+    var opened = openArtifact(io, scanner.root, rel_path) orelse {
+        try writeStatus(writer, .not_found, "text/plain; charset=utf-8", "not found");
+        return;
+    };
+    defer opened.root_dir.close(io);
+    defer opened.file.close(io);
+
+    try writeArtifactHeader(writer, opened.size);
+    try streamArtifact(io, writer, &opened.file);
 }
 
 const StatusCode = enum {
@@ -365,6 +458,8 @@ pub fn writeStatus(
     content_type: []const u8,
     body: []const u8,
 ) !void {
+    std.debug.assert(content_type.len > 0);
+    std.debug.assert(body.len <= std.math.maxInt(u32));
     try writer.print(
         "HTTP/1.1 {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
         .{ status.reason(), content_type, body.len },
@@ -374,11 +469,21 @@ pub fn writeStatus(
 
 pub fn writeIndexResponse(writer: *std.Io.Writer) !void {
     const js = assets.optionalServeJs() orelse {
-        try writeStatus(writer, .not_found, "text/plain; charset=utf-8", "serve assets unavailable");
+        try writeStatus(
+            writer,
+            .not_found,
+            "text/plain; charset=utf-8",
+            "serve assets unavailable",
+        );
         return;
     };
     const css = assets.optionalServeCss() orelse {
-        try writeStatus(writer, .not_found, "text/plain; charset=utf-8", "serve assets unavailable");
+        try writeStatus(
+            writer,
+            .not_found,
+            "text/plain; charset=utf-8",
+            "serve assets unavailable",
+        );
         return;
     };
 
@@ -397,9 +502,18 @@ pub fn writeIndexResponse(writer: *std.Io.Writer) !void {
 
     const total = head.len + css.contents.len + css_close.len +
         script_open.len + js.contents.len + script_close.len + tail.len;
+    std.debug.assert(css.contents.len <= std.math.maxInt(u32));
+    std.debug.assert(js.contents.len <= std.math.maxInt(u32));
+    std.debug.assert(total >= head.len);
+    std.debug.assert(total >= js.contents.len);
+    std.debug.assert(total >= css.contents.len);
 
     try writer.print(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {d}\r\nCache-Control: no-cache, no-store, must-revalidate\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 200 OK\r\n" ++
+            "Content-Type: text/html; charset=utf-8\r\n" ++
+            "Content-Length: {d}\r\n" ++
+            "Cache-Control: no-cache, no-store, must-revalidate\r\n" ++
+            "Connection: close\r\n\r\n",
         .{total},
     );
     try writer.writeAll(head);

@@ -25,7 +25,13 @@ fn testContext(objective: []const u8) PromptContext {
 test "renders all five prompt kinds with unlimited and bounded budget context" {
     const allocator = std.testing.allocator;
     const context = testContext("finish implementation");
-    const kinds = [_]PromptKind{ .initial, .continuation, .verifier, .objective_updated, .budget_limit };
+    const kinds = [_]PromptKind{
+        .initial,
+        .continuation,
+        .verifier,
+        .objective_updated,
+        .budget_limit,
+    };
     for (kinds) |kind| {
         const rendered = try renderPrompt(allocator, kind, context);
         defer allocator.free(rendered);
@@ -62,10 +68,18 @@ test "objective replacement is single pass and verifier findings are exact" {
     try std.testing.expect(std.mem.indexOf(u8, rendered, objective) != null);
 
     var context = testContext("objective");
-    context.last_verifier_feedback = "missing edge test\nexpected {{ token_budget }} to remain literal";
+    context.last_verifier_feedback = "missing edge test\nexpected {{ token_budget }} to " ++
+        "remain literal";
     const continuation = try renderContinuationPrompt(allocator, context);
     defer allocator.free(continuation);
-    try std.testing.expect(std.mem.indexOf(u8, continuation, "<verifier_rejection>\nmissing edge test\nexpected {{ token_budget }} to remain literal\n</verifier_rejection>") != null);
+    try std.testing.expect(
+        std.mem.indexOf(
+            u8,
+            continuation,
+            "<verifier_rejection>\nmissing edge test\nexpected {{ token_budget }} to remain " ++
+                "literal\n</verifier_rejection>",
+        ) != null,
+    );
 }
 
 test "etiquette text is appended literally after the rendered prompt" {
@@ -74,13 +88,16 @@ test "etiquette text is appended literally after the rendered prompt" {
     const plain = try renderInitialPrompt(allocator, context);
     defer allocator.free(plain);
 
-    const etiquette_text = "Follow all project etiquette below throughout this session.\n\n## 10-build.md\n\nRules with {{ objective }} stay literal.\n";
+    const etiquette_text = "Follow all project etiquette below throughout this session.\n\n## " ++
+        "10-build.md\n\nRules with {{ objective }} stay literal.\n";
     context.etiquette = etiquette_text;
     const appended = try renderInitialPrompt(allocator, context);
     defer allocator.free(appended);
     try std.testing.expect(std.mem.startsWith(u8, appended, plain));
     try std.testing.expectEqualStrings(etiquette_text, appended[plain.len + 1 ..]);
-    try std.testing.expect(std.mem.indexOf(u8, appended, "keep {{objective}} and {{etiquette}} verbatim") != null);
+    try std.testing.expect(
+        std.mem.indexOf(u8, appended, "keep {{objective}} and {{etiquette}} verbatim") != null,
+    );
 
     context.etiquette = "";
     const empty_appended = try renderInitialPrompt(allocator, context);
@@ -92,8 +109,14 @@ test "renderer rejects unknown and unterminated placeholders" {
     var segments: [max_template_segments][]const u8 = undefined;
     var count: usize = 0;
     var length: usize = 0;
-    try std.testing.expectError(error.UnknownPlaceholder, collectTemplateSegments("{{ unknown }}", &.{}, &segments, &count, &length));
+    try std.testing.expectError(
+        error.UnknownPlaceholder,
+        collectTemplateSegments("{{ unknown }}", &.{}, &segments, &count, &length),
+    );
     count = 0;
     length = 0;
-    try std.testing.expectError(error.UnterminatedPlaceholder, collectTemplateSegments("{{ broken", &.{}, &segments, &count, &length));
+    try std.testing.expectError(
+        error.UnterminatedPlaceholder,
+        collectTemplateSegments("{{ broken", &.{}, &segments, &count, &length),
+    );
 }

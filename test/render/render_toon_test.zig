@@ -144,7 +144,10 @@ test "encodes simple and nested objects and inline primitive arrays" {
         output,
     );
 
-    try std.testing.expectError(RenderError.NotAnObject, renderPlanToon(allocator, .{ .integer = 1 }));
+    try std.testing.expectError(
+        RenderError.NotAnObject,
+        renderPlanToon(allocator, .{ .integer = 1 }),
+    );
 }
 
 test "encodes tabular arrays and nested field groups" {
@@ -270,7 +273,10 @@ test "encodes list items and object list items with §10 first-field rules" {
 
     const tabular_first = try renderJson(
         allocator,
-        "{\"items\":[{\"users\":[{\"id\":1,\"name\":\"A\"},{\"id\":2,\"name\":\"B\"}],\"note\":\"n\"}]}",
+        "{\"items\":[{\"users\":[" ++
+            "{\"id\":1,\"name\":\"A\"}," ++
+            "{\"id\":2,\"name\":\"B\"}]," ++
+            "\"note\":\"n\"}]}",
     );
     defer allocator.free(tabular_first);
     try std.testing.expectEqualStrings(
@@ -284,7 +290,9 @@ test "encodes list items and object list items with §10 first-field rules" {
 
     const keyed_first = try renderJson(
         allocator,
-        "{\"items\":[{\"servers\":{\"a\":{\"host\":\"h\",\"port\":1},\"b\":{\"host\":\"i\",\"port\":2}},\"note\":\"n\"},{\"other\":1}]}",
+        "{\"items\":[{\"servers\":{\"a\":{\"host\":\"h\",\"port\":1}," ++
+            "\"b\":{\"host\":\"i\",\"port\":2}},\"note\":\"n\"}," ++
+            "{\"other\":1}]}",
     );
     defer allocator.free(keyed_first);
     try std.testing.expectEqualStrings(

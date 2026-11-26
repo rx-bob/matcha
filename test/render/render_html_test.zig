@@ -18,7 +18,11 @@ test "plan HTML render emits required markers and title" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const output_path = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/plan.html", .{tmp.sub_path});
+    const output_path = try std.fmt.allocPrint(
+        allocator,
+        ".zig-cache/tmp/{s}/plan.html",
+        .{tmp.sub_path},
+    );
     defer allocator.free(output_path);
 
     try writePlanHtml(
@@ -28,28 +32,33 @@ test "plan HTML render emits required markers and title" {
         "{\"title\":\"Plan Fixture\",\"extra_field\":\"kept\"}",
     );
 
-    var file = try tmp.dir.openFile(std.testing.io, "plan.html", .{});
-    defer file.close(std.testing.io);
-
-    const html = try file.readToEndAlloc(std.testing.io, allocator, 2 * 1024 * 1024);
+    const html = try std.Io.Dir.cwd().readFileAlloc(
+        std.testing.io,
+        output_path,
+        allocator,
+        .limited(2 * 1024 * 1024),
+    );
     defer allocator.free(html);
 
     try std.testing.expect(std.mem.indexOf(u8, html, "<title>Plan Fixture</title>") != null);
-    try std.testing.expect(std.mem.indexOf(u8, html, "<html lang=\"en\" data-design=\"uji\" data-theme=\"light\">") != null);
+    try expectContains(html, "<html lang=\"en\" data-design=\"uji\" data-theme=\"light\">");
     try std.testing.expect(std.mem.indexOf(u8, html, "<div id=\"plan-root\"></div>") != null);
     try std.testing.expect(std.mem.indexOf(u8, html, "id=\"plan-data\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, html, "window.PLAN_DATA") != null);
     try std.testing.expect(std.mem.indexOf(u8, html, "id=\"dynamic-favicon\"") != null);
     inline for (.{ "coral", "chonk", "eva-01", "uji" }) |design| {
-        try std.testing.expect(std.mem.indexOf(u8, html, "data-favicon-" ++ design ++ "=\"data:image/png;base64,") != null);
+        try expectContains(html, "data-favicon-" ++ design ++ "=\"data:image/png;base64,");
     }
     try std.testing.expect(std.mem.indexOf(u8, html, "matcha-plan-design") != null);
     try std.testing.expect(std.mem.indexOf(u8, html, "matcha-eva-theme") != null);
     try std.testing.expect(std.mem.indexOf(u8, html, "\"extra_field\":\"kept\"") != null);
 
     try std.testing.expect(std.mem.indexOf(u8, html, "matcha-plan-theme") == null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "var themes = new Set([") == null);
     for (assets.themes) |theme| {
-        try std.testing.expect(std.mem.indexOf(u8, html, theme.name) == null);
+        const theme_path = try std.fmt.allocPrint(allocator, "themes/{s}.css", .{theme.name});
+        defer allocator.free(theme_path);
+        try std.testing.expect(std.mem.indexOf(u8, html, theme_path) == null);
     }
 
     const plan_data_pos = std.mem.indexOf(u8, html, "id=\"plan-data\"").?;
@@ -64,7 +73,11 @@ test "plan HTML renderer escapes script-like JSON" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const output_path = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/plan.html", .{tmp.sub_path});
+    const output_path = try std.fmt.allocPrint(
+        allocator,
+        ".zig-cache/tmp/{s}/plan.html",
+        .{tmp.sub_path},
+    );
     defer allocator.free(output_path);
 
     try writePlanHtml(
@@ -74,13 +87,15 @@ test "plan HTML renderer escapes script-like JSON" {
         "{\"title\":\"</script><script>alert(1)</script>\"}",
     );
 
-    var file = try tmp.dir.openFile(std.testing.io, "plan.html", .{});
-    defer file.close(std.testing.io);
-
-    const html = try file.readToEndAlloc(std.testing.io, allocator, 2 * 1024 * 1024);
+    const html = try std.Io.Dir.cwd().readFileAlloc(
+        std.testing.io,
+        output_path,
+        allocator,
+        .limited(2 * 1024 * 1024),
+    );
     defer allocator.free(html);
 
-    try std.testing.expect(std.mem.indexOf(u8, html, "\\u003c/script\\u003e\\u003cscript\\u003ealert(1)\\u003c/script\\u003e") != null);
+    try expectContains(html, "\\u003c/script>\\u003cscript>alert(1)\\u003c/script>");
     try std.testing.expect(std.mem.indexOf(u8, html, "<script>alert(1)</script>") == null);
 }
 
@@ -90,7 +105,11 @@ test "map HTML render emits required markers and title" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const output_path = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/map.html", .{tmp.sub_path});
+    const output_path = try std.fmt.allocPrint(
+        allocator,
+        ".zig-cache/tmp/{s}/map.html",
+        .{tmp.sub_path},
+    );
     defer allocator.free(output_path);
 
     try writeMapHtml(
@@ -100,10 +119,12 @@ test "map HTML render emits required markers and title" {
         "{\"title\":\"Map Fixture\",\"kind\":\"class\",\"elements\":[]}",
     );
 
-    var file = try tmp.dir.openFile(std.testing.io, "map.html", .{});
-    defer file.close(std.testing.io);
-
-    const html = try file.readToEndAlloc(std.testing.io, allocator, 1024 * 1024);
+    const html = try std.Io.Dir.cwd().readFileAlloc(
+        std.testing.io,
+        output_path,
+        allocator,
+        .limited(1024 * 1024),
+    );
     defer allocator.free(html);
 
     try std.testing.expect(std.mem.indexOf(u8, html, "<title>Map Fixture</title>") != null);
@@ -120,7 +141,11 @@ test "map HTML renderer escapes script-like JSON" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const output_path = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/map.html", .{tmp.sub_path});
+    const output_path = try std.fmt.allocPrint(
+        allocator,
+        ".zig-cache/tmp/{s}/map.html",
+        .{tmp.sub_path},
+    );
     defer allocator.free(output_path);
 
     try writeMapHtml(
@@ -130,13 +155,15 @@ test "map HTML renderer escapes script-like JSON" {
         "{\"title\":\"</script><script>alert(1)</script>\",\"kind\":\"class\"}",
     );
 
-    var file = try tmp.dir.openFile(std.testing.io, "map.html", .{});
-    defer file.close(std.testing.io);
-
-    const html = try file.readToEndAlloc(std.testing.io, allocator, 1024 * 1024);
+    const html = try std.Io.Dir.cwd().readFileAlloc(
+        std.testing.io,
+        output_path,
+        allocator,
+        .limited(1024 * 1024),
+    );
     defer allocator.free(html);
 
-    try std.testing.expect(std.mem.indexOf(u8, html, "\\u003c/script\\u003e\\u003cscript\\u003ealert(1)\\u003c/script\\u003e") != null);
+    try expectContains(html, "\\u003c/script>\\u003cscript>alert(1)\\u003c/script>");
     try std.testing.expect(std.mem.indexOf(u8, html, "<script>alert(1)</script>") == null);
 }
 
@@ -146,7 +173,11 @@ test "map renderer supports optional map assets" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const output_path = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/map.html", .{tmp.sub_path});
+    const output_path = try std.fmt.allocPrint(
+        allocator,
+        ".zig-cache/tmp/{s}/map.html",
+        .{tmp.sub_path},
+    );
     defer allocator.free(output_path);
 
     const css_fixture = assets.TextAsset{
@@ -167,14 +198,16 @@ test "map renderer supports optional map assets" {
         &js_fixture,
     );
 
-    var file = try tmp.dir.openFile(std.testing.io, "map.html", .{});
-    defer file.close(std.testing.io);
-
-    const with_fixture = try file.readToEndAlloc(std.testing.io, allocator, 1024 * 1024);
+    const with_fixture = try std.Io.Dir.cwd().readFileAlloc(
+        std.testing.io,
+        output_path,
+        allocator,
+        .limited(1024 * 1024),
+    );
     defer allocator.free(with_fixture);
 
-    try std.testing.expect(std.mem.indexOf(u8, with_fixture, "window.__MATCHA_MAP_FIXTURE__ = true;") != null);
-    try std.testing.expect(std.mem.indexOf(u8, with_fixture, ".fixture-map-style { color: red; }") != null);
+    try expectContains(with_fixture, "window.__MATCHA_MAP_FIXTURE__ = true;");
+    try expectContains(with_fixture, ".fixture-map-style { color: red; }");
 
     try writeMapHtmlWithAssets(
         std.testing.io,
@@ -185,12 +218,24 @@ test "map renderer supports optional map assets" {
         null,
     );
 
-    file = try tmp.dir.openFile(std.testing.io, "map.html", .{});
-    const without_fixture = try file.readToEndAlloc(std.testing.io, allocator, 1024 * 1024);
+    const without_fixture = try std.Io.Dir.cwd().readFileAlloc(
+        std.testing.io,
+        output_path,
+        allocator,
+        .limited(1024 * 1024),
+    );
     defer allocator.free(without_fixture);
 
-    try std.testing.expect(std.mem.indexOf(u8, without_fixture, ".fixture-map-style { color: red; }") == null);
-    try std.testing.expect(std.mem.indexOf(u8, without_fixture, "window.__MATCHA_MAP_FIXTURE__ = true;") == null);
-    try std.testing.expect(std.mem.indexOf(u8, without_fixture, ".map-viewport.svelte-o9f9lq") == null);
+    try expectMissing(without_fixture, ".fixture-map-style { color: red; }");
+    try expectMissing(without_fixture, "window.__MATCHA_MAP_FIXTURE__ = true;");
+    try expectMissing(without_fixture, ".map-viewport.svelte-o9f9lq");
     try std.testing.expect(std.mem.indexOf(u8, without_fixture, "window.__svelte") == null);
+}
+
+fn expectContains(haystack: []const u8, needle: []const u8) !void {
+    try std.testing.expect(std.mem.indexOf(u8, haystack, needle) != null);
+}
+
+fn expectMissing(haystack: []const u8, needle: []const u8) !void {
+    try std.testing.expect(std.mem.indexOf(u8, haystack, needle) == null);
 }
