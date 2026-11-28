@@ -66,6 +66,11 @@ pub const loop_continuation: TextAsset = .{
     .contents = @embedFile("../../prompts/loop_continuation.md"),
 };
 
+pub const loop_fresh: TextAsset = .{
+    .name = "loop_fresh.md",
+    .contents = @embedFile("../../prompts/loop_fresh.md"),
+};
+
 pub const loop_verifier: TextAsset = .{
     .name = "loop_verifier.md",
     .contents = @embedFile("../../prompts/loop_verifier.md"),
@@ -93,6 +98,7 @@ pub const required_assets = [_]TextAsset{
     llm_uml_output_format,
     loop_initial,
     loop_continuation,
+    loop_fresh,
     loop_verifier,
     loop_objective_updated,
     loop_budget_limit,

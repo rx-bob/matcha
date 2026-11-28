@@ -6,6 +6,7 @@ const llm_output_format = subject.llm_output_format;
 const llm_uml_output_format = subject.llm_uml_output_format;
 const loop_budget_limit = subject.loop_budget_limit;
 const loop_continuation = subject.loop_continuation;
+const loop_fresh = subject.loop_fresh;
 const loop_initial = subject.loop_initial;
 const loop_objective_updated = subject.loop_objective_updated;
 const loop_verifier = subject.loop_verifier;
@@ -87,6 +88,7 @@ test "embedded loop prompts are non-empty, registered, and contain required guar
     const prompts = [_]TextAsset{
         loop_initial,
         loop_continuation,
+        loop_fresh,
         loop_verifier,
         loop_objective_updated,
         loop_budget_limit,
@@ -102,6 +104,12 @@ test "embedded loop prompts are non-empty, registered, and contain required guar
     try expectContains(loop_continuation.contents, "{{ verifier_section }}");
     try expectContains(loop_continuation.contents, "<verifier_rejection>");
     try expectContains(loop_continuation.contents, "{{ blocked_strikes }}/50");
+    try expectContains(loop_fresh.contents, "<loop_objective>");
+    try expectContains(loop_fresh.contents, "{{ budget_section }}");
+    try expectContains(loop_fresh.contents, "{{ verifier_section }}");
+    try expectContains(loop_fresh.contents, "{{ timeout_section }}");
+    try expectContains(loop_fresh.contents, "{{ blocked_strikes }}/50");
+    try expectContains(loop_fresh.contents, "matcha loop update");
     try expectContains(loop_initial.contents, "matcha loop update");
     try expectContains(loop_continuation.contents, "matcha loop update");
     try expectContains(loop_verifier.contents, "matcha loop verify --pass");

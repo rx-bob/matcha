@@ -17,7 +17,14 @@ pub const PromptContext = struct {
     etiquette: ?[]const u8 = null,
 };
 
-pub const PromptKind = enum { initial, continuation, verifier, objective_updated, budget_limit };
+pub const PromptKind = enum {
+    initial,
+    continuation,
+    fresh,
+    verifier,
+    objective_updated,
+    budget_limit,
+};
 
 pub const RenderError = std.mem.Allocator.Error || std.Io.Writer.Error || error{
     UnknownPlaceholder,
@@ -66,7 +73,7 @@ const PromptBuffers = struct {
 fn buildReplacements(
     context: PromptContext,
     buffers: *PromptBuffers,
-    replacements: *[16]Replacement,
+    replacements: *[17]Replacement,
 ) RenderError!usize {
     std.debug.assert(context.loop_id.len > 0);
     var count: usize = 0;
@@ -74,7 +81,7 @@ fn buildReplacements(
     count = try buildLimitReplacements(context, buffers, replacements, count);
     const total = try buildSectionReplacements(context, replacements, count);
     std.debug.assert(total <= replacements.len);
-    std.debug.assert(total >= 14);
+    std.debug.assert(total >= 17);
     for (replacements[0..total]) |item| {
         std.debug.assert(item.key.len > 0);
     }
@@ -87,7 +94,7 @@ fn buildReplacements(
 fn buildBasicReplacements(
     context: PromptContext,
     buffers: *PromptBuffers,
-    replacements: *[16]Replacement,
+    replacements: *[17]Replacement,
     start: usize,
 ) RenderError!usize {
     std.debug.assert(start + 6 <= replacements.len);
@@ -120,7 +127,7 @@ fn buildBasicReplacements(
 fn buildLimitReplacements(
     context: PromptContext,
     buffers: *PromptBuffers,
-    replacements: *[16]Replacement,
+    replacements: *[17]Replacement,
     start: usize,
 ) RenderError!usize {
     std.debug.assert(start + 4 <= replacements.len);
@@ -173,10 +180,10 @@ fn buildLimitReplacements(
 
 fn buildSectionReplacements(
     context: PromptContext,
-    replacements: *[16]Replacement,
+    replacements: *[17]Replacement,
     start: usize,
 ) RenderError!usize {
-    std.debug.assert(start + 6 <= replacements.len);
+    std.debug.assert(start + 7 <= replacements.len);
     var count = start;
     replacements[count] = .value("last_blocker_summary", context.last_blocker_summary orelse "");
     count += 1;
@@ -216,6 +223,9 @@ fn buildSectionReplacements(
             "\n",
         );
     std.debug.assert(count == start + 5);
+    count += 1;
+    replacements[count] = .value("timeout_section", "");
+    std.debug.assert(count == start + 6);
     return count + 1;
 }
 
@@ -227,13 +237,14 @@ pub fn renderPrompt(
     const template = switch (kind) {
         .initial => assets.loop_initial.contents,
         .continuation => assets.loop_continuation.contents,
+        .fresh => assets.loop_fresh.contents,
         .verifier => assets.loop_verifier.contents,
         .objective_updated => assets.loop_objective_updated.contents,
         .budget_limit => assets.loop_budget_limit.contents,
     };
     std.debug.assert(template.len > 0);
     var buffers: PromptBuffers = .{};
-    var replacements: [16]Replacement = undefined;
+    var replacements: [17]Replacement = undefined;
     const count = try buildReplacements(context, &buffers, &replacements);
     std.debug.assert(count <= replacements.len);
     const active_replacements = replacements[0..count];
@@ -284,6 +295,14 @@ pub fn renderContinuationPrompt(
 ) RenderError![]u8 {
     std.debug.assert(context.loop_id.len > 0);
     return renderPrompt(allocator, .continuation, context);
+}
+
+pub fn renderFreshPrompt(
+    allocator: std.mem.Allocator,
+    context: PromptContext,
+) RenderError![]u8 {
+    std.debug.assert(context.loop_id.len > 0);
+    return renderPrompt(allocator, .fresh, context);
 }
 
 pub fn renderVerifierPrompt(

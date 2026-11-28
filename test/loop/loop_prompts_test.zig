@@ -5,6 +5,7 @@ const PromptKind = subject.PromptKind;
 const collectTemplateSegments = subject.collectTemplateSegments;
 const max_template_segments = subject.max_template_segments;
 const renderContinuationPrompt = subject.renderContinuationPrompt;
+const renderFreshPrompt = subject.renderFreshPrompt;
 const renderInitialPrompt = subject.renderInitialPrompt;
 const renderPrompt = subject.renderPrompt;
 
@@ -22,12 +23,13 @@ fn testContext(objective: []const u8) PromptContext {
     };
 }
 
-test "renders all five prompt kinds with unlimited and bounded budget context" {
+test "renders all six prompt kinds with unlimited and bounded budget context" {
     const allocator = std.testing.allocator;
     const context = testContext("finish implementation");
     const kinds = [_]PromptKind{
         .initial,
         .continuation,
+        .fresh,
         .verifier,
         .objective_updated,
         .budget_limit,
@@ -119,4 +121,92 @@ test "renderer rejects unknown and unterminated placeholders" {
         error.UnterminatedPlaceholder,
         collectTemplateSegments("{{ broken", &.{}, &segments, &count, &length),
     );
+}
+
+test "fresh prompt renders objective, budget, and verifier rejection without history" {
+    const allocator = std.testing.allocator;
+    var context = testContext("finish the fresh work");
+    context.worker_completion_summary = "prior assistant summary that must not appear";
+
+    const plain = try renderFreshPrompt(allocator, context);
+    defer allocator.free(plain);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "<loop_objective>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "</loop_objective>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "finish the fresh work") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "Limits: Unlimited") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "<verifier_rejection>\n") == null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "prior assistant summary") == null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "{{") == null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "turns.jsonl") == null);
+    try std.testing.expect(
+        std.mem.indexOf(u8, plain, "brand-new session with no prior chat history") != null,
+    );
+    try std.testing.expect(std.mem.indexOf(u8, plain, "matcha loop show") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "80 words") != null);
+
+    context.last_verifier_feedback = "missing timeout guard";
+    const rejected = try renderFreshPrompt(allocator, context);
+    defer allocator.free(rejected);
+    try std.testing.expect(
+        std.mem.indexOf(
+            u8,
+            rejected,
+            "<verifier_rejection>\nmissing timeout guard\n</verifier_rejection>",
+        ) != null,
+    );
+
+    var bounded_context = testContext("bounded work");
+    bounded_context.token_budget = 5000;
+    bounded_context.max_turns = 12;
+    bounded_context.timeout_seconds = 600;
+    const bounded = try renderFreshPrompt(allocator, bounded_context);
+    defer allocator.free(bounded);
+    try std.testing.expect(std.mem.indexOf(u8, bounded, "Token budget: 5000") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bounded, "Turn limit: 12") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bounded, "Timeout: 600 seconds") != null);
+}
+
+test "fresh prompt omits blocker and timeout notices when unused" {
+    const allocator = std.testing.allocator;
+    var context = testContext("objective");
+    const rendered = try renderFreshPrompt(allocator, context);
+    defer allocator.free(rendered);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "Last blocker report:") == null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "{{ timeout_section }}") == null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "timed out") == null);
+
+    context.last_blocker_summary = "network unavailable";
+    const blocked = try renderFreshPrompt(allocator, context);
+    defer allocator.free(blocked);
+    try std.testing.expect(
+        std.mem.indexOf(u8, blocked, "Last blocker report:\nnetwork unavailable\n") != null,
+    );
+}
+
+test "fresh prompt appends etiquette text identically to initial" {
+    const allocator = std.testing.allocator;
+    var context = testContext("keep etiquette");
+    const plain_fresh = try renderFreshPrompt(allocator, context);
+    defer allocator.free(plain_fresh);
+
+    const etiquette_text = "Follow all project etiquette below throughout this session.\n\n## " ++
+        "10-build.md\n\nRules with {{ objective }} stay literal.\n";
+    context.etiquette = etiquette_text;
+    const fresh_with_etiquette = try renderFreshPrompt(allocator, context);
+    defer allocator.free(fresh_with_etiquette);
+    try std.testing.expect(std.mem.startsWith(u8, fresh_with_etiquette, plain_fresh));
+    try std.testing.expectEqualStrings(
+        etiquette_text,
+        fresh_with_etiquette[plain_fresh.len + 1 ..],
+    );
+    try std.testing.expect(std.mem.endsWith(u8, fresh_with_etiquette, etiquette_text));
+
+    const initial_with_etiquette = try renderInitialPrompt(allocator, context);
+    defer allocator.free(initial_with_etiquette);
+    try std.testing.expect(std.mem.endsWith(u8, initial_with_etiquette, etiquette_text));
+
+    context.etiquette = "";
+    const empty_etiquette = try renderFreshPrompt(allocator, context);
+    defer allocator.free(empty_etiquette);
+    try std.testing.expectEqualStrings(plain_fresh, empty_etiquette);
 }
