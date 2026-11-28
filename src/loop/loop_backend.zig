@@ -27,6 +27,7 @@ pub const TurnRequest = struct {
     diagnostics: ?*std.Io.Writer = null,
     log_pair: ?*loop_log.Pair = null,
     log_context: loop_log.Pair.Context = .{},
+    timeout_ms: ?u64 = null,
 };
 
 pub const TurnExecutionResult = struct {
@@ -37,6 +38,7 @@ pub const TurnExecutionResult = struct {
     last_assistant_text: ?[]u8,
     stderr_tail: []u8,
     was_interrupted: bool,
+    timed_out: bool = false,
 
     pub fn deinit(self: *TurnExecutionResult) void {
         std.debug.assert(self.stderr_tail.len <= stderr_tail_capacity);
@@ -199,16 +201,90 @@ fn spawnCandidate(request: TurnRequest, argv: []const []const u8) !std.process.C
         .stdin = .pipe,
         .stdout = .pipe,
         .stderr = .pipe,
+        .pgid = 0,
     });
 }
 
 pub const stderr_tail_capacity = 8 * 1024;
+pub const watchdog_grace_ns: u64 = 2 * std.time.ns_per_s;
 extern "c" fn kill(pid: std.posix.pid_t, signal_number: c_int) c_int;
+
+fn signalGroup(id: std.process.Child.Id, signal: std.posix.SIG) void {
+    std.debug.assert(id > 0);
+    const group: c_int = -@as(c_int, @intCast(id));
+    std.debug.assert(group < 0);
+    _ = kill(group, @intCast(@backingInt(signal)));
+}
 
 fn stopChild(id: std.process.Child.Id) void {
     std.debug.assert(id > 0);
-    _ = kill(@intCast(id), @intCast(@backingInt(std.posix.SIG.KILL)));
+    signalGroup(id, .KILL);
 }
+
+fn terminateChild(id: std.process.Child.Id) void {
+    std.debug.assert(id > 0);
+    signalGroup(id, .TERM);
+}
+
+const TurnWatchdog = struct {
+    io: std.Io,
+    child_id: std.process.Child.Id,
+    timeout_ns: u64,
+    wake: std.Io.Event = .unset,
+    reaped: std.atomic.Value(bool) = .init(false),
+    timed_out: bool = false,
+    thread: ?std.Thread = null,
+
+    fn init(io: std.Io, child_id: std.process.Child.Id, timeout_ms: ?u64) TurnWatchdog {
+        std.debug.assert(child_id > 0);
+        const timeout_ns = if (timeout_ms) |value| value *| std.time.ns_per_ms else 0;
+        return .{ .io = io, .child_id = child_id, .timeout_ns = timeout_ns };
+    }
+
+    fn start(self: *TurnWatchdog) !void {
+        std.debug.assert(self.thread == null);
+        std.debug.assert(self.child_id > 0);
+        if (self.timeout_ns == 0) return;
+        self.thread = try std.Thread.spawn(.{}, TurnWatchdog.run, .{self});
+        std.debug.assert(self.thread != null);
+    }
+
+    fn finish(self: *TurnWatchdog) bool {
+        std.debug.assert(self.child_id > 0);
+        self.reaped.store(true, .release);
+        self.wake.set(self.io);
+        if (self.thread) |thread| thread.join();
+        self.thread = null;
+        return self.timed_out;
+    }
+
+    fn run(self: *TurnWatchdog) void {
+        std.debug.assert(self.timeout_ns > 0);
+        std.debug.assert(self.child_id > 0);
+        if (self.awaitWake(self.timeout_ns)) return;
+        if (self.canceled()) return;
+        self.timed_out = true;
+        terminateChild(self.child_id);
+        if (self.awaitWake(watchdog_grace_ns)) return;
+        if (self.canceled()) return;
+        stopChild(self.child_id);
+    }
+
+    fn canceled(self: *TurnWatchdog) bool {
+        std.debug.assert(self.child_id > 0);
+        return self.wake.isSet() or self.reaped.load(.acquire);
+    }
+
+    fn awaitWake(self: *TurnWatchdog, timeout_ns: u64) bool {
+        std.debug.assert(timeout_ns > 0);
+        std.debug.assert(self.child_id > 0);
+        self.wake.waitTimeout(self.io, .{ .duration = .{
+            .raw = .{ .nanoseconds = @intCast(timeout_ns) },
+            .clock = .awake,
+        } }) catch return false;
+        return true;
+    }
+};
 
 fn spawnWithDiagnostics(request: TurnRequest) anyerror!std.process.Child {
     std.debug.assert(request.argv.len > 0);
@@ -248,6 +324,10 @@ pub fn executeTurn(request: TurnRequest) anyerror!TurnExecutionResult {
     std.debug.assert(child_id > 0);
     if (request.on_child_id) |callback| callback(request.child_context, child_id);
     defer if (request.on_child_id) |callback| callback(request.child_context, null);
+
+    var watchdog = TurnWatchdog.init(request.io, child_id, request.timeout_ms);
+    defer _ = watchdog.finish();
+    try watchdog.start();
 
     const stdin_file = child.stdin orelse return error.MissingChildStdin;
     const stdout_file = child.stdout orelse return error.MissingChildStdout;
@@ -297,11 +377,12 @@ pub fn executeTurn(request: TurnRequest) anyerror!TurnExecutionResult {
     child.stdin = null;
     child.stderr = null;
     const term = try child.wait(request.io);
+    const timed_out = watchdog.finish();
 
     try stream_result;
     if (callback_state.callback_error) |err| return err;
     if (stderr_drain.log_error) |err| return err;
-    return completeTurn(request, term, accumulator, &stderr_drain, stdin_write);
+    return completeTurn(request, term, accumulator, &stderr_drain, stdin_write, timed_out);
 }
 
 fn completeTurn(
@@ -310,15 +391,16 @@ fn completeTurn(
     accumulator: stream.TurnAccumulator,
     stderr_drain: *const StderrDrain,
     stdin_write: StdinWrite,
+    timed_out: bool,
 ) !TurnExecutionResult {
     std.debug.assert(request.argv.len > 0);
     std.debug.assert(request.loop_id.len > 0);
-    if (stdin_write.write_error) return error.ChildStdinWriteFailed;
+    if (stdin_write.write_error and !timed_out) return error.ChildStdinWriteFailed;
     if (stderr_drain.read_error) return error.ChildStderrReadFailed;
     const stderr_tail = try stderr_drain.toOwnedSlice(request.allocator);
     errdefer request.allocator.free(stderr_tail);
     std.debug.assert(stderr_tail.len <= stderr_tail_capacity);
-    return buildTurnResult(request.allocator, term, accumulator, stderr_tail);
+    return buildTurnResult(request.allocator, term, accumulator, stderr_tail, timed_out);
 }
 
 fn buildTurnResult(
@@ -326,6 +408,7 @@ fn buildTurnResult(
     term: std.process.Child.Term,
     accumulator: stream.TurnAccumulator,
     stderr_tail: []u8,
+    timed_out: bool,
 ) !TurnExecutionResult {
     const session_id = if (accumulator.session_id) |value| try allocator.dupe(u8, value) else null;
     errdefer if (session_id) |value| allocator.free(value);
@@ -339,17 +422,21 @@ fn buildTurnResult(
     std.debug.assert(last_assistant_text == null or accumulator.last_assistant_message != null);
     std.debug.assert(last_assistant_text == null or
         last_assistant_text.?.len == accumulator.last_assistant_message.?.len);
+    const was_interrupted = term != .exited and !timed_out;
+    const exit_code: i32 = if (timed_out) -1 else switch (term) {
+        .exited => |code| code,
+        else => -1,
+    };
+    std.debug.assert(!timed_out or exit_code == -1);
     return .{
         .allocator = allocator,
-        .exit_code = switch (term) {
-            .exited => |code| code,
-            else => -1,
-        },
+        .exit_code = exit_code,
         .session_id = session_id,
         .tokens_used = accumulator.tokens_used,
         .last_assistant_text = last_assistant_text,
         .stderr_tail = stderr_tail,
-        .was_interrupted = term != .exited,
+        .was_interrupted = was_interrupted,
+        .timed_out = timed_out,
     };
 }
 

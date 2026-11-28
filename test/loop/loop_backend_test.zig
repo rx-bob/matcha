@@ -6,6 +6,7 @@ const BackendOptions = subject.BackendOptions;
 const PreflightRequest = subject.PreflightRequest;
 const RealBackendRunner = subject.RealBackendRunner;
 const TurnRequest = subject.TurnRequest;
+const TurnExecutionResult = subject.TurnExecutionResult;
 const buildArgv = subject.buildArgv;
 const buildChildEnvironmentWithBinaryDir = subject.buildChildEnvironmentWithBinaryDir;
 const buildChildEnvironmentWithSettings = subject.buildChildEnvironmentWithSettings;
@@ -16,6 +17,7 @@ const options = subject.options;
 const stderr_tail_capacity = subject.stderr_tail_capacity;
 const stream = subject.stream;
 const validatePolicy = subject.validatePolicy;
+const watchdog_grace_ns = subject.watchdog_grace_ns;
 
 test "Codex argv orders sandbox flags before resume and forwards options" {
     const allocator = std.testing.allocator;
@@ -1075,4 +1077,424 @@ pub const RunnerCallbackCapture = struct {
 pub fn expectArgv(actual: *const Argv, expected: []const []const u8) !void {
     try std.testing.expectEqual(expected.len, actual.items.len);
     for (expected, actual.items) |want, got| try std.testing.expectEqualStrings(want, got);
+}
+
+test "watchdog terminates a child that outlives timeout_ms" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try std.process.currentPathAlloc(io, allocator);
+    defer allocator.free(cwd);
+    const loop_dir = try std.fs.path.resolve(
+        allocator,
+        &.{ cwd, ".zig-cache/tmp", &tmp.sub_path },
+    );
+    defer allocator.free(loop_dir);
+    var environ = std.process.Environ.Map.init(allocator);
+    defer environ.deinit();
+    try environ.put("PATH", "/bin:/usr/bin");
+    var capture = WatchdogCapture{};
+    const argv = [_][]const u8{ "/bin/sh", "-c", "exec sleep 30" };
+    const started = std.Io.Clock.awake.now(io).nanoseconds;
+    var result = try executeTurn(.{
+        .allocator = allocator,
+        .io = io,
+        .backend = .codex,
+        .argv = &argv,
+        .environ_map = &environ,
+        .loop_id = "watchdog-timeout",
+        .loop_dir = loop_dir,
+        .prompt = "prompt",
+        .timeout_ms = 150,
+        .child_context = &capture,
+        .on_child_id = WatchdogCapture.child,
+    });
+    const elapsed_ns = std.Io.Clock.awake.now(io).nanoseconds - started;
+    defer result.deinit();
+    try std.testing.expect(result.timed_out);
+    try std.testing.expect(!result.was_interrupted);
+    try std.testing.expectEqual(@as(i32, -1), result.exit_code);
+    try std.testing.expect(elapsed_ns >= 150 * std.time.ns_per_ms);
+    try std.testing.expect(elapsed_ns < 800 * std.time.ns_per_ms);
+    try std.testing.expect(capture.child_id != null);
+    try std.testing.expect(capture.grouped);
+    try expectGroupGone(capture.child_id.?);
+}
+
+test "watchdog terminates a hung child while the prompt is still draining" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try std.process.currentPathAlloc(io, allocator);
+    defer allocator.free(cwd);
+    const loop_dir = try std.fs.path.resolve(
+        allocator,
+        &.{ cwd, ".zig-cache/tmp", &tmp.sub_path },
+    );
+    defer allocator.free(loop_dir);
+    var environ = std.process.Environ.Map.init(allocator);
+    defer environ.deinit();
+    try environ.put("PATH", "/bin:/usr/bin");
+    const prompt = try allocator.alloc(u8, 512 * 1024);
+    defer allocator.free(prompt);
+    @memset(prompt, 'p');
+    var capture = WatchdogCapture{};
+    const argv = [_][]const u8{ "/bin/sh", "-c", "exec sleep 30" };
+    const started = std.Io.Clock.awake.now(io).nanoseconds;
+    var result = try executeTurn(.{
+        .allocator = allocator,
+        .io = io,
+        .backend = .codex,
+        .argv = &argv,
+        .environ_map = &environ,
+        .loop_id = "watchdog-drain",
+        .loop_dir = loop_dir,
+        .prompt = prompt,
+        .timeout_ms = 100,
+        .child_context = &capture,
+        .on_child_id = WatchdogCapture.child,
+    });
+    const elapsed_ns = std.Io.Clock.awake.now(io).nanoseconds - started;
+    defer result.deinit();
+    try std.testing.expect(result.timed_out);
+    try std.testing.expect(!result.was_interrupted);
+    try std.testing.expectEqual(@as(i32, -1), result.exit_code);
+    try std.testing.expect(elapsed_ns < 800 * std.time.ns_per_ms);
+    try std.testing.expect(capture.child_id != null);
+    try expectGroupGone(capture.child_id.?);
+}
+
+test "watchdog kills the whole process group of a timed out child" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try std.process.currentPathAlloc(io, allocator);
+    defer allocator.free(cwd);
+    const loop_dir = try std.fs.path.resolve(
+        allocator,
+        &.{ cwd, ".zig-cache/tmp", &tmp.sub_path },
+    );
+    defer allocator.free(loop_dir);
+    var environ = std.process.Environ.Map.init(allocator);
+    defer environ.deinit();
+    try environ.put("PATH", "/bin:/usr/bin");
+    var capture = WatchdogCapture{};
+    const argv = [_][]const u8{ "/bin/sh", "-c", "sleep 30 & sleep 30" };
+    const started = std.Io.Clock.awake.now(io).nanoseconds;
+    var result = try executeTurn(.{
+        .allocator = allocator,
+        .io = io,
+        .backend = .codex,
+        .argv = &argv,
+        .environ_map = &environ,
+        .loop_id = "watchdog-group",
+        .loop_dir = loop_dir,
+        .prompt = "prompt",
+        .timeout_ms = 100,
+        .child_context = &capture,
+        .on_child_id = WatchdogCapture.child,
+    });
+    const elapsed_ns = std.Io.Clock.awake.now(io).nanoseconds - started;
+    defer result.deinit();
+    try std.testing.expect(result.timed_out);
+    try std.testing.expect(!result.was_interrupted);
+    try std.testing.expectEqual(@as(i32, -1), result.exit_code);
+    try std.testing.expect(elapsed_ns < 1 * std.time.ns_per_s);
+    try std.testing.expect(capture.child_id != null);
+    try std.testing.expect(capture.grouped);
+    try expectGroupGone(capture.child_id.?);
+}
+
+test "watchdog reports a timed out child that exits zero as a failure" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try std.process.currentPathAlloc(io, allocator);
+    defer allocator.free(cwd);
+    const loop_dir = try std.fs.path.resolve(
+        allocator,
+        &.{ cwd, ".zig-cache/tmp", &tmp.sub_path },
+    );
+    defer allocator.free(loop_dir);
+    var environ = std.process.Environ.Map.init(allocator);
+    defer environ.deinit();
+    try environ.put("PATH", "/bin:/usr/bin");
+    const argv = [_][]const u8{
+        "/bin/sh",
+        "-c",
+        "trap 'exit 0' TERM; while :; do sleep 0.05; done",
+    };
+    var result = try executeTurn(.{
+        .allocator = allocator,
+        .io = io,
+        .backend = .codex,
+        .argv = &argv,
+        .environ_map = &environ,
+        .loop_id = "watchdog-exit-zero",
+        .loop_dir = loop_dir,
+        .prompt = "prompt",
+        .timeout_ms = 150,
+    });
+    defer result.deinit();
+    try std.testing.expect(result.timed_out);
+    try std.testing.expect(!result.was_interrupted);
+    try std.testing.expectEqual(@as(i32, -1), result.exit_code);
+}
+
+test "watchdog escalates to SIGKILL when the child ignores SIGTERM" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try std.process.currentPathAlloc(io, allocator);
+    defer allocator.free(cwd);
+    const loop_dir = try std.fs.path.resolve(
+        allocator,
+        &.{ cwd, ".zig-cache/tmp", &tmp.sub_path },
+    );
+    defer allocator.free(loop_dir);
+    var environ = std.process.Environ.Map.init(allocator);
+    defer environ.deinit();
+    try environ.put("PATH", "/bin:/usr/bin");
+    const argv = [_][]const u8{
+        "/bin/sh",
+        "-c",
+        "trap '' TERM; while :; do :; done",
+    };
+    const started = std.Io.Clock.awake.now(io).nanoseconds;
+    var result = try executeTurn(.{
+        .allocator = allocator,
+        .io = io,
+        .backend = .codex,
+        .argv = &argv,
+        .environ_map = &environ,
+        .loop_id = "watchdog-escalation",
+        .loop_dir = loop_dir,
+        .prompt = "prompt",
+        .timeout_ms = 100,
+    });
+    const elapsed_ns = std.Io.Clock.awake.now(io).nanoseconds - started;
+    defer result.deinit();
+    try std.testing.expect(result.timed_out);
+    try std.testing.expect(!result.was_interrupted);
+    try std.testing.expectEqual(@as(i32, -1), result.exit_code);
+    try std.testing.expect(elapsed_ns >= @as(i96, watchdog_grace_ns));
+    try std.testing.expect(elapsed_ns < 8 * std.time.ns_per_s);
+}
+
+test "watchdog returns immediately when the child finishes before timeout_ms" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try std.process.currentPathAlloc(io, allocator);
+    defer allocator.free(cwd);
+    const loop_dir = try std.fs.path.resolve(
+        allocator,
+        &.{ cwd, ".zig-cache/tmp", &tmp.sub_path },
+    );
+    defer allocator.free(loop_dir);
+    var environ = std.process.Environ.Map.init(allocator);
+    defer environ.deinit();
+    try environ.put("PATH", "/bin:/usr/bin");
+    const argv = [_][]const u8{
+        "/bin/sh",
+        "-c",
+        "cat >/dev/null; printf '{\"type\":\"turn.completed\"}\\n'",
+    };
+    const started = std.Io.Clock.awake.now(io).nanoseconds;
+    var result = try executeTurn(.{
+        .allocator = allocator,
+        .io = io,
+        .backend = .codex,
+        .argv = &argv,
+        .environ_map = &environ,
+        .loop_id = "watchdog-fast",
+        .loop_dir = loop_dir,
+        .prompt = "fast prompt",
+        .timeout_ms = 30_000,
+    });
+    const elapsed_ns = std.Io.Clock.awake.now(io).nanoseconds - started;
+    defer result.deinit();
+    try std.testing.expect(!result.timed_out);
+    try std.testing.expect(!result.was_interrupted);
+    try std.testing.expectEqual(@as(i32, 0), result.exit_code);
+    try std.testing.expect(elapsed_ns < 50 * std.time.ns_per_ms);
+}
+
+test "watchdog stays disabled without timeout_ms" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try std.process.currentPathAlloc(io, allocator);
+    defer allocator.free(cwd);
+    const loop_dir = try std.fs.path.resolve(
+        allocator,
+        &.{ cwd, ".zig-cache/tmp", &tmp.sub_path },
+    );
+    defer allocator.free(loop_dir);
+    var environ = std.process.Environ.Map.init(allocator);
+    defer environ.deinit();
+    try environ.put("PATH", "/bin:/usr/bin");
+    var capture = WatchdogCapture{};
+    const argv = [_][]const u8{ "/bin/sh", "-c", "cat >/dev/null; exit 3" };
+    var result = try executeTurn(.{
+        .allocator = allocator,
+        .io = io,
+        .backend = .codex,
+        .argv = &argv,
+        .environ_map = &environ,
+        .loop_id = "watchdog-disabled",
+        .loop_dir = loop_dir,
+        .prompt = "prompt",
+        .child_context = &capture,
+        .on_child_id = WatchdogCapture.child,
+    });
+    defer result.deinit();
+    try std.testing.expect(!result.timed_out);
+    try std.testing.expect(!result.was_interrupted);
+    try std.testing.expectEqual(@as(i32, 3), result.exit_code);
+    try std.testing.expect(capture.child_id != null);
+    try std.testing.expect(capture.grouped);
+    try expectGroupGone(capture.child_id.?);
+}
+
+const WatchdogCapture = struct {
+    child_id: ?std.process.Child.Id = null,
+    grouped: bool = false,
+
+    pub fn child(context: ?*anyopaque, id: ?std.process.Child.Id) void {
+        const self: *WatchdogCapture = @ptrCast(@alignCast(context.?));
+        const value = id orelse return;
+        std.debug.assert(value > 0);
+        if (self.child_id) |existing| {
+            std.debug.assert(existing == value);
+            return;
+        }
+        self.child_id = value;
+        self.grouped = waitForOwnGroup(@intCast(value));
+    }
+};
+
+fn waitForOwnGroup(pid: std.posix.pid_t) bool {
+    std.debug.assert(pid > 0);
+    var attempts: u32 = 0;
+    while (attempts < 100) : (attempts += 1) {
+        const current = getpgid(pid);
+        if (current == pid) return pid != getpgid(0);
+        const slice: std.Io.Clock.Duration = .{
+            .raw = .{ .nanoseconds = 1 * std.time.ns_per_ms },
+            .clock = .awake,
+        };
+        slice.sleep(std.testing.io) catch {};
+    }
+    return false;
+}
+
+const SignalHarness = struct {
+    request: TurnRequest,
+    done: std.Io.Event = .unset,
+    result: ?anyerror!TurnExecutionResult = null,
+
+    fn run(self: *SignalHarness) void {
+        std.debug.assert(!self.done.isSet());
+        self.result = executeTurn(self.request);
+        self.done.set(self.request.io);
+    }
+};
+
+test "grouped child still receives signals forwarded to its process group" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try std.process.currentPathAlloc(io, allocator);
+    defer allocator.free(cwd);
+    const loop_dir = try std.fs.path.resolve(
+        allocator,
+        &.{ cwd, ".zig-cache/tmp", &tmp.sub_path },
+    );
+    defer allocator.free(loop_dir);
+    var environ = std.process.Environ.Map.init(allocator);
+    defer environ.deinit();
+    try environ.put("PATH", "/bin:/usr/bin");
+    var capture = WatchdogCapture{};
+    const marker = try std.fmt.allocPrint(allocator, "{s}/signal-ready", .{loop_dir});
+    defer allocator.free(marker);
+    const script = try std.fmt.allocPrint(
+        allocator,
+        "trap 'exit 7' INT; printf ready > '{s}'; while :; do sleep 0.05; done",
+        .{marker},
+    );
+    defer allocator.free(script);
+    const argv = [_][]const u8{ "/bin/sh", "-c", script };
+    var harness = SignalHarness{ .request = .{
+        .allocator = allocator,
+        .io = io,
+        .backend = .codex,
+        .argv = &argv,
+        .environ_map = &environ,
+        .loop_id = "watchdog-signal",
+        .loop_dir = loop_dir,
+        .prompt = "prompt",
+        .timeout_ms = 5000,
+        .child_context = &capture,
+        .on_child_id = WatchdogCapture.child,
+    } };
+    const thread = try std.Thread.spawn(.{}, SignalHarness.run, .{&harness});
+    defer thread.join();
+    try std.testing.expect(waitForFile(io, marker));
+    try std.testing.expect(capture.child_id != null);
+    try std.testing.expect(capture.grouped);
+    const group: std.posix.pid_t = -@as(std.posix.pid_t, @intCast(capture.child_id.?));
+    const interrupt: c_int = @intCast(@backingInt(std.posix.SIG.INT));
+    try std.testing.expectEqual(@as(c_int, 0), kill(group, interrupt));
+    harness.done.waitUncancelable(io);
+    var result = try harness.result.?;
+    defer result.deinit();
+    try std.testing.expect(!result.timed_out);
+    try std.testing.expect(!result.was_interrupted);
+    try std.testing.expectEqual(@as(i32, 7), result.exit_code);
+    try expectGroupGone(capture.child_id.?);
+}
+
+extern "c" fn getpgid(pid: std.posix.pid_t) std.posix.pid_t;
+extern "c" fn kill(pid: std.posix.pid_t, signal_number: c_int) c_int;
+
+fn waitForFile(io: std.Io, path: []const u8) bool {
+    std.debug.assert(path.len > 0);
+    var attempts: u32 = 0;
+    while (attempts < 400) : (attempts += 1) {
+        std.Io.Dir.cwd().access(io, path, .{}) catch {
+            const slice: std.Io.Clock.Duration = .{
+                .raw = .{ .nanoseconds = 5 * std.time.ns_per_ms },
+                .clock = .awake,
+            };
+            slice.sleep(io) catch {};
+            continue;
+        };
+        return true;
+    }
+    return false;
+}
+
+fn expectGroupGone(id: std.process.Child.Id) !void {
+    std.debug.assert(id > 0);
+    const group: std.posix.pid_t = -@as(std.posix.pid_t, @intCast(id));
+    var attempts: u32 = 0;
+    while (attempts < 100) : (attempts += 1) {
+        const rc = kill(group, 0);
+        if (rc == -1 and std.posix.errno(rc) == .SRCH) return;
+        const slice: std.Io.Clock.Duration = .{
+            .raw = .{ .nanoseconds = 5 * std.time.ns_per_ms },
+            .clock = .awake,
+        };
+        slice.sleep(std.testing.io) catch {};
+    }
+    return error.TestProcessGroupStillAlive;
 }

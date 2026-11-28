@@ -49,7 +49,7 @@ extern "c" fn kill(pid: std.posix.pid_t, signal_number: c_int) c_int;
 pub fn loopSignalHandler(signal: std.posix.SIG) callconv(.c) void {
     caught_signal.store(@intCast(@backingInt(signal)), .release);
     const pid = active_child_pid.load(.acquire);
-    if (pid > 0) _ = kill(pid, @intCast(@backingInt(signal)));
+    if (pid > 0) _ = kill(-pid, @intCast(@backingInt(signal)));
 }
 
 pub const SignalGuard = struct {
