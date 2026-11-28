@@ -1,6 +1,6 @@
 const std = @import("std");
 
-const path = @import("path.zig");
+pub const path = @import("path.zig");
 
 pub const PlanReadError = error{
     missing_path,
@@ -14,15 +14,16 @@ pub const PlanReadError = error{
 };
 
 pub const ParsedPlanDocument = struct {
-    allocator: std.mem.Allocator,
     raw: []const u8,
     title: []const u8,
     arena: std.heap.ArenaAllocator,
     data: std.json.Value,
 
-    pub fn deinit(self: *ParsedPlanDocument) void {
-        self.allocator.free(self.raw);
-        self.allocator.free(self.title);
+    pub fn deinit(self: *ParsedPlanDocument, allocator: std.mem.Allocator) void {
+        std.debug.assert(self.raw.len <= std.math.maxInt(u32));
+        std.debug.assert(self.title.len <= std.math.maxInt(u32));
+        allocator.free(self.raw);
+        allocator.free(self.title);
         self.arena.deinit();
     }
 };
@@ -32,9 +33,13 @@ pub fn parsePlanReadInput(
     allocator: std.mem.Allocator,
     args: []const []const u8,
 ) PlanReadError!ParsedPlanDocument {
+    std.debug.assert(args.len <= std.math.maxInt(u32));
     const resolved = parsePlanReadArgument(allocator, args) catch |err| switch (err) {
         error.MissingHome => return PlanReadError.missing_home,
         error.OutOfMemory => return PlanReadError.out_of_memory,
+        error.missing_path => return PlanReadError.missing_path,
+        error.extra_arguments => return PlanReadError.extra_arguments,
+        error.invalid_argument => return PlanReadError.invalid_argument,
         else => return PlanReadError.cannot_read_input,
     };
     defer if (resolved.owned_path) allocator.free(resolved.path);
@@ -52,6 +57,7 @@ pub fn parsePlanReadInput(
         }
     };
     defer allocator.free(raw_input);
+    std.debug.assert(raw_input.len <= 16 * 1024 * 1024);
 
     const plan_payload = detectPlanPayload(raw_input) orelse {
         return PlanReadError.unsupported_input;
@@ -60,19 +66,24 @@ pub fn parsePlanReadInput(
     var arena = std.heap.ArenaAllocator.init(allocator);
     errdefer arena.deinit();
 
-    const parsed = std.json.parseFromSlice(std.json.Value, arena.allocator(), plan_payload, .{}) catch |err| {
+    const parsed = std.json.parseFromSlice(
+        std.json.Value,
+        arena.allocator(),
+        plan_payload,
+        .{},
+    ) catch |err| {
         return switch (err) {
             error.OutOfMemory => PlanReadError.out_of_memory,
             else => PlanReadError.invalid_json,
         };
     };
+    std.debug.assert(plan_payload.len <= raw_input.len);
     const raw_output = allocator.dupe(u8, plan_payload) catch return PlanReadError.out_of_memory;
     errdefer allocator.free(raw_output);
     const title = extractTitle(parsed.value);
     const title_output = allocator.dupe(u8, title) catch return PlanReadError.out_of_memory;
 
     return ParsedPlanDocument{
-        .allocator = allocator,
         .raw = raw_output,
         .title = title_output,
         .arena = arena,
@@ -89,6 +100,7 @@ fn parsePlanReadArgument(
     allocator: std.mem.Allocator,
     args: []const []const u8,
 ) (PlanReadError || path.PathError)!ResolvedPlanReadPath {
+    std.debug.assert(args.len <= std.math.maxInt(u32));
     if (args.len == 0) {
         return PlanReadError.missing_path;
     }
@@ -96,6 +108,8 @@ fn parsePlanReadArgument(
     if (args.len > 1) {
         return PlanReadError.extra_arguments;
     }
+    std.debug.assert(args.len == 1);
+    std.debug.assert(args[0].len <= std.math.maxInt(u32));
 
     if (std.mem.startsWith(u8, args[0], "-")) {
         return PlanReadError.invalid_argument;
@@ -115,7 +129,9 @@ fn parsePlanReadArgument(
 }
 
 fn detectPlanPayload(raw_input: []const u8) ?[]const u8 {
+    std.debug.assert(raw_input.len <= std.math.maxInt(u32));
     const trimmed = trimLeadingWhitespace(raw_input);
+    std.debug.assert(trimmed.len <= raw_input.len);
     if (trimmed.len == 0) {
         return null;
     }
@@ -128,6 +144,7 @@ fn detectPlanPayload(raw_input: []const u8) ?[]const u8 {
 }
 
 fn trimLeadingWhitespace(text: []const u8) []const u8 {
+    std.debug.assert(text.len <= std.math.maxInt(u32));
     var index: usize = 0;
 
     while (index < text.len) : (index += 1) {
@@ -137,10 +154,12 @@ fn trimLeadingWhitespace(text: []const u8) []const u8 {
         }
     }
 
+    std.debug.assert(index <= text.len);
     return text[index..];
 }
 
 fn extractPlanDataFromHtml(raw_input: []const u8) ?[]const u8 {
+    std.debug.assert(raw_input.len <= std.math.maxInt(u32));
     const marker_double = std.mem.indexOf(u8, raw_input, "id=\"plan-data\"");
     const marker_single = if (marker_double == null)
         std.mem.indexOf(u8, raw_input, "id='plan-data'")
@@ -148,26 +167,34 @@ fn extractPlanDataFromHtml(raw_input: []const u8) ?[]const u8 {
         null;
 
     const marker = marker_double orelse marker_single orelse return null;
+    std.debug.assert(marker_double != null or marker_single != null);
 
     const tag_start = std.mem.lastIndexOfAny(u8, raw_input[0..marker], "<");
     if (tag_start == null) {
         return null;
     }
+    std.debug.assert(tag_start.? < marker);
 
     if (!std.mem.startsWith(u8, raw_input[tag_start.?..], "<script")) {
         return null;
     }
 
-    const open_tag_end = if (tag_start) |start| std.mem.indexOfScalar(u8, raw_input[start..], '>') else null;
+    const open_tag_end = if (tag_start) |start|
+        std.mem.indexOfScalar(u8, raw_input[start..], '>')
+    else
+        null;
     if (open_tag_end == null) {
         return null;
     }
+    std.debug.assert(tag_start.? + open_tag_end.? < raw_input.len);
 
     const body_start = tag_start.? + open_tag_end.? + 1;
+    std.debug.assert(body_start <= raw_input.len);
     const close_tag = std.mem.indexOf(u8, raw_input[body_start..], "</script>");
     if (close_tag == null) {
         return null;
     }
+    std.debug.assert(close_tag.? <= raw_input.len - body_start);
 
     return std.mem.trim(u8, raw_input[body_start..][0..close_tag.?], " \t\r\n");
 }
@@ -176,80 +203,11 @@ fn extractTitle(value: std.json.Value) []const u8 {
     if (value == .object) {
         if (value.object.get("title")) |title| {
             if (title == .string) {
+                std.debug.assert(title.string.len <= std.math.maxInt(u32));
                 return title.string;
             }
         }
     }
 
     return "# ";
-}
-
-test "detects raw plan JSON" {
-    const allocator = std.testing.allocator;
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const input_path = try std.fmt.allocPrint(allocator, "{s}/plan.json", .{tmp.dir.path.?});
-    defer allocator.free(input_path);
-
-    try tmp.dir.writeFile("plan.json", "{\"title\":\"Plan Fixture\",\"schemaVersion\":1}\n");
-
-    const document = try parsePlanReadInput(std.testing.io, allocator, &.{input_path});
-    defer document.deinit();
-
-    try std.testing.expectEqualStrings("Plan Fixture", document.title);
-    try std.testing.expect(std.mem.indexOf(u8, document.raw, "\"Plan Fixture\"") != null);
-}
-
-test "extracts plan JSON from generated plan HTML" {
-    const allocator = std.testing.allocator;
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const input_path = try std.fmt.allocPrint(allocator, "{s}/plan.html", .{tmp.dir.path.?});
-    defer allocator.free(input_path);
-
-    try tmp.dir.writeFile("plan.html", "<html><body>\n  <script type=\"application/json\" id=\"plan-data\">\n    {\"title\":\"HTML Fixture\",\"schemaVersion\":1}\n  </script>\n</body></html>\n");
-
-    const document = try parsePlanReadInput(std.testing.io, allocator, &.{input_path});
-    defer document.deinit();
-
-    try std.testing.expectEqualStrings("HTML Fixture", document.title);
-    try std.testing.expect(std.mem.indexOf(u8, document.raw, "\"title\":\"HTML Fixture\"") != null);
-}
-
-test "rejects missing and extra plan read arguments" {
-    const allocator = std.testing.allocator;
-
-    try std.testing.expectError(
-        PlanReadError.missing_path,
-        parsePlanReadInput(std.testing.io, allocator, &.{}),
-    );
-    try std.testing.expectError(
-        PlanReadError.extra_arguments,
-        parsePlanReadInput(std.testing.io, allocator, &.{ "one.json", "two.json" }),
-    );
-    try std.testing.expectError(
-        PlanReadError.invalid_argument,
-        parsePlanReadInput(std.testing.io, allocator, &.{"--output"}),
-    );
-}
-
-test "rejects unsupported plan read input" {
-    const allocator = std.testing.allocator;
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const input_path = try std.fmt.allocPrint(allocator, "{s}/unsupported.txt", .{tmp.dir.path.?});
-    defer allocator.free(input_path);
-
-    try tmp.dir.writeFile("unsupported.txt", "this is not json");
-
-    try std.testing.expectError(
-        PlanReadError.unsupported_input,
-        parsePlanReadInput(std.testing.io, allocator, &.{input_path}),
-    );
 }

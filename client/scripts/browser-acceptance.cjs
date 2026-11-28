@@ -1,4 +1,3 @@
-// Run after task run-plan. Set PLAYWRIGHT_MODULE when Playwright is installed outside this project.
 const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
 const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');

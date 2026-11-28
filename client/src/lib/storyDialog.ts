@@ -22,7 +22,6 @@ function prefersReducedMotion(): boolean {
   return typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches
 }
 
-/** Body scroll is locked while the mobile navigation drawer or the story dialog is open. */
 export function syncScrollLock(): void {
   if (typeof document === "undefined") return
   const dialog = dialogElement()
@@ -43,10 +42,6 @@ function riskLabel(risk: string): string {
   return `${risk[0].toUpperCase()}${risk.slice(1)} risk`
 }
 
-/**
- * Opens the story dialog with the content of a rendered story card. When the dialog is already
- * open (story-to-story navigation) the content is swapped in place and the original opener is kept.
- */
 export function openStory(
   card: HTMLElement,
   story: Story,
@@ -105,7 +100,6 @@ export function openStory(
   }
 }
 
-/** Closes the dialog after its exit transition. Resolves true once closed, false if reopened. */
 export function closeStory({ restoreFocus = true, immediate = false }: CloseStoryOptions = {}): Promise<boolean> {
   const dialog = dialogElement()
   if (!dialog || !dialog.open) return Promise.resolve(true)
@@ -156,10 +150,6 @@ function pointerOutside(dialog: HTMLElement, event: MouseEvent): boolean {
   )
 }
 
-/**
- * Wires the dialog's own close affordances: close button, Escape (cancel) and backdrop click.
- * `onDismiss` is invoked for user-initiated dismissals so the router can reset the hash.
- */
 export function initStoryDialog(onDismiss: () => void): () => void {
   const dialog = dialogElement()
   const closeButton = document.getElementById("close-story")

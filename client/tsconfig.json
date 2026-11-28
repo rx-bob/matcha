@@ -5,7 +5,7 @@
     "moduleResolution": "bundler",
     "strict": true,
     "target": "es2021",
-    "types": ["svelte"]
+    "types": ["svelte", "vite/client"]
   },
   "include": ["src/**/*.ts", "src/**/*.svelte"]
 }

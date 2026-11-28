@@ -19,6 +19,7 @@ import {
   defaultTheme,
   readStoredTheme,
   isThemeId,
+  type PlanDesign,
 } from "./theme"
 
 describe("theme and design system", () => {
@@ -31,7 +32,6 @@ describe("theme and design system", () => {
     mockDataset = {}
     mockIconLink = null
 
-    // Mock localStorage
     const storage = {
       getItem: (key: string) => (key in mockStorage ? mockStorage[key] : null),
       setItem: (key: string, value: string) => {
@@ -45,10 +45,8 @@ describe("theme and design system", () => {
       },
     }
 
-    // @ts-expect-error global mock
-    globalThis.localStorage = storage
+    globalThis.localStorage = storage as unknown as Storage
 
-    // Mock document
     const docElement = {
       dataset: mockDataset,
       setAttribute: (key: string, value: string) => {
@@ -59,7 +57,6 @@ describe("theme and design system", () => {
       },
     }
 
-    // @ts-expect-error Partial DOM fixture for theme state tests.
     globalThis.document = {
       documentElement: docElement as unknown as HTMLElement,
       querySelector: (selector: string) => {
@@ -68,7 +65,7 @@ describe("theme and design system", () => {
         }
         return null
       },
-    }
+    } as unknown as Document
   })
 
   it("uses explicit sample design overrides instead of saved preferences", () => {
@@ -209,8 +206,7 @@ describe("theme and design system", () => {
     })
 
     it("falls back to default design on unknown input", () => {
-      // @ts-expect-error testing invalid input
-      const result = applyPlanDesign("nonexistent")
+      const result = applyPlanDesign("nonexistent" as PlanDesign)
       expect(result.design).toBe("uji")
       expect(result.theme).toBe("light")
     })
@@ -233,7 +229,6 @@ describe("theme and design system", () => {
       expect(mockDataset.theme).toBe("light")
 
       applyEvaTheme("dark")
-      // coral remains light, but storage is updated
       expect(mockDataset.theme).toBe("light")
       expect(localStorage.getItem(evaThemeStorageKey)).toBe("dark")
     })

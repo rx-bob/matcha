@@ -1,5 +1,3 @@
-// Regenerate the committed favicon assets from the official mascot:
-// node client/scripts/generate-favicons.cjs (requires Playwright Chromium).
 const { chromium } = require('playwright');
 const fs = require('node:fs/promises');
 const path = require('node:path');

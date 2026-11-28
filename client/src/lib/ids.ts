@@ -65,11 +65,6 @@ export function isViewId(id: string): id is ViewId {
   return (VIEW_IDS as readonly string[]).includes(id)
 }
 
-/**
- * Normalizes a location hash into its canonical target id: a view id, an epic id (`E1`),
- * a story id (`E1.S1`), a section id, a file id (`file-0`) or an in-prose anchor id.
- * Legacy aliases (`#summary`, `#epic-E1`, `#story-E1-S1`, `#section-x`, ...) are resolved.
- */
 export function normalizeHashId(hash: string): string {
   let id: string
 
@@ -88,13 +83,11 @@ export function normalizeHashId(hash: string): string {
   return id
 }
 
-/** Returns the DOM id that a hash points at (`view-<id>` for the six workspace views). */
 export function hashDomTargetId(hash: string): string {
   const id = normalizeHashId(hash)
   return isViewId(id) ? `view-${id}` : id
 }
 
-/** Resolves a hash to its DOM element, or null when nothing in the document matches. */
 export function targetForHash(hash: string): HTMLElement | null {
   if (typeof document === "undefined") return null
   return document.getElementById(hashDomTargetId(hash))

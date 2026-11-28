@@ -14,7 +14,6 @@ const path = require('node:path');
     { name: 'EVA-01 Light', design: 'eva-01', theme: 'light', file: 'eva-01-light.html' },
   ];
   for (const variant of variants) {
-    // Pin each preview design, with its own saved color mode and a first-visit default.
     const page = html.replace(
       /<html\b[^>]*>/,
       `<html lang="en" data-design="${variant.design}" data-theme="${variant.theme}" data-initial-design="${variant.design}" data-initial-eva-theme="${variant.theme}" data-eva-theme-storage-key="matcha-eva-theme:${variant.file}">`,

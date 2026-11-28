@@ -142,9 +142,6 @@ export function applyEvaTheme(theme: EvaTheme, persist = true): EvaTheme {
   return validTheme
 }
 
-// ---------------------------------------------------------------------------
-// Legacy Matcha Map / 18 Flat Themes Compatibility
-// ---------------------------------------------------------------------------
 export const defaultTheme = "catppuccin-latte"
 export const planThemeStorageKey = "matcha-plan-theme"
 export const mapThemeStorageKey = "matcha-map-theme"

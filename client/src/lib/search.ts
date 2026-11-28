@@ -52,7 +52,6 @@ function collectFiles(trees: FileTree[], fileIds: Map<string, string>): SearchIt
   return items
 }
 
-/** Builds the flat, searchable index of every story, epic, context section, file and page. */
 export function buildSearchIndex(plan: Plan, fileIds: Map<string, string>): SearchItem[] {
   const epics = plan.epics ?? []
   const items: SearchItem[] = []
@@ -111,14 +110,12 @@ export function queryWords(query: string): string[] {
   return query.trim().toLowerCase().split(/\s+/).filter(Boolean)
 }
 
-/** Items matching every query word, in index order. */
 export function filterSearch(items: SearchItem[], query: string): SearchItem[] {
   const words = queryWords(query)
   if (words.length === 0) return []
   return items.filter((item) => words.every((word) => item.text.includes(word)))
 }
 
-/** Destinations offered before the user has typed anything. */
 export function suggestedItems(items: SearchItem[]): SearchItem[] {
   const firstStory = items.find((item) => item.kind === "story")
   const epics = items.filter((item) => item.kind === "epic")
@@ -126,7 +123,6 @@ export function suggestedItems(items: SearchItem[]): SearchItem[] {
   return [...(firstStory ? [firstStory] : []), ...epics, ...pages].slice(0, MAX_SEARCH_RESULTS)
 }
 
-/** Splits text into plain and matching segments for every query word occurrence (case-insensitive). */
 export function highlightSegments(text: string, query: string): HighlightSegment[] {
   const words = queryWords(query)
   if (words.length === 0 || !text) return [{ text, match: false }]
