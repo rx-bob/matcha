@@ -285,6 +285,9 @@ test "resume patches persist context mode compaction window and turn timeout" {
         .verify_enabled = false,
         .cwd = cwd,
         .objective = "patch context settings",
+        .worker_session_id = "stale-continue-session",
+        .last_turn_input_tokens = 4200,
+        .turns_completed = 2,
         .started_at_ms = 1,
         .updated_at_ms = 1,
     });
@@ -306,6 +309,8 @@ test "resume patches persist context mode compaction window and turn timeout" {
     try std.testing.expectEqual(@as(?u8, 70), patched.value.compact_threshold_pct);
     try std.testing.expectEqual(@as(?u64, 150_000), patched.value.context_window);
     try std.testing.expectEqual(@as(?u64, 120), patched.value.turn_timeout_seconds);
+    try std.testing.expect(patched.value.worker_session_id == null);
+    try std.testing.expectEqual(@as(u64, 0), patched.value.last_turn_input_tokens);
 
     try store.createLoop(std.testing.allocator, .{
         .id = "context-patch-02",
@@ -2527,6 +2532,566 @@ pub fn expectBudgetRun(
     try std.testing.expectEqual(expected_tokens, state.value.tokens_used);
 }
 
+test "fresh context worker turns omit session ids for every backend" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer allocator.free(root);
+    const kinds = [_]backend.BackendKind{ .codex, .droid, .agy };
+    for (kinds, 0..) |kind, index| {
+        const store_dir = try std.fmt.allocPrint(
+            allocator,
+            "{s}/fresh-loops-{d}",
+            .{ root, index },
+        );
+        defer allocator.free(store_dir);
+        var store = try store_mod.Store.init(allocator, io, store_dir);
+        defer store.deinit(std.testing.allocator);
+        var environment = std.process.Environ.Map.init(allocator);
+        defer environment.deinit();
+        try environment.put("PATH", "/bin:/usr/bin");
+        var output = std.Io.Writer.Allocating.init(allocator);
+        defer output.deinit();
+        var diagnostics = std.Io.Writer.Allocating.init(allocator);
+        defer diagnostics.deinit();
+        var fake = FakeRunner{
+            .store = &store,
+            .script = &.{ .worker_progress, .worker_progress, .worker_complete },
+        };
+        defer fake.deinit(allocator);
+        const result = try run(.{
+            .allocator = allocator,
+            .io = io,
+            .store = &store,
+            .parent_environment = &environment,
+            .runner = fake.runner(),
+            .stdout = &output.writer,
+            .stderr = &diagnostics.writer,
+        }, .{
+            .backend = kind,
+            .verify_enabled = false,
+            .prompt = "Land the fresh slice.",
+            .context_mode = .fresh,
+            .context_mode_explicit = true,
+        });
+        try std.testing.expectEqual(ExitCode.ok, result);
+        const latest = try store.resolveLatestLoopId(allocator);
+        try std.testing.expect(latest != null);
+        const id = latest.?;
+        defer allocator.free(id);
+        try std.testing.expectEqual(@as(usize, 3), fake.calls.items.len);
+        for (fake.calls.items, 0..) |call, call_index| {
+            try std.testing.expectEqual(kind, call.backend);
+            try std.testing.expect(call.session_id_absent);
+            try std.testing.expect(
+                std.mem.indexOf(u8, call.prompt, "Land the fresh slice.") != null,
+            );
+            const fresh_marker = std.mem.indexOf(
+                u8,
+                call.prompt,
+                "This turn starts a brand-new session with no prior chat history.",
+            ) != null;
+            try std.testing.expectEqual(call_index > 0, fresh_marker);
+        }
+        try std.testing.expect(
+            std.mem.indexOf(u8, output.written(), "cannot continue") == null,
+        );
+        var final_state = try store.loadState(std.testing.allocator, id);
+        defer final_state.deinit();
+        try std.testing.expectEqual(store_mod.LoopStatus.complete, final_state.value.status);
+        try std.testing.expect(final_state.value.worker_session_id == null);
+        const turns_path = try std.fmt.allocPrint(
+            allocator,
+            "{s}/{s}/turns.jsonl",
+            .{ store_dir, id },
+        );
+        defer allocator.free(turns_path);
+        const turns_log = try std.Io.Dir.cwd().readFileAlloc(
+            io,
+            turns_path,
+            allocator,
+            .unlimited,
+        );
+        defer allocator.free(turns_log);
+        try std.testing.expectEqual(
+            @as(usize, 3),
+            std.mem.count(u8, turns_log, "\"worker-session\""),
+        );
+    }
+}
+
+test "fresh context tolerates a backend that emits no session id" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer allocator.free(root);
+    const store_dir = try std.fmt.allocPrint(allocator, "{s}/loops", .{root});
+    defer allocator.free(store_dir);
+    var store = try store_mod.Store.init(allocator, io, store_dir);
+    defer store.deinit(std.testing.allocator);
+    const id = "fresh-no-session";
+    try store.createLoop(std.testing.allocator, .{
+        .id = id,
+        .status = .paused,
+        .backend = .droid,
+        .verify_enabled = false,
+        .cwd = root,
+        .objective = "Survive a stateless backend.",
+        .context_mode = .fresh,
+        .started_at_ms = 1,
+        .updated_at_ms = 1,
+    });
+    var environment = std.process.Environ.Map.init(allocator);
+    defer environment.deinit();
+    try environment.put("PATH", "/bin:/usr/bin");
+    var output = std.Io.Writer.Allocating.init(allocator);
+    defer output.deinit();
+    var diagnostics = std.Io.Writer.Allocating.init(allocator);
+    defer diagnostics.deinit();
+    var fake = FakeRunner{
+        .store = &store,
+        .script = &.{ .worker_progress, .worker_progress, .worker_complete },
+        .no_session_id = true,
+    };
+    defer fake.deinit(allocator);
+    const result = try resumeLoopWithOptions(.{
+        .allocator = allocator,
+        .io = io,
+        .store = &store,
+        .parent_environment = &environment,
+        .runner = fake.runner(),
+        .stdout = &output.writer,
+        .stderr = &diagnostics.writer,
+    }, id, .{});
+    try std.testing.expectEqual(ExitCode.ok, result);
+    try std.testing.expectEqual(@as(usize, 3), fake.calls.items.len);
+    for (fake.calls.items) |call| {
+        try std.testing.expect(call.session_id_absent);
+    }
+    try std.testing.expect(
+        std.mem.indexOf(
+            u8,
+            output.written(),
+            "cannot continue: backend did not provide a worker session ID",
+        ) == null,
+    );
+    var final_state = try store.loadState(std.testing.allocator, id);
+    defer final_state.deinit();
+    try std.testing.expectEqual(store_mod.LoopStatus.complete, final_state.value.status);
+}
+
+test "continue mode reuses the worker session on every later turn" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer allocator.free(root);
+    const store_dir = try std.fmt.allocPrint(allocator, "{s}/loops", .{root});
+    defer allocator.free(store_dir);
+    var store = try store_mod.Store.init(allocator, io, store_dir);
+    defer store.deinit(std.testing.allocator);
+    const id = "continue-session";
+    try store.createLoop(std.testing.allocator, .{
+        .id = id,
+        .status = .paused,
+        .backend = .agy,
+        .verify_enabled = false,
+        .cwd = root,
+        .objective = "Keep the shared session.",
+        .started_at_ms = 1,
+        .updated_at_ms = 1,
+    });
+    var environment = std.process.Environ.Map.init(allocator);
+    defer environment.deinit();
+    try environment.put("PATH", "/bin:/usr/bin");
+    var output = std.Io.Writer.Allocating.init(allocator);
+    defer output.deinit();
+    var diagnostics = std.Io.Writer.Allocating.init(allocator);
+    defer diagnostics.deinit();
+    var fake = FakeRunner{
+        .store = &store,
+        .script = &.{ .worker_progress, .worker_progress, .worker_complete },
+    };
+    defer fake.deinit(allocator);
+    const result = try resumeLoopWithOptions(.{
+        .allocator = allocator,
+        .io = io,
+        .store = &store,
+        .parent_environment = &environment,
+        .runner = fake.runner(),
+        .stdout = &output.writer,
+        .stderr = &diagnostics.writer,
+    }, id, .{});
+    try std.testing.expectEqual(ExitCode.ok, result);
+    try std.testing.expectEqual(@as(usize, 3), fake.calls.items.len);
+    for (fake.calls.items, 0..) |call, call_index| {
+        try std.testing.expectEqual(call_index == 0, call.session_id_absent);
+        const fresh_marker = std.mem.indexOf(
+            u8,
+            call.prompt,
+            "This turn starts a brand-new session with no prior chat history.",
+        ) != null;
+        try std.testing.expect(!fresh_marker);
+    }
+    var final_state = try store.loadState(std.testing.allocator, id);
+    defer final_state.deinit();
+    try std.testing.expectEqualStrings(
+        "worker-session",
+        final_state.value.worker_session_id.?,
+    );
+}
+
+test "continue mode still fails when the backend never supplies a session id" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer allocator.free(root);
+    const store_dir = try std.fmt.allocPrint(allocator, "{s}/loops", .{root});
+    defer allocator.free(store_dir);
+    var store = try store_mod.Store.init(allocator, io, store_dir);
+    defer store.deinit(std.testing.allocator);
+    const id = "continue-no-session";
+    try store.createLoop(std.testing.allocator, .{
+        .id = id,
+        .status = .paused,
+        .backend = .codex,
+        .verify_enabled = false,
+        .cwd = root,
+        .objective = "Require a resumable session.",
+        .started_at_ms = 1,
+        .updated_at_ms = 1,
+    });
+    var environment = std.process.Environ.Map.init(allocator);
+    defer environment.deinit();
+    try environment.put("PATH", "/bin:/usr/bin");
+    var output = std.Io.Writer.Allocating.init(allocator);
+    defer output.deinit();
+    var diagnostics = std.Io.Writer.Allocating.init(allocator);
+    defer diagnostics.deinit();
+    var fake = FakeRunner{
+        .store = &store,
+        .script = &.{ .worker_progress, .worker_progress },
+        .no_session_id = true,
+    };
+    defer fake.deinit(allocator);
+    const result = try resumeLoopWithOptions(.{
+        .allocator = allocator,
+        .io = io,
+        .store = &store,
+        .parent_environment = &environment,
+        .runner = fake.runner(),
+        .stdout = &output.writer,
+        .stderr = &diagnostics.writer,
+    }, id, .{});
+    try std.testing.expectEqual(ExitCode.failure, result);
+    try std.testing.expectEqual(@as(usize, 1), fake.calls.items.len);
+    try std.testing.expect(
+        std.mem.indexOf(
+            u8,
+            output.written(),
+            "cannot continue: backend did not provide a worker session ID",
+        ) != null,
+    );
+}
+
+test "fresh context delivers verifier rejection to exactly the next worker turn" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer allocator.free(root);
+    const store_dir = try std.fmt.allocPrint(allocator, "{s}/loops", .{root});
+    defer allocator.free(store_dir);
+    var store = try store_mod.Store.init(allocator, io, store_dir);
+    defer store.deinit(std.testing.allocator);
+    const id = "fresh-feedback";
+    try store.createLoop(std.testing.allocator, .{
+        .id = id,
+        .status = .paused,
+        .backend = .codex,
+        .verify_enabled = true,
+        .cwd = root,
+        .objective = "Address the verifier findings.",
+        .context_mode = .fresh,
+        .started_at_ms = 1,
+        .updated_at_ms = 1,
+    });
+    var environment = std.process.Environ.Map.init(allocator);
+    defer environment.deinit();
+    try environment.put("PATH", "/bin:/usr/bin");
+    var output = std.Io.Writer.Allocating.init(allocator);
+    defer output.deinit();
+    var diagnostics = std.Io.Writer.Allocating.init(allocator);
+    defer diagnostics.deinit();
+    var fake = FakeRunner{
+        .store = &store,
+        .script = &.{
+            .worker_complete,
+            .verifier_reject,
+            .worker_progress,
+            .worker_progress,
+            .worker_complete,
+            .verifier_pass,
+        },
+    };
+    defer fake.deinit(allocator);
+    const result = try resumeLoopWithOptions(.{
+        .allocator = allocator,
+        .io = io,
+        .store = &store,
+        .parent_environment = &environment,
+        .runner = fake.runner(),
+        .stdout = &output.writer,
+        .stderr = &diagnostics.writer,
+    }, id, .{});
+    try std.testing.expectEqual(ExitCode.ok, result);
+    try std.testing.expectEqual(@as(usize, 6), fake.calls.items.len);
+    try std.testing.expect(!fake.calls.items[0].is_verifier);
+    try std.testing.expect(fake.calls.items[1].is_verifier);
+    const first_rejected = &fake.calls.items[2];
+    try std.testing.expect(!first_rejected.is_verifier);
+    try std.testing.expect(first_rejected.session_id_absent);
+    try std.testing.expect(
+        std.mem.indexOf(u8, first_rejected.prompt, "missing edge test") != null,
+    );
+    try std.testing.expect(
+        std.mem.indexOf(
+            u8,
+            first_rejected.prompt,
+            "This turn starts a brand-new session with no prior chat history.",
+        ) != null,
+    );
+    const second_rejected = &fake.calls.items[3];
+    try std.testing.expect(!second_rejected.is_verifier);
+    try std.testing.expect(
+        std.mem.indexOf(u8, second_rejected.prompt, "missing edge test") == null,
+    );
+    try std.testing.expect(
+        std.mem.indexOf(
+            u8,
+            second_rejected.prompt,
+            "This turn starts a brand-new session with no prior chat history.",
+        ) != null,
+    );
+    var final_state = try store.loadState(std.testing.allocator, id);
+    defer final_state.deinit();
+    try std.testing.expectEqual(store_mod.LoopStatus.complete, final_state.value.status);
+    try std.testing.expect(final_state.value.last_verifier_feedback == null);
+}
+
+test "fresh context delivers the full etiquette block on every worker turn" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer allocator.free(root);
+    try tmp.dir.createDirPath(io, etiquette.directory_name);
+    try tmp.dir.writeFile(io, .{ .sub_path = "etiquette/10-build.md", .data = "Build cleanly.\n" });
+    const store_dir = try std.fmt.allocPrint(allocator, "{s}/loops", .{root});
+    defer allocator.free(store_dir);
+    var store = try store_mod.Store.init(allocator, io, store_dir);
+    defer store.deinit(std.testing.allocator);
+    const id = "fresh-etiquette";
+    try store.createLoop(std.testing.allocator, .{
+        .id = id,
+        .status = .paused,
+        .backend = .codex,
+        .verify_enabled = false,
+        .cwd = root,
+        .objective = "Always follow the project rules.",
+        .context_mode = .fresh,
+        .started_at_ms = 1,
+        .updated_at_ms = 1,
+    });
+    var environment = std.process.Environ.Map.init(allocator);
+    defer environment.deinit();
+    try environment.put("PATH", "/bin:/usr/bin");
+    var output = std.Io.Writer.Allocating.init(allocator);
+    defer output.deinit();
+    var diagnostics = std.Io.Writer.Allocating.init(allocator);
+    defer diagnostics.deinit();
+    var fake = FakeRunner{
+        .store = &store,
+        .script = &.{ .worker_progress, .worker_progress, .worker_complete },
+    };
+    defer fake.deinit(allocator);
+    const result = try resumeLoopWithOptions(.{
+        .allocator = allocator,
+        .io = io,
+        .store = &store,
+        .parent_environment = &environment,
+        .runner = fake.runner(),
+        .stdout = &output.writer,
+        .stderr = &diagnostics.writer,
+    }, id, .{});
+    try std.testing.expectEqual(ExitCode.ok, result);
+    try std.testing.expectEqual(@as(usize, 3), fake.calls.items.len);
+    for (fake.calls.items) |call| {
+        try std.testing.expect(
+            std.mem.indexOf(u8, call.prompt, etiquette.startup_sentence) != null,
+        );
+        try std.testing.expect(std.mem.indexOf(u8, call.prompt, "Build cleanly.") != null);
+        try std.testing.expect(
+            std.mem.indexOf(u8, call.prompt, etiquette.reminder_sentence) == null,
+        );
+    }
+    var final_state = try store.loadState(std.testing.allocator, id);
+    defer final_state.deinit();
+    try std.testing.expectEqual(@as(u32, 3), final_state.value.etiquette_submissions);
+    try std.testing.expect(final_state.value.etiquette_initialized);
+}
+
+test "fresh context keeps a pending rejection through an objective update" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer allocator.free(root);
+    const store_dir = try std.fmt.allocPrint(allocator, "{s}/loops", .{root});
+    defer allocator.free(store_dir);
+    var store = try store_mod.Store.init(allocator, io, store_dir);
+    defer store.deinit(std.testing.allocator);
+    const id = "fresh-objective-feedback";
+    try store.createLoop(std.testing.allocator, .{
+        .id = id,
+        .status = .paused,
+        .backend = .codex,
+        .verify_enabled = false,
+        .cwd = root,
+        .objective = "old objective",
+        .worker_session_id = "stale-session",
+        .context_mode = .fresh,
+        .turns_completed = 1,
+        .last_verifier_feedback = "missing edge test",
+        .started_at_ms = 1,
+        .updated_at_ms = 1,
+    });
+    var environment = std.process.Environ.Map.init(allocator);
+    defer environment.deinit();
+    try environment.put("PATH", "/bin:/usr/bin");
+    var output = std.Io.Writer.Allocating.init(allocator);
+    defer output.deinit();
+    var diagnostics = std.Io.Writer.Allocating.init(allocator);
+    defer diagnostics.deinit();
+    var fake = FakeRunner{
+        .store = &store,
+        .script = &.{ .worker_progress, .worker_progress, .worker_complete },
+    };
+    defer fake.deinit(allocator);
+    const result = try resumeLoopWithOptions(.{
+        .allocator = allocator,
+        .io = io,
+        .store = &store,
+        .parent_environment = &environment,
+        .runner = fake.runner(),
+        .stdout = &output.writer,
+        .stderr = &diagnostics.writer,
+    }, id, .{ .objective = "new objective" });
+    try std.testing.expectEqual(ExitCode.ok, result);
+    try std.testing.expectEqual(@as(usize, 3), fake.calls.items.len);
+    const objective_turn = &fake.calls.items[0];
+    try std.testing.expect(
+        std.mem.indexOf(
+            u8,
+            objective_turn.prompt,
+            "The active Matcha loop objective was updated by the user.",
+        ) != null,
+    );
+    try std.testing.expect(std.mem.indexOf(u8, objective_turn.prompt, "new objective") != null);
+    try std.testing.expect(
+        std.mem.indexOf(u8, objective_turn.prompt, "missing edge test") == null,
+    );
+    const delivered_turn = &fake.calls.items[1];
+    try std.testing.expect(
+        std.mem.indexOf(u8, delivered_turn.prompt, "missing edge test") != null,
+    );
+    try std.testing.expect(
+        std.mem.indexOf(
+            u8,
+            delivered_turn.prompt,
+            "This turn starts a brand-new session with no prior chat history.",
+        ) != null,
+    );
+    try std.testing.expect(delivered_turn.session_id_absent);
+    const settled_turn = &fake.calls.items[2];
+    try std.testing.expect(
+        std.mem.indexOf(u8, settled_turn.prompt, "missing edge test") == null,
+    );
+    var final_state = try store.loadState(std.testing.allocator, id);
+    defer final_state.deinit();
+    try std.testing.expectEqual(store_mod.LoopStatus.complete, final_state.value.status);
+    try std.testing.expect(final_state.value.last_verifier_feedback == null);
+}
+
+test "resuming with fresh context clears the stale worker session id" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer allocator.free(root);
+    const store_dir = try std.fmt.allocPrint(allocator, "{s}/loops", .{root});
+    defer allocator.free(store_dir);
+    var store = try store_mod.Store.init(allocator, io, store_dir);
+    defer store.deinit(std.testing.allocator);
+    const id = "fresh-clears-session";
+    try store.createLoop(std.testing.allocator, .{
+        .id = id,
+        .status = .paused,
+        .backend = .codex,
+        .verify_enabled = false,
+        .cwd = root,
+        .objective = "Drop the replayed session.",
+        .worker_session_id = "stale-session",
+        .last_turn_input_tokens = 5000,
+        .turns_completed = 3,
+        .started_at_ms = 1,
+        .updated_at_ms = 1,
+    });
+    var environment = std.process.Environ.Map.init(allocator);
+    defer environment.deinit();
+    try environment.put("PATH", "/bin:/usr/bin");
+    var output = std.Io.Writer.Allocating.init(allocator);
+    defer output.deinit();
+    var diagnostics = std.Io.Writer.Allocating.init(allocator);
+    defer diagnostics.deinit();
+    var fake = FakeRunner{ .store = &store, .script = &.{.worker_interrupted} };
+    defer fake.deinit(allocator);
+    const result = try resumeLoopWithOptions(.{
+        .allocator = allocator,
+        .io = io,
+        .store = &store,
+        .parent_environment = &environment,
+        .runner = fake.runner(),
+        .stdout = &output.writer,
+        .stderr = &diagnostics.writer,
+    }, id, .{ .context_mode = .fresh });
+    try std.testing.expectEqual(ExitCode.failure, result);
+    try std.testing.expectEqual(@as(usize, 1), fake.calls.items.len);
+    try std.testing.expect(fake.calls.items[0].session_id_absent);
+    try std.testing.expect(
+        std.mem.indexOf(u8, output.written(), "Resume: matcha loop resume") != null,
+    );
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "Attach:") == null);
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "stale-session") == null);
+    var final_state = try store.loadState(std.testing.allocator, id);
+    defer final_state.deinit();
+    try std.testing.expectEqual(options.ContextMode.fresh, final_state.value.context_mode);
+    try std.testing.expect(final_state.value.worker_session_id == null);
+    try std.testing.expectEqual(@as(u64, 0), final_state.value.last_turn_input_tokens);
+    try std.testing.expectEqual(store_mod.LoopStatus.paused, final_state.value.status);
+}
+
 pub const FakeStep = enum {
     worker_progress,
     worker_complete,
@@ -2601,6 +3166,7 @@ pub const FakeRunner = struct {
     fail_second_preflight: bool = false,
     validate_executables: bool = false,
     tokens_per_turn: u64 = 10,
+    no_session_id: bool = false,
     clock: ?*FakeClock = null,
     advance_clock_ms: u64 = 0,
 
@@ -2674,6 +3240,7 @@ pub const FakeRunner = struct {
             .child_path = child_path,
         });
         if (is_verifier or request.on_session_id == null) return;
+        if (self.no_session_id) return;
         const state_parsed = try self.store.loadState(std.testing.allocator, request.loop_id);
         const has_existing_session = state_parsed.value.worker_session_id != null;
         state_parsed.deinit();
@@ -2693,7 +3260,16 @@ pub const FakeRunner = struct {
         self.next_step += 1;
         const is_verifier = step == .verifier_reject or step == .verifier_no_verdict or
             step == .verifier_pass;
-        try std.testing.expectEqual(!is_verifier, request.on_session_id != null);
+        if (is_verifier) {
+            try std.testing.expect(request.on_session_id == null);
+            try std.testing.expect(request.session_context == null);
+        } else {
+            const attached = try self.store.loadState(std.testing.allocator, request.loop_id);
+            defer attached.deinit();
+            const fresh = attached.value.context_mode == .fresh;
+            try std.testing.expectEqual(fresh, request.on_session_id == null);
+            try std.testing.expectEqual(fresh, request.session_context == null);
+        }
         try std.testing.expectEqualStrings(
             request.loop_id,
             request.environ_map.get("MATCHA_LOOP_ID").?,
@@ -2770,7 +3346,10 @@ pub const FakeRunner = struct {
             .session_id = if (is_verifier) try request.allocator.dupe(
                 u8,
                 "verifier-session",
-            ) else try request.allocator.dupe(u8, "worker-session"),
+            ) else if (self.no_session_id) null else try request.allocator.dupe(
+                u8,
+                "worker-session",
+            ),
             .tokens_used = self.tokens_per_turn,
             .last_assistant_text = try request.allocator.dupe(u8, "fake progress"),
             .stderr_tail = try request.allocator.dupe(u8, ""),

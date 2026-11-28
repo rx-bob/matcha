@@ -317,7 +317,13 @@ fn applyResumeContextSettings(
     if (patch.turn_timeout_explicit) {
         state.turn_timeout_seconds = patch.turn_timeout_seconds;
     }
+    if (state.context_mode == .fresh) {
+        state.worker_session_id = null;
+        state.last_turn_input_tokens = 0;
+    }
     std.debug.assert(state.context_mode == .@"continue" or state.context_mode == .fresh);
+    std.debug.assert(state.context_mode != .fresh or state.worker_session_id == null);
+    std.debug.assert(state.context_mode != .fresh or state.last_turn_input_tokens == 0);
     std.debug.assert(state.compact_threshold_pct == null or
         options.validCompactThreshold(state.compact_threshold_pct.?));
     std.debug.assert(state.context_window == null or state.context_window.? > 0);
@@ -719,7 +725,7 @@ fn runTurnLoop(
         const is_budget_wrapup = budget_reason != null and !budget_wrapup_done;
         if (is_budget_wrapup) budget_wrapup_done = true;
 
-        const plan = planTurn(current, is_budget_wrapup);
+        const plan = planTurn(&current, is_budget_wrapup);
         if (try missingWorkerSession(services, id, current, plan)) return .failure;
 
         const prompt_work = try preparePromptWork(
@@ -765,6 +771,7 @@ fn missingWorkerSession(
 ) !bool {
     std.debug.assert(id.len > 0);
     if (plan.role != .worker or current.turns_completed == 0) return false;
+    if (current.context_mode == .fresh) return false;
     std.debug.assert(plan.role == .worker or current.turns_completed == 0);
     std.debug.assert(current.turns_completed > 0);
     if (plan.session_id != null) return false;
@@ -918,10 +925,12 @@ fn terminalExit(
     }
 }
 
-fn planTurn(current: store_mod.LoopState, is_budget_wrapup: bool) TurnPlan {
+fn planTurn(current: *const store_mod.LoopState, is_budget_wrapup: bool) TurnPlan {
     std.debug.assert(current.status == .active or current.status == .verifying);
+    std.debug.assert(current.id.len > 0);
     const role: store_mod.TurnRole = if (current.status == .verifying) .verifier else .worker;
-    const execution = roleSettings(current, role);
+    const execution = roleSettings(current.*, role);
+    const fresh_worker = role == .worker and current.context_mode == .fresh;
     const prompt_kind: prompts.PromptKind = if (role == .verifier)
         .verifier
     else if (current.objective_update_pending)
@@ -930,17 +939,24 @@ fn planTurn(current: store_mod.LoopState, is_budget_wrapup: bool) TurnPlan {
         .budget_limit
     else if (current.turns_completed == 0)
         .initial
+    else if (fresh_worker)
+        .fresh
     else
         .continuation;
     std.debug.assert(current.turns_completed +| 1 > 0);
     std.debug.assert(prompt_kind != .verifier or role == .verifier);
     std.debug.assert(!is_budget_wrapup or role == .worker);
+    std.debug.assert(prompt_kind != .fresh or fresh_worker);
+    const session_id: ?[]const u8 = if (role == .worker and !fresh_worker)
+        current.worker_session_id
+    else
+        null;
     return .{
         .role = role,
         .turn_number = current.turns_completed +| 1,
         .execution = execution,
         .turn_backend = execution.backend,
-        .session_id = if (role == .verifier) null else current.worker_session_id,
+        .session_id = session_id,
         .prompt_kind = prompt_kind,
         .is_budget_wrapup = is_budget_wrapup,
     };
@@ -1008,6 +1024,19 @@ fn decideEtiquette(
         }
     }
     if (!decision.active) return decision;
+    if (plan.role == .worker and current.context_mode == .fresh) {
+        if (decision.block == null) {
+            decision.block = try etiquette.loadBlock(
+                allocator,
+                services.io,
+                current.cwd,
+                services.stderr,
+            );
+        }
+        decision.text = decision.block;
+        std.debug.assert(!decision.active or decision.initialized);
+        return decision;
+    }
     switch (etiquette.deliveryFor(decision.prior, decision.interval)) {
         .startup => {
             if (decision.block == null) {
@@ -1070,6 +1099,18 @@ fn turnLogContext(plan: TurnPlan) loop_log.Pair.Context {
         .role = @tagName(plan.role),
         .backend = @tagName(plan.turn_backend),
     };
+}
+
+fn loggedSessionId(
+    plan: *const TurnPlan,
+    state: *const store_mod.LoopState,
+    result: *const backend.TurnExecutionResult,
+) ?[]const u8 {
+    std.debug.assert(plan.turn_number > 0);
+    std.debug.assert(state.id.len > 0);
+    if (plan.role != .worker) return result.session_id;
+    if (state.context_mode == .fresh) return result.session_id;
+    return state.worker_session_id;
 }
 
 fn executeTurnWork(work: *const TurnWork, prompt: []const u8) !ExecutedTurn {
@@ -1217,11 +1258,12 @@ fn buildTurnRequest(
         .log_pair = if (work.log_pair.*) |*pair| pair else null,
         .log_context = log_context,
     };
-    if (plan.role == .worker) {
+    if (plan.role == .worker and work.current.context_mode != .fresh) {
         request.session_context = persist_context;
         request.on_session_id = PersistSessionContext.persist;
     }
     std.debug.assert(request.argv.len == argv.items.len);
+    std.debug.assert(plan.session_id == null or request.on_session_id != null);
     return request;
 }
 
@@ -1397,7 +1439,7 @@ fn recordTurnFailure(
         .turn = plan.turn_number,
         .role = plan.role,
         .backend = plan.turn_backend,
-        .session_id = if (plan.role == .worker) after_turn.worker_session_id else result.session_id,
+        .session_id = loggedSessionId(&plan, after_turn, result),
         .tokens_delta = result.tokens_used,
         .duration_ms = elapsed_ms,
         .outcome = .@"error",
@@ -1465,15 +1507,14 @@ fn recordTurnSuccess(
         .turn = plan.turn_number,
         .role = plan.role,
         .backend = plan.turn_backend,
-        .session_id = if (plan.role == .worker) after_turn.worker_session_id else result.session_id,
+        .session_id = loggedSessionId(&plan, after_turn, result),
         .tokens_delta = result.tokens_used,
         .duration_ms = elapsed_ms,
         .outcome = outcome,
         .summary = result.last_assistant_text orelse "",
     });
-    if (plan.role == .worker and plan.prompt_kind == .continuation) {
-        after_turn.last_verifier_feedback = null;
-    }
+    const clears_feedback = plan.prompt_kind == .continuation or plan.prompt_kind == .fresh;
+    if (plan.role == .worker and clears_feedback) after_turn.last_verifier_feedback = null;
     try services.store.saveState(services.allocator, after_turn.*);
     if (after_turn.status != work.previous_status) {
         if (work.log_pair.*) |*pair| {
