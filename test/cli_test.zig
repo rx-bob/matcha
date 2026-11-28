@@ -1,6 +1,5 @@
 const std = @import("std");
 const subject = @import("../src/cli.zig");
-const ConfigSelector = subject.ConfigSelector;
 const DirectoryAcquireResult = subject.DirectoryAcquireResult;
 const DirectoryAcquirer = subject.DirectoryAcquirer;
 const ExitCode = subject.ExitCode;
@@ -4445,8 +4444,22 @@ test "interactive loop config saves backend model turns and interval" {
     const config_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/loop.json", .{tmp.sub_path});
     defer a.free(config_path);
 
-    var input: ConfigScriptInput = .{ .reader = .fixed("7\n2\n") };
-    var selector: InitialConfigSelector = .{};
+    const editor = struct {
+        fn run(
+            _: ?*anyopaque,
+            form: *subject.loop_form.FormState,
+            _: ?subject.TuiSave,
+            _: ?*anyopaque,
+        ) !subject.loop_form.FormAction {
+            try std.testing.expectEqual(.defaults_only, form.mode);
+            try std.testing.expectEqualStrings("keep-model", form.run.model.?);
+            form.run.max_turns = 7;
+            form.run.etiquette_reminder_every = 2;
+            form.run.turn_timeout_seconds = 20;
+            form.run.context_mode = .fresh;
+            return .save_defaults;
+        }
+    };
     var stdout_buffer: [4096]u8 = undefined;
     var stdout: std.Io.Writer = .fixed(&stdout_buffer);
     var stderr_buffer: [4096]u8 = undefined;
@@ -4457,12 +4470,10 @@ test "interactive loop config saves backend model turns and interval" {
         io,
         &stdout,
         &stderr,
-        input.acquirer(),
-        selector.selector(),
+        .{ .runFn = editor.run },
         config_path,
     );
     try std.testing.expectEqual(ExitCode.ok, code);
-    try std.testing.expectEqual(@as(usize, 3), selector.calls);
     try std.testing.expect(
         std.mem.indexOf(u8, stdout_buffer[0..stdout.end], "Saved matcha loop defaults to ") != null,
     );
@@ -4475,8 +4486,13 @@ test "interactive loop config saves backend model turns and interval" {
     try std.testing.expectEqualStrings("codex", object.get("backend").?.string);
     try std.testing.expectEqualStrings("keep-model", object.get("model").?.string);
     try std.testing.expectEqual(@as(i64, 7), object.get("max_turns").?.integer);
-    try std.testing.expectEqualStrings("droid", object.get("verifier").?.string);
+    try std.testing.expectEqualStrings(
+        "droid",
+        object.get("verifier").?.object.get("backend").?.string,
+    );
     try std.testing.expectEqual(@as(i64, 500), object.get("token_budget").?.integer);
+    try std.testing.expectEqual(@as(i64, 20), object.get("turn_timeout_seconds").?.integer);
+    try std.testing.expectEqualStrings("fresh", object.get("context_mode").?.string);
     try std.testing.expectEqual(
         @as(i64, 2),
         object.get("etiquette").?.object.get("reminder_every").?.integer,
@@ -5174,48 +5190,164 @@ pub const TwoRoleCliFake = struct {
     }
 };
 
-pub const ConfigScriptInput = struct {
-    reader: std.Io.Reader,
-    interactive: bool = true,
+test "loop CLI startup form saves defaults and launches with inline prompt" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer a.free(root);
+    const user = try std.fs.path.join(a, &.{ root, "loop.json" });
+    defer a.free(user);
+    const project = try std.fs.path.join(a, &.{ root, ".matcha.json" });
+    defer a.free(project);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = ".matcha.json",
+        .data = "{\"schema_version\":1,\"loop\":{\"model\":\"project-model\"," ++
+            "\"env_files\":[\"fixture.env\"]}}",
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "fixture.env", .data = "FILE_ONLY=from-file\n" });
+    var store = try loop_store.Store.init(a, io, root);
+    defer store.deinit(a);
+    var env: std.process.Environ.Map = .init(a);
+    defer env.deinit();
+    var fake: ResumeCliFake = .{ .allocator = a, .store = &store };
+    defer fake.deinit();
+    var out: std.Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+    var diagnostic: std.Io.Writer.Allocating = .init(a);
+    defer diagnostic.deinit();
 
-    fn isInteractiveImpl(context: *anyopaque) bool {
-        const self: *ConfigScriptInput = @ptrCast(@alignCast(context));
-        return self.interactive;
+    const editor = struct {
+        fn run(
+            _: ?*anyopaque,
+            form: *subject.loop_form.FormState,
+            save: ?subject.TuiSave,
+            save_context: ?*anyopaque,
+        ) !subject.loop_form.FormAction {
+            try std.testing.expectEqual(.launch, form.mode);
+            try std.testing.expect(form.overrides.model);
+            try std.testing.expectEqualStrings("cli-model", form.run.model.?);
+            try std.testing.expectEqualStrings("", form.run.prompt);
+            try std.testing.expectEqual(@as(usize, 1), form.run.env_files.len);
+            try std.testing.expectEqual(@as(usize, 0), form.run.env.len);
+            form.run.model = "saved-model";
+            try save.?(save_context, form.run);
+            form.run.model = "run-model";
+            form.run.env_files = &.{};
+            form.run.prompt = "inline objective";
+            return .start;
+        }
+    };
+    const result = try runLoopCommandWithInputs(
+        a,
+        io,
+        &.{ "--model=cli-model", "--no-verify" },
+        &out.writer,
+        &diagnostic.writer,
+        root,
+        &env,
+        fake.runner(),
+        .{ .project_path = project, .user_path = user, .tui_runner = .{ .runFn = editor.run } },
+    );
+    try std.testing.expectEqual(ExitCode.ok, result);
+    const id = (try store.resolveLatestLoopId(a)).?;
+    defer a.free(id);
+    var state = try store.loadState(a, id);
+    defer state.deinit();
+    try std.testing.expectEqualStrings("inline objective", state.value.objective);
+    try std.testing.expectEqualStrings("run-model", state.value.model.?);
+    try std.testing.expectEqual(@as(usize, 0), state.value.env.len);
+    var defaults = try loop_config.loadAtPath(a, io, user);
+    defer defaults.deinit();
+    try std.testing.expectEqualStrings("saved-model", defaults.value.model.?);
+    try std.testing.expectEqual(@as(usize, 1), defaults.value.env_files.len);
+    try std.testing.expectEqual(@as(usize, 0), defaults.value.env.len);
+
+    const base: loop_options.RunOptions = .{ .backend = .codex, .prompt = "" };
+    try std.testing.expect(subject.shouldOpenStartupTui(base, base, true));
+    try std.testing.expect(!subject.shouldOpenStartupTui(base, base, false));
+    var skip = base;
+    skip.skip_tui = true;
+    try std.testing.expect(!subject.shouldOpenStartupTui(skip, base, true));
+    for ([_]loop_options.OutputMode{ .quiet, .json }) |mode| {
+        var effective = base;
+        effective.output_mode = mode;
+        try std.testing.expect(!subject.shouldOpenStartupTui(base, effective, true));
     }
+}
 
-    fn readLineImpl(context: *anyopaque, allocator: std.mem.Allocator) DirectoryAcquireResult {
-        const self: *ConfigScriptInput = @ptrCast(@alignCast(context));
-        return takeInputLine(allocator, &self.reader);
-    }
+test "loop resume CLI configure opens saved settings and persists edits" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer a.free(root);
+    var store = try loop_store.Store.init(a, io, root);
+    defer store.deinit(a);
+    const cwd = try std.process.currentPathAlloc(io, a);
+    defer a.free(cwd);
+    const initial: loop_store.LoopState = .{
+        .id = "configure-0001",
+        .status = .paused,
+        .backend = .codex,
+        .model = "saved-model",
+        .verify_enabled = true,
+        .verifier_backend = .droid,
+        .verifier_options = .{ .model = "old-verifier-model", .model_explicit = true },
+        .cwd = cwd,
+        .objective = "saved objective",
+        .started_at_ms = 1,
+        .updated_at_ms = 1,
+    };
+    try store.createLoop(a, initial);
+    var env: std.process.Environ.Map = .init(a);
+    defer env.deinit();
+    var fake: ResumeCliFake = .{ .allocator = a, .store = &store };
+    defer fake.deinit();
+    var out: std.Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+    var diagnostic: std.Io.Writer.Allocating = .init(a);
+    defer diagnostic.deinit();
 
-    fn acquirer(self: *ConfigScriptInput) DirectoryAcquirer {
-        return .{
-            .context = @ptrCast(self),
-            .isInteractiveFn = ConfigScriptInput.isInteractiveImpl,
-            .readLineFn = ConfigScriptInput.readLineImpl,
-        };
-    }
-};
-
-pub const InitialConfigSelector = struct {
-    calls: usize = 0,
-
-    fn selectFn(
-        context: *anyopaque,
-        stdout: *std.Io.Writer,
-        title: []const u8,
-        choices: []const []const u8,
-        initial: usize,
-    ) anyerror!usize {
-        _ = stdout;
-        _ = title;
-        _ = choices;
-        const self: *InitialConfigSelector = @ptrCast(@alignCast(context));
-        self.calls += 1;
-        return initial;
-    }
-
-    fn selector(self: *InitialConfigSelector) ConfigSelector {
-        return .{ .context = @ptrCast(self), .selectFn = InitialConfigSelector.selectFn };
-    }
-};
+    const editor = struct {
+        fn run(
+            _: ?*anyopaque,
+            form: *subject.loop_form.FormState,
+            save: ?subject.TuiSave,
+            _: ?*anyopaque,
+        ) !subject.loop_form.FormAction {
+            try std.testing.expectEqual(.@"resume", form.mode);
+            try std.testing.expectEqualStrings("cli-model", form.run.model.?);
+            try std.testing.expect(save == null);
+            form.run.model = "edited-model";
+            form.run.context_mode = .fresh;
+            form.run.verifier = null;
+            form.run.verifier_options.model = null;
+            form.run.verifier_options.model_explicit = false;
+            form.run.turn_timeout_seconds = 17;
+            return .start;
+        }
+    };
+    const result = try runLoopCommandWithInputs(
+        a,
+        io,
+        &.{ "resume", initial.id, "-i", "--model=cli-model" },
+        &out.writer,
+        &diagnostic.writer,
+        root,
+        &env,
+        fake.runner(),
+        .{ .project_path = "absent.json", .tui_runner = .{ .runFn = editor.run } },
+    );
+    try std.testing.expectEqual(ExitCode.ok, result);
+    var state = try store.loadState(a, initial.id);
+    defer state.deinit();
+    try std.testing.expectEqualStrings("edited-model", state.value.model.?);
+    try std.testing.expectEqual(.fresh, state.value.context_mode);
+    try std.testing.expect(state.value.verifier_backend == null);
+    try std.testing.expect(state.value.verifier_options.model == null);
+    try std.testing.expect(!state.value.verifier_options.model_explicit);
+    try std.testing.expectEqual(@as(?u64, 17), state.value.turn_timeout_seconds);
+}

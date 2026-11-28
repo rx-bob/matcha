@@ -768,7 +768,14 @@ test "resume configure long form and percent threshold parse" {
     const a = std.testing.allocator;
     const parsed = parseLoopCommand(
         a,
-        &.{ "resume", "id", "--configure", "--compact-threshold", "60%", "--context-mode=continue" },
+        &.{
+            "resume",
+            "id",
+            "--configure",
+            "--compact-threshold",
+            "60%",
+            "--context-mode=continue",
+        },
         true,
         "",
     );

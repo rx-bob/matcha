@@ -15,6 +15,8 @@ test {
     _ = @import("loop/loop_test.zig");
     _ = @import("loop/loop_store_test.zig");
     _ = @import("loop/loop_stream_test.zig");
+    _ = @import("loop/tui/form_test.zig");
+    _ = @import("loop/tui/render_test.zig");
     _ = @import("loop/loop_summary_test.zig");
     _ = @import("module_root_test.zig");
     _ = @import("path_test.zig");

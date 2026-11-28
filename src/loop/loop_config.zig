@@ -10,6 +10,7 @@ pub const Config = struct {
     model: ?[]const u8 = null,
     reasoning_effort: ?[]const u8 = null,
     env: []const options.EnvEntry = &.{},
+    env_files: []const []const u8 = &.{},
     path_prepend: []const []const u8 = &.{},
     max_turns: ?u32 = null,
     prompt_file: ?[]const u8 = null,
@@ -28,6 +29,27 @@ pub const Config = struct {
     compact_threshold_pct: ?u8 = null,
     context_window: ?u64 = null,
     turn_timeout_seconds: ?u64 = null,
+
+    pub fn fromRunOptions(run: options.RunOptions) Config {
+        var result: Config = .{};
+        inline for (@typeInfo(Config).@"struct".field_names) |field| {
+            if (@hasField(options.RunOptions, field)) {
+                @field(result, field) = @field(run, field);
+            }
+        }
+        return result;
+    }
+
+    pub fn toRunOptions(self: Config) options.RunOptions {
+        var run: options.RunOptions = .{ .backend = self.backend, .prompt = "" };
+        inline for (@typeInfo(Config).@"struct".field_names) |field| {
+            if (@hasField(options.RunOptions, field)) {
+                @field(run, field) = @field(self, field);
+            }
+        }
+        run.verifier_explicit = self.verifier != null;
+        return run;
+    }
 };
 
 pub const ProjectOverrides = struct {
@@ -64,6 +86,7 @@ pub const Resolved = struct {
     arena: *std.heap.ArenaAllocator,
     run: options.RunOptions,
     project_overrides: ProjectOverrides = .{},
+    explicit_env: []const options.EnvEntry = &.{},
     pub fn deinit(self: *Resolved) void {
         const parent = self.arena.child_allocator;
         self.arena.deinit();
@@ -88,7 +111,18 @@ pub fn resolve(
     var settings: Config = .{};
     var verifier_present = false;
     if (user_path) |source| {
-        try applyLayer(a, io, &settings, source, false, false, diagnostic, &verifier_present, null);
+        try applyLayer(
+            a,
+            io,
+            &settings,
+            source,
+            false,
+            false,
+            diagnostic,
+            &verifier_present,
+            null,
+            &result.explicit_env,
+        );
     }
     try applyLayer(
         a,
@@ -100,6 +134,7 @@ pub fn resolve(
         diagnostic,
         &verifier_present,
         &result.project_overrides,
+        &result.explicit_env,
     );
     result.run.backend = if (cli.backend_explicit) cli.backend else settings.backend;
     result.run.backend_bin = if (cli.backend_bin) |v|
@@ -147,8 +182,17 @@ pub fn resolve(
         settings.output_mode;
     result.run.log_dir = cli.log_dir orelse settings.log_dir;
     result.run.env = settings.env;
-    for (cli.env_files) |file| try applyEnvFile(a, io, &result.run.env, file, diagnostic);
-    for (cli.env) |entry| try mergeEnv(a, &result.run.env, entry);
+    const cli_files = try a.alloc([]const u8, cli.env_files.len);
+    const cwd = if (cli_files.len > 0) try std.process.currentPathAlloc(io, a) else "";
+    for (cli.env_files, cli_files) |file, *resolved| {
+        resolved.* = try std.fs.path.resolve(a, &.{ cwd, file });
+        try applyEnvFile(a, io, &result.run.env, resolved.*, diagnostic);
+    }
+    result.run.env_files = try std.mem.concat(a, []const u8, &.{ settings.env_files, cli_files });
+    for (cli.env) |entry| {
+        try mergeEnv(a, &result.run.env, entry);
+        try mergeEnv(a, &result.explicit_env, entry);
+    }
     result.run.path_prepend = if (cli.path_prepend_explicit)
         try resolvePaths(a, io, ".", cli.path_prepend)
     else
@@ -243,6 +287,7 @@ fn applyLayer(
     diagnostic: *std.Io.Writer,
     verifier_present: *bool,
     project_overrides: ?*ProjectOverrides,
+    explicit_env: ?*[]const options.EnvEntry,
 ) !void {
     std.debug.assert(source.len > 0);
     std.debug.assert(!project or project_overrides != null);
@@ -272,6 +317,7 @@ fn applyLayer(
         io,
         true,
         project_overrides,
+        explicit_env,
     ) catch |err| {
         try diagnostic.print("Invalid config {s}: {s}\n", .{ source, @errorName(err) });
         return err;
@@ -289,6 +335,7 @@ fn applyObject(
     io: std.Io,
     resolve_paths: bool,
     project_overrides: ?*ProjectOverrides,
+    explicit_env: ?*[]const options.EnvEntry,
 ) !void {
     std.debug.assert(source.len > 0);
     std.debug.assert(!project or project_overrides != null);
@@ -311,6 +358,7 @@ fn applyObject(
         diagnostic,
         resolve_paths,
         project_overrides,
+        explicit_env,
     );
     if (project) try validateProjectKeys(root);
     if (value.object.contains("sandbox") and value.object.contains("yolo")) {
@@ -362,20 +410,29 @@ fn applyConfigEnvironment(
     diagnostic: *std.Io.Writer,
     resolve_paths: bool,
     project_overrides: ?*ProjectOverrides,
+    explicit_env: ?*[]const options.EnvEntry,
 ) !void {
     std.debug.assert(source.len > 0);
     std.debug.assert(value == .object);
     if (value.object.get("env_files")) |files| {
         if (files != .array) return error.InvalidFieldType;
         if (project_overrides) |overrides| overrides.env_files = true;
-        for (files.array.items) |item| {
+        const paths = try a.alloc([]const u8, files.array.items.len);
+        const cwd = if (resolve_paths and paths.len > 0)
+            try std.process.currentPathAlloc(io, a)
+        else
+            null;
+        defer if (cwd) |directory| a.free(directory);
+        for (files.array.items, paths) |item, *entry| {
             if (item != .string or item.string.len == 0) return error.InvalidFieldType;
-            if (resolve_paths) {
+            entry.* = item.string;
+            if (cwd) |directory| {
                 const base = std.fs.path.dirname(source) orelse ".";
-                const file = try std.fs.path.resolve(a, &.{ base, item.string });
-                try applyEnvFile(a, io, &settings.env, file, diagnostic);
+                entry.* = try std.fs.path.resolve(a, &.{ directory, base, item.string });
+                try applyEnvFile(a, io, &settings.env, entry.*, diagnostic);
             }
         }
+        settings.env_files = try std.mem.concat(a, []const u8, &.{ settings.env_files, paths });
     }
     if (value.object.get("env")) |env_value| {
         if (env_value != .object) return error.InvalidFieldType;
@@ -383,10 +440,12 @@ fn applyConfigEnvironment(
         var env_it = env_value.object.iterator();
         while (env_it.next()) |entry| {
             if (entry.value_ptr.* != .string) return error.InvalidFieldType;
-            try mergeEnv(a, &settings.env, .{
+            const env_entry = options.EnvEntry{
                 .key = entry.key_ptr.*,
                 .value = entry.value_ptr.string,
-            });
+            };
+            try mergeEnv(a, &settings.env, env_entry);
+            if (explicit_env) |entries| try mergeEnv(a, entries, env_entry);
         }
     }
     if (value.object.get("path_prepend")) |paths| {
@@ -1118,6 +1177,7 @@ pub fn loadAtPathWithDiagnostic(
         io,
         false,
         null,
+        null,
     );
     std.debug.assert(settings.etiquette_reminder_every > 0);
     return .{ .arena = parsed.arena, .value = settings };
@@ -1141,6 +1201,25 @@ pub fn saveAtPath(
     io: std.Io,
     config_path: []const u8,
     config: Config,
+) ![]const u8 {
+    return saveConfigAtPath(allocator, io, config_path, config, false);
+}
+
+pub fn saveFullAtPath(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    config_path: []const u8,
+    config: Config,
+) ![]const u8 {
+    return saveConfigAtPath(allocator, io, config_path, config, true);
+}
+
+fn saveConfigAtPath(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    config_path: []const u8,
+    config: Config,
+    full: bool,
 ) ![]const u8 {
     errdefer allocator.free(config_path);
     std.debug.assert(config_path.len > 0);
@@ -1198,6 +1277,7 @@ pub fn saveAtPath(
         "turn_timeout_seconds",
         if (config.turn_timeout_seconds) |v| try encodeUnsigned(a, v) else .null,
     );
+    if (full) try encodeFullConfig(a, &document.value.object, config);
     var etiquette_object: std.json.ObjectMap = .empty;
     if (document.value.object.getPtr("etiquette")) |existing| {
         if (existing.* != .object) return error.InvalidFieldType;
@@ -1208,11 +1288,64 @@ pub fn saveAtPath(
     const encoded = try std.json.Stringify.valueAlloc(allocator, document.value, .{});
     defer allocator.free(encoded);
     {
-        const file = try std.Io.Dir.cwd().createFile(io, temp_path, .{ .truncate = true });
+        const file = try std.Io.Dir.cwd().createFile(io, temp_path, .{
+            .truncate = true,
+            .permissions = .fromMode(0o600),
+        });
         defer file.close(io);
         try file.writeStreamingAll(io, encoded);
         try file.sync(io);
     }
     try std.Io.Dir.rename(std.Io.Dir.cwd(), temp_path, std.Io.Dir.cwd(), config_path, io);
     return config_path;
+}
+
+fn encodeFullConfig(a: std.mem.Allocator, object: *std.json.ObjectMap, config: Config) !void {
+    inline for (.{ "backend_bin", "reasoning_effort", "prompt_file", "log_dir" }) |key| {
+        const value = @field(config, key);
+        try object.put(a, key, if (value) |v| .{ .string = v } else .null);
+    }
+    inline for (.{ "token_budget", "timeout_seconds" }) |key| {
+        const value = @field(config, key);
+        try object.put(a, key, if (value) |v| try encodeUnsigned(a, v) else .null);
+    }
+    inline for (.{ "env_files", "path_prepend", "extra_backend_args" }) |key| {
+        try object.put(a, key, try encodeStrings(a, @field(config, key)));
+    }
+    try object.put(a, "output_mode", .{ .string = @tagName(config.output_mode) });
+    try object.put(a, "verify_enabled", .{ .bool = config.verify_enabled });
+    _ = object.orderedRemove("sandbox");
+    _ = object.orderedRemove("yolo");
+    if (config.sandbox) |policy| {
+        try object.put(a, "sandbox", .{ .string = @tagName(policy) });
+    } else if (config.yolo) {
+        try object.put(a, "yolo", .{ .bool = true });
+    }
+    var env: std.json.ObjectMap = .empty;
+    for (config.env) |entry| try env.put(a, entry.key, .{ .string = entry.value });
+    try object.put(a, "env", .{ .object = env });
+    const settings = config.verifier_options;
+    var verifier: std.json.ObjectMap = .empty;
+    if (config.verifier) |value| try verifier.put(a, "backend", .{ .string = @tagName(value) });
+    inline for (.{
+        .{ "model", "model_explicit" },
+        .{ "backend_bin", "backend_bin_explicit" },
+        .{ "reasoning_effort", "reasoning_explicit" },
+    }) |field| {
+        const value = @field(settings, field[0]);
+        if (@field(settings, field[1]) or value != null) {
+            try verifier.put(a, field[0], if (value) |v| .{ .string = v } else .null);
+        }
+    }
+    if (settings.args_explicit or settings.args.len > 0) {
+        try verifier.put(a, "args", try encodeStrings(a, settings.args));
+    }
+    try object.put(a, "verifier", .{ .object = verifier });
+}
+
+fn encodeStrings(a: std.mem.Allocator, values: []const []const u8) !std.json.Value {
+    var array: std.json.Array = .init(a);
+    try array.ensureTotalCapacity(values.len);
+    for (values) |value| array.appendAssumeCapacity(.{ .string = value });
+    return .{ .array = array };
 }

@@ -1,5 +1,4 @@
 const std = @import("std");
-const c = std.c;
 
 pub const assets = @import("render/assets.zig");
 pub const errors = @import("errors.zig");
@@ -12,7 +11,8 @@ const serve_options = @import("serve/serve_options.zig");
 pub const serve = @import("serve/serve.zig");
 pub const loop_options = @import("loop/loop_options.zig");
 pub const loop_config = @import("loop/loop_config.zig");
-const loop_models = @import("loop/loop_models.zig");
+pub const loop_form = @import("loop/tui/form.zig");
+const loop_tui = @import("loop/tui/render.zig");
 pub const loop_store = @import("loop/loop_store.zig");
 const loop_runtime = @import("loop/loop.zig");
 pub const loop_backend = @import("loop/loop_backend.zig");
@@ -704,6 +704,7 @@ pub const LoopInputs = struct {
     user_path: ?[]const u8 = null,
     project_path: []const u8,
     stdin_bytes: []const u8 = "",
+    tui_runner: ?TuiRunner = null,
 };
 
 pub fn runLoopCommandWithInputs(
@@ -732,7 +733,14 @@ pub fn runLoopCommandWithInputs(
         else => {},
     };
     switch (command) {
-        .config => return runLoopConfig(allocator, io, stdout, stderr),
+        .config => return runLoopConfigWith(
+            allocator,
+            io,
+            stdout,
+            stderr,
+            if (inputs) |v| v.tui_runner else null,
+            if (inputs) |v| v.user_path else null,
+        ),
         .help => {
             try writeLoopHelp(stdout);
             return .ok;
@@ -790,6 +798,7 @@ fn dispatchLoopCommand(
             io,
             store,
             resume_options,
+            inputs,
             stdout,
             stderr,
             parent_environment,
@@ -889,7 +898,35 @@ fn runLoopRunCommand(
         stderr,
     );
     if (prompt_code != .ok) return prompt_code;
-    std.debug.assert(effective_options.prompt.len > 0);
+    const tui_runner = if (inputs) |v| v.tui_runner else null;
+    const a = resolved.arena.allocator();
+    var form = loop_form.FormState.init(effective_options, resolved.project_overrides, .launch);
+    defer form.deinit(a);
+    const interactive = if (inputs) |value|
+        tui_runner != null and value.stdin_bytes.len == 0
+    else
+        loopTerminal(io);
+    if (shouldOpenStartupTui(cli, effective_options, interactive)) {
+        form.run.env = resolved.explicit_env;
+        var saver = DefaultsSaver{
+            .allocator = allocator,
+            .io = io,
+            .path = user_path_arg,
+            .startup = true,
+            .diagnostic = stderr,
+        };
+        const result = try runLoopTui(a, io, &form, stdout, stderr, tui_runner, &saver);
+        if (result != .start) return cancelLoopTui(stdout);
+        effective_options = form.run;
+        finalizeStartupSettings(a, io, &effective_options, &resolved, stderr) catch |err| {
+            try stderr.print("Invalid startup setting: {s}\n", .{@errorName(err)});
+            return .failure;
+        };
+    }
+    if (std.mem.trim(u8, effective_options.prompt, " \t\r\n").len == 0) {
+        try writeCliError(stderr, .missing_prompt);
+        return .usage;
+    }
     var real_runner: loop_backend.RealBackendRunner = .{};
     return switch (try loop_runtime.run(
         loopServices(
@@ -908,6 +945,56 @@ fn runLoopRunCommand(
     };
 }
 
+fn finalizeStartupSettings(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    settings: *loop_options.RunOptions,
+    baseline: ?*const loop_config.Resolved,
+    diagnostic: *std.Io.Writer,
+) !void {
+    const cwd = try std.process.currentPathAlloc(io, allocator);
+    defer allocator.free(cwd);
+    if (settings.backend_bin) |binary| {
+        settings.backend_bin = try loop_config.resolveExecutablePath(allocator, io, ".", binary);
+    }
+    if (settings.verifier_options.backend_bin) |binary| {
+        settings.verifier_options.backend_bin = try loop_config.resolveExecutablePath(
+            allocator,
+            io,
+            ".",
+            binary,
+        );
+    }
+    if (settings.log_dir) |directory| {
+        settings.log_dir = try std.fs.path.resolve(allocator, &.{ cwd, directory });
+    }
+    if (settings.prompt_file) |file| {
+        settings.prompt_file = try std.fs.path.resolve(allocator, &.{ cwd, file });
+    }
+    if (baseline) |resolved| {
+        const same_files = settings.env_files.ptr == resolved.run.env_files.ptr and
+            settings.env_files.len == resolved.run.env_files.len;
+        const same_entries = settings.env.ptr == resolved.explicit_env.ptr and
+            settings.env.len == resolved.explicit_env.len;
+        if (same_files and same_entries) {
+            settings.env = resolved.run.env;
+        } else {
+            var env: []const loop_options.EnvEntry = &.{};
+            for (settings.env_files) |file| {
+                try loop_config.applyEnvFile(allocator, io, &env, file, diagnostic);
+            }
+            for (settings.env) |entry| try loop_config.mergeEnv(allocator, &env, entry);
+            settings.env = env;
+        }
+    }
+    const files = try allocator.alloc([]const u8, settings.env_files.len);
+    for (settings.env_files, files) |file, *resolved| {
+        resolved.* = try std.fs.path.resolve(allocator, &.{ cwd, file });
+    }
+    settings.env_files = files;
+    settings.path_prepend = try loop_config.resolvePaths(allocator, io, ".", settings.path_prepend);
+}
+
 fn resolveLoopPrompt(
     session_allocator: std.mem.Allocator,
     io: std.Io,
@@ -919,7 +1006,10 @@ fn resolveLoopPrompt(
     std.debug.assert(cli.prompt.len == options.prompt.len);
     const wants_stdin = !cli.prompt_explicit and
         cli.prompt_file == null and
-        (inputs != null or !(std.Io.File.stdin().isTty(io) catch true));
+        (if (inputs) |v|
+            v.tui_runner == null or v.stdin_bytes.len > 0
+        else
+            !(std.Io.File.stdin().isTty(io) catch true));
     if (wants_stdin) {
         var buffer: [4096]u8 = undefined;
         var reader = std.Io.File.stdin().reader(io, &buffer);
@@ -938,7 +1028,7 @@ fn resolveLoopPrompt(
             };
         if (std.mem.trim(u8, bytes, " \t\r\n").len != 0) options.prompt = bytes;
     }
-    if (!cli.prompt_explicit and options.prompt.len == 0) {
+    if (!cli.prompt_explicit and std.mem.trim(u8, options.prompt, " \t\r\n").len == 0) {
         if (options.prompt_file) |prompt_path| {
             options.prompt = std.Io.Dir.cwd().readFileAlloc(
                 io,
@@ -954,12 +1044,6 @@ fn resolveLoopPrompt(
             };
         }
     }
-    if (std.mem.trim(u8, options.prompt, " \t\r\n").len == 0) {
-        try writeCliError(stderr, .missing_prompt);
-        return .usage;
-    }
-    std.debug.assert(options.prompt.len > 0);
-    std.debug.assert(options.prompt.len <= std.math.maxInt(u32));
     return .ok;
 }
 
@@ -968,6 +1052,7 @@ fn runLoopResumeCommand(
     io: std.Io,
     store: *loop_store.Store,
     resume_options: loop_options.ResumeOptions,
+    inputs: ?LoopInputs,
     stdout: *std.Io.Writer,
     stderr: *std.Io.Writer,
     parent_environment: *const std.process.Environ.Map,
@@ -980,7 +1065,6 @@ fn runLoopResumeCommand(
         owned_id = try store.resolveLatestLoopId(allocator);
         id = owned_id;
     }
-    std.debug.assert(resume_options.last == false or owned_id != null);
     const resolved_id = id orelse {
         try stderr.writeAll(
             "No loop to resume; create one with matcha loop or pass an id.\n",
@@ -988,19 +1072,55 @@ fn runLoopResumeCommand(
         return .usage;
     };
     std.debug.assert(id == null or id.?.len <= std.math.maxInt(u32));
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    var patch = resume_options;
+    const tui_runner = if (inputs) |v| v.tui_runner else null;
     var real_runner: loop_backend.RealBackendRunner = .{};
+    const services = loopServices(
+        allocator,
+        io,
+        store,
+        stdout,
+        stderr,
+        parent_environment,
+        runner_override orelse real_runner.runner(),
+    );
+    if (patch.configure and (tui_runner != null or (inputs == null and loopTerminal(io)))) {
+        const a = arena.allocator();
+        var loaded = store.loadState(a, resolved_id) catch |err|
+            return reportLoopStoreError(err, resolved_id, stderr);
+        defer loaded.deinit();
+        if (loaded.value.status == .complete or loaded.value.status == .blocked) {
+            try stderr.print("Cannot resume loop {s} from its current status\n", .{resolved_id});
+            return .failure;
+        }
+        const cwd = try std.process.currentPathAlloc(io, a);
+        if (try loop_runtime.applyResumePatch(services, &loaded.value, patch, a, cwd) != null) {
+            return .failure;
+        }
+        const initial = loop_runtime.runOptionsFromState(loaded.value);
+        var form = loop_form.FormState.init(initial, .{}, .@"resume");
+        defer form.deinit(a);
+        if (try runLoopTui(a, io, &form, stdout, stderr, tui_runner, null) != .start) {
+            return cancelLoopTui(stdout);
+        }
+        patch = resumeTuiPatch(patch, initial, form.run);
+        return finishLoopResume(services, resolved_id, patch, stderr);
+    }
+    return finishLoopResume(services, resolved_id, patch, stderr);
+}
+
+fn finishLoopResume(
+    services: loop_runtime.Services,
+    resolved_id: []const u8,
+    patch: loop_options.ResumeOptions,
+    stderr: *std.Io.Writer,
+) !ExitCode {
     return switch (loop_runtime.resumeLoopWithOptions(
-        loopServices(
-            allocator,
-            io,
-            store,
-            stdout,
-            stderr,
-            parent_environment,
-            runner_override orelse real_runner.runner(),
-        ),
+        services,
         resolved_id,
-        resume_options,
+        patch,
     ) catch |err| {
         if (err == error.LoopCannotResume) {
             try stderr.print(
@@ -1019,61 +1139,79 @@ fn runLoopResumeCommand(
     };
 }
 
-pub const ConfigSelector = struct {
-    context: *anyopaque,
-    selectFn: *const fn (
-        context: *anyopaque,
-        stdout: *std.Io.Writer,
-        title: []const u8,
-        choices: []const []const u8,
-        initial: usize,
-    ) anyerror!usize,
-
-    fn select(
-        self: ConfigSelector,
-        stdout: *std.Io.Writer,
-        title: []const u8,
-        choices: []const []const u8,
-        initial: usize,
-    ) !usize {
-        std.debug.assert(choices.len > 0);
-        return self.selectFn(self.context, stdout, title, choices, initial);
-    }
+pub const TuiRunner = struct {
+    context: ?*anyopaque = null,
+    runFn: *const fn (
+        ?*anyopaque,
+        *loop_form.FormState,
+        ?TuiSave,
+        ?*anyopaque,
+    ) anyerror!loop_form.FormAction,
 };
 
-const RealConfigSelector = struct {
-    fn selectFn(
-        _: *anyopaque,
-        stdout: *std.Io.Writer,
-        title: []const u8,
-        choices: []const []const u8,
-        initial: usize,
-    ) anyerror!usize {
-        std.debug.assert(choices.len > 0);
-        return selectConfigOption(stdout, title, choices, initial);
-    }
-};
+pub const TuiSave = *const fn (?*anyopaque, loop_options.RunOptions) anyerror!void;
 
-fn realConfigSelector() ConfigSelector {
-    return .{ .context = undefined, .selectFn = RealConfigSelector.selectFn };
+pub fn shouldOpenStartupTui(
+    cli: loop_options.RunOptions,
+    effective: loop_options.RunOptions,
+    interactive: bool,
+) bool {
+    return !cli.skip_tui and effective.output_mode == .live and interactive;
 }
 
-fn runLoopConfig(
+fn loopTerminal(io: std.Io) bool {
+    return (std.Io.File.stdin().isTty(io) catch false) and
+        (std.Io.File.stdout().isTty(io) catch false);
+}
+
+const DefaultsSaver = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
+    path: ?[]const u8,
+    startup: bool = false,
+    diagnostic: ?*std.Io.Writer = null,
+
+    fn save(context: ?*anyopaque, run_settings: loop_options.RunOptions) !void {
+        const self: *DefaultsSaver = @ptrCast(@alignCast(context.?));
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        var settings = run_settings;
+        if (self.startup) {
+            try finalizeStartupSettings(
+                arena.allocator(),
+                self.io,
+                &settings,
+                null,
+                self.diagnostic.?,
+            );
+        }
+        const path_owned = if (self.path) |value|
+            try self.allocator.dupe(u8, value)
+        else
+            try loop_config.configPathAlloc(self.allocator);
+        const config = loop_config.Config.fromRunOptions(settings);
+        const saved = try loop_config.saveFullAtPath(self.allocator, self.io, path_owned, config);
+        self.allocator.free(saved);
+    }
+};
+
+fn runLoopTui(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    form: *loop_form.FormState,
     stdout: *std.Io.Writer,
     stderr: *std.Io.Writer,
-) !ExitCode {
-    var input = stdinDirectoryAcquirer(io);
-    return runLoopConfigWith(
-        allocator,
-        io,
-        stdout,
-        stderr,
-        input.acquirer(),
-        realConfigSelector(),
-        null,
-    );
+    runner: ?TuiRunner,
+    saver: ?*DefaultsSaver,
+) !loop_form.FormAction {
+    const save: ?TuiSave = if (saver != null) DefaultsSaver.save else null;
+    if (runner) |hook| return hook.runFn(hook.context, form, save, saver);
+    return loop_tui.runInteractive(allocator, io, form, stdout, stderr, save, saver);
+}
+
+fn cancelLoopTui(stdout: *std.Io.Writer) !ExitCode {
+    try stdout.writeAll("Cancelled.\n");
+    return .ok;
 }
 
 pub fn runLoopConfigWith(
@@ -1081,543 +1219,89 @@ pub fn runLoopConfigWith(
     io: std.Io,
     stdout: *std.Io.Writer,
     stderr: *std.Io.Writer,
-    acquirer: DirectoryAcquirer,
-    selector: ConfigSelector,
+    runner: ?TuiRunner,
     config_path: ?[]const u8,
 ) !ExitCode {
-    const effective_path = if (config_path) |p|
-        try allocator.dupe(u8, p)
-    else
-        try loop_config.configPathAlloc(allocator);
-    defer allocator.free(effective_path);
-    std.debug.assert(effective_path.len > 0);
-
-    var config: loop_config.Config = .{};
-    defer if (config.model) |model| allocator.free(model);
-    if (!try loadLoopConfigForEdit(allocator, io, effective_path, stderr, &config)) {
-        return .failure;
-    }
-
-    if (!acquirer.isInteractive()) {
+    if (runner == null and !loopTerminal(io)) {
         try stderr.writeAll("matcha loop config requires an interactive terminal.\n");
         return .usage;
     }
-
-    const discovery_binary = try chooseLoopBackend(
-        allocator,
-        io,
-        effective_path,
-        &config,
-        stdout,
-        selector,
-    );
-    defer if (discovery_binary) |v| allocator.free(v);
-
-    const model_code = try chooseConfigModelFromCatalog(
-        allocator,
-        io,
-        stdout,
-        stderr,
-        acquirer,
-        selector,
-        &config,
-        discovery_binary,
-    );
-    if (model_code != .ok) return model_code;
-
-    const limits_code = try promptConfigLimits(
-        allocator,
-        stdout,
-        stderr,
-        acquirer,
-        selector,
-        &config,
-    );
-    if (limits_code != .ok) return limits_code;
-
-    std.debug.assert(config.max_turns == null or config.max_turns.? > 0);
-    std.debug.assert(config.etiquette_reminder_every > 0);
-    std.debug.assert(config.schema_version >= 1);
-    return saveLoopConfig(allocator, io, effective_path, config, stdout, stderr);
-}
-
-fn promptConfigLimits(
-    allocator: std.mem.Allocator,
-    stdout: *std.Io.Writer,
-    stderr: *std.Io.Writer,
-    acquirer: DirectoryAcquirer,
-    selector: ConfigSelector,
-    config: *loop_config.Config,
-) !ExitCode {
-    const turns_code = try promptConfigMaxTurns(
-        allocator,
-        stdout,
-        stderr,
-        acquirer,
-        selector,
-        config,
-    );
-    if (turns_code != .ok) return turns_code;
-    const interval_code = try promptConfigEtiquetteInterval(
-        allocator,
-        stdout,
-        stderr,
-        acquirer,
-        config,
-    );
-    if (interval_code != .ok) return interval_code;
-    std.debug.assert(config.max_turns == null or config.max_turns.? > 0);
-    std.debug.assert(config.etiquette_reminder_every > 0);
-    return .ok;
-}
-
-fn loadLoopConfigForEdit(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    effective_path: []const u8,
-    stderr: *std.Io.Writer,
-    config: *loop_config.Config,
-) !bool {
-    std.debug.assert(effective_path.len > 0);
-    var parsed: ?std.json.Parsed(loop_config.Config) = loop_config.loadAtPathWithDiagnostic(
+    const effective_path = if (config_path) |value|
+        try allocator.dupe(u8, value)
+    else
+        try loop_config.configPathAlloc(allocator);
+    defer allocator.free(effective_path);
+    var loaded = loop_config.loadAtPathWithDiagnostic(
         allocator,
         io,
         effective_path,
         stderr,
-    ) catch return false;
-    defer if (parsed) |*value| value.deinit();
-    if (parsed) |*value| {
-        config.* = value.value;
-        if (config.model) |model| {
-            config.model = null;
-            config.model = try allocator.dupe(u8, model);
-            std.debug.assert(config.model.?.len == model.len);
-        }
-    }
-    std.debug.assert(config.max_turns == null or config.max_turns.? > 0);
-    std.debug.assert(config.etiquette_reminder_every > 0);
-    std.debug.assert(config.schema_version >= 1);
-    return true;
-}
-
-fn chooseLoopBackend(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    effective_path: []const u8,
-    config: *loop_config.Config,
-    stdout: *std.Io.Writer,
-    selector: ConfigSelector,
-) !?[]const u8 {
-    std.debug.assert(effective_path.len > 0);
-    const backend_choices = [_][]const u8{ "codex", "droid", "agy" };
-    const backend_index: usize = switch (config.backend) {
-        .codex => 0,
-        .droid => 1,
-        .agy => 2,
+    ) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => {
+            try stderr.print("Cannot load matcha loop defaults: {s}\n", .{@errorName(err)});
+            return .failure;
+        },
     };
-    std.debug.assert(backend_index < backend_choices.len);
-    const previous_backend = config.backend;
-    config.backend = switch (try selector.select(
-        stdout,
-        "Default harness",
-        &backend_choices,
-        backend_index,
-    )) {
-        0 => .codex,
-        1 => .droid,
-        2 => .agy,
-        else => unreachable,
-    };
-    if (config.backend != previous_backend) {
-        if (config.model) |old_model| allocator.free(old_model);
-        config.model = null;
-        return null;
+    defer if (loaded) |*document| document.deinit();
+    const config: loop_config.Config = if (loaded) |document| document.value else .{};
+    const settings = config.toRunOptions();
+    var form = loop_form.FormState.init(settings, .{}, .defaults_only);
+    defer form.deinit(allocator);
+    if (try runLoopTui(allocator, io, &form, stdout, stderr, runner, null) != .save_defaults) {
+        return cancelLoopTui(stdout);
     }
-    const backend_bin = config.backend_bin orelse return null;
-    const config_dir = std.fs.path.dirname(effective_path) orelse ".";
-    std.debug.assert(config_dir.len > 0);
-    std.debug.assert(config_dir.len <= effective_path.len);
-    const resolved = try loop_config.resolveExecutablePath(
-        allocator,
-        io,
-        config_dir,
-        backend_bin,
-    );
-    std.debug.assert(resolved.len > 0);
-    return resolved;
-}
-
-fn buildConfigModelChoices(
-    allocator: std.mem.Allocator,
-    models: []const loop_models.Model,
-    config: *const loop_config.Config,
-    model_choices: *std.ArrayList(ConfigModelChoice),
-) !usize {
-    try model_choices.append(allocator, .{
-        .id = null,
-        .label = "Harness default (no model override)",
-    });
-    var selected_model: usize = 0;
-    var has_saved_model = false;
-    for (models) |model| {
-        std.debug.assert(model.id.len > 0);
-        std.debug.assert(model.name.len > 0);
-        const label = try std.fmt.allocPrint(allocator, "{s} [{s}]", .{ model.name, model.id });
-        errdefer allocator.free(label);
-        const index = model_choices.items.len;
-        try model_choices.append(allocator, .{
-            .id = model.id,
-            .label = label,
-            .owns_label = true,
-        });
-        std.debug.assert(model_choices.items.len == index + 1);
-        if (config.model) |saved| if (std.mem.eql(u8, saved, model.id)) {
-            selected_model = index;
-            has_saved_model = true;
-        };
-    }
-    if (config.model) |saved| {
-        if (!has_saved_model) {
-            const label = try std.fmt.allocPrint(allocator, "Saved model [{s}]", .{saved});
-            errdefer allocator.free(label);
-            selected_model = model_choices.items.len;
-            try model_choices.append(allocator, .{
-                .id = saved,
-                .label = label,
-                .owns_label = true,
-            });
-        }
-    }
-    std.debug.assert(selected_model < model_choices.items.len);
-    return selected_model;
-}
-
-fn chooseConfigModelFromCatalog(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    stdout: *std.Io.Writer,
-    stderr: *std.Io.Writer,
-    acquirer: DirectoryAcquirer,
-    selector: ConfigSelector,
-    config: *loop_config.Config,
-    discovery_binary: ?[]const u8,
-) !ExitCode {
-    std.debug.assert(discovery_binary == null or discovery_binary.?.len > 0);
-    var catalog = try loop_models.load(allocator, io, config.backend, discovery_binary);
-    defer catalog.deinit(allocator);
-    std.debug.assert(catalog.items.items.len <= catalog.items.capacity);
-    var model_choices: std.ArrayList(ConfigModelChoice) = .empty;
-    defer {
-        for (model_choices.items) |choice| if (choice.owns_label) allocator.free(choice.label);
-        model_choices.deinit(allocator);
-    }
-    const selected_model = try buildConfigModelChoices(
-        allocator,
-        catalog.items.items,
-        config,
-        &model_choices,
-    );
-    std.debug.assert(selected_model < model_choices.items.len);
-    return chooseConfigModel(
-        allocator,
-        stdout,
-        stderr,
-        acquirer,
-        selector,
-        config,
-        &model_choices,
-        selected_model,
-    );
-}
-
-fn chooseConfigModel(
-    allocator: std.mem.Allocator,
-    stdout: *std.Io.Writer,
-    stderr: *std.Io.Writer,
-    acquirer: DirectoryAcquirer,
-    selector: ConfigSelector,
-    config: *loop_config.Config,
-    model_choices: *std.ArrayList(ConfigModelChoice),
-    selected_model: usize,
-) !ExitCode {
-    std.debug.assert(selected_model < model_choices.items.len);
-    const custom_model_choice = model_choices.items.len;
-    try model_choices.append(allocator, .{
-        .id = null,
-        .label = "Enter a custom model ID",
-        .custom = true,
-    });
-    std.debug.assert(custom_model_choice < model_choices.items.len);
-    const model_labels = try allocator.alloc([]const u8, model_choices.items.len);
-    defer allocator.free(model_labels);
-    for (model_choices.items, 0..) |choice, index| model_labels[index] = choice.label;
-    std.debug.assert(model_labels.len == model_choices.items.len);
-    const selected_choice = try selector.select(
-        stdout,
-        "Default model",
-        model_labels,
-        selected_model,
-    );
-    std.debug.assert(selected_choice <= custom_model_choice);
-    if (selected_choice == custom_model_choice) {
-        try stdout.writeAll("Model ID: ");
-        try stdout.flush();
-        const model_line = try readConfigLine(allocator, acquirer, stderr);
-        defer allocator.free(model_line);
-        const model_value = std.mem.trim(u8, model_line, " \t\r\n");
-        if (model_value.len == 0) {
-            try stderr.writeAll("Model ID cannot be empty.\n");
-            return .usage;
-        }
-        const owned_model = try allocator.dupe(u8, model_value);
-        if (config.model) |old_model| allocator.free(old_model);
-        config.model = owned_model;
-        std.debug.assert(config.model.?.len == model_value.len);
-        return .ok;
-    }
-    if (model_choices.items[selected_choice].id) |selected_id| {
-        const owned_model = try allocator.dupe(u8, selected_id);
-        if (config.model) |old_model| allocator.free(old_model);
-        config.model = owned_model;
-        std.debug.assert(config.model.?.len == selected_id.len);
-        return .ok;
-    }
-    if (config.model) |old_model| allocator.free(old_model);
-    config.model = null;
-    std.debug.assert(config.model == null);
-    return .ok;
-}
-
-fn promptConfigMaxTurns(
-    allocator: std.mem.Allocator,
-    stdout: *std.Io.Writer,
-    stderr: *std.Io.Writer,
-    acquirer: DirectoryAcquirer,
-    selector: ConfigSelector,
-    config: *loop_config.Config,
-) !ExitCode {
-    const turn_choices = [_][]const u8{ "unlimited", "set a maximum" };
-    std.debug.assert(turn_choices.len == 2);
-    const turn_selection = try selector.select(
-        stdout,
-        "Turn limit",
-        &turn_choices,
-        if (config.max_turns == null) 0 else 1,
-    );
-    std.debug.assert(turn_selection <= 1);
-    if (turn_selection == 0) {
-        config.max_turns = null;
-        std.debug.assert(config.max_turns == null);
-        return .ok;
-    }
-    try stdout.print("Maximum turns (current: {d}): ", .{config.max_turns orelse 10});
-    try stdout.flush();
-    const turns_line = try readConfigLine(allocator, acquirer, stderr);
-    defer allocator.free(turns_line);
-    const turns_value = std.mem.trim(u8, turns_line, " \t\r\n");
-    const parsed = std.fmt.parseInt(u32, turns_value, 10) catch {
-        try stderr.writeAll("Maximum turns must be a positive integer.\n");
-        return .usage;
-    };
-    std.debug.assert(turns_value.len <= turns_line.len);
-    if (parsed == 0) {
-        try stderr.writeAll("Maximum turns must be a positive integer.\n");
-        return .usage;
-    }
-    std.debug.assert(parsed > 0);
-    config.max_turns = parsed;
-    std.debug.assert(config.max_turns.? == parsed);
-    return .ok;
-}
-
-fn promptConfigEtiquetteInterval(
-    allocator: std.mem.Allocator,
-    stdout: *std.Io.Writer,
-    stderr: *std.Io.Writer,
-    acquirer: DirectoryAcquirer,
-    config: *loop_config.Config,
-) !ExitCode {
-    try stdout.print(
-        "Etiquette reminder interval (every N worker submissions, current: {d}): ",
-        .{config.etiquette_reminder_every},
-    );
-    try stdout.flush();
-    const etiquette_line = try readConfigLine(allocator, acquirer, stderr);
-    defer allocator.free(etiquette_line);
-    const etiquette_value = std.mem.trim(u8, etiquette_line, " \t\r\n");
-    const parsed = std.fmt.parseInt(u32, etiquette_value, 10) catch {
-        try stderr.writeAll("Etiquette reminder interval must be a positive integer.\n");
-        return .usage;
-    };
-    std.debug.assert(etiquette_value.len <= etiquette_line.len);
-    if (parsed == 0) {
-        try stderr.writeAll("Etiquette reminder interval must be a positive integer.\n");
-        return .usage;
-    }
-    std.debug.assert(parsed > 0);
-    config.etiquette_reminder_every = parsed;
-    std.debug.assert(config.etiquette_reminder_every == parsed);
-    return .ok;
-}
-
-fn saveLoopConfig(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    effective_path: []const u8,
-    config: loop_config.Config,
-    stdout: *std.Io.Writer,
-    stderr: *std.Io.Writer,
-) !ExitCode {
-    std.debug.assert(effective_path.len > 0);
-    std.debug.assert(config.etiquette_reminder_every > 0);
-    const saved_path = loop_config.saveAtPath(
-        allocator,
-        io,
-        try allocator.dupe(u8, effective_path),
-        config,
-    ) catch |err| {
+    var saver = DefaultsSaver{ .allocator = allocator, .io = io, .path = effective_path };
+    DefaultsSaver.save(&saver, form.run) catch |err| {
         try stderr.print("Cannot save matcha loop config: {s}\n", .{@errorName(err)});
         return .failure;
     };
-    defer allocator.free(saved_path);
-    std.debug.assert(saved_path.len > 0);
-    try stdout.print("Saved matcha loop defaults to {s}\n", .{saved_path});
+    try stdout.print("Saved matcha loop defaults to {s}\n", .{effective_path});
     return .ok;
 }
 
-fn selectConfigOption(
-    stdout: *std.Io.Writer,
-    title: []const u8,
-    choices: []const []const u8,
-    initial: usize,
-) !usize {
-    std.debug.assert(choices.len > 0);
-    std.debug.assert(title.len <= std.math.maxInt(u32));
-    var original: c.termios = undefined;
-    if (c.tcgetattr(c.STDIN_FILENO, &original) != 0) return error.TerminalSetupFailed;
-    var raw = original;
-    raw.lflag.ICANON = false;
-    raw.lflag.ECHO = false;
-    raw.cc[@backingInt(c.V.MIN)] = 1;
-    raw.cc[@backingInt(c.V.TIME)] = 0;
-    if (c.tcsetattr(c.STDIN_FILENO, .NOW, &raw) != 0) return error.TerminalSetupFailed;
-    defer _ = c.tcsetattr(c.STDIN_FILENO, .NOW, &original);
-
-    var selected = @min(initial, choices.len - 1);
-    std.debug.assert(selected < choices.len);
-    var first_visible = visibleMenuStart(selected, choices.len);
-    try drawConfigMenu(stdout, title, choices, selected, first_visible, false);
-    while (true) {
-        var byte: u8 = 0;
-        if (c.read(c.STDIN_FILENO, (&byte)[0..1], 1) != 1) return error.TerminalReadFailed;
-        if (byte == '\r' or byte == '\n') {
-            try stdout.writeByte('\n');
-            try stdout.flush();
-            return selected;
+fn resumeTuiPatch(
+    original: loop_options.ResumeOptions,
+    initial: loop_options.RunOptions,
+    settings: loop_options.RunOptions,
+) loop_options.ResumeOptions {
+    var patch = original;
+    patch.model = settings.model;
+    patch.model_explicit = true;
+    patch.reasoning_effort = settings.reasoning_effort;
+    patch.reasoning_explicit = true;
+    patch.context_mode = settings.context_mode;
+    patch.compact_threshold_pct = settings.compact_threshold_pct;
+    patch.compact_threshold_explicit = true;
+    patch.context_window = settings.context_window;
+    patch.context_window_explicit = true;
+    patch.turn_timeout_seconds = settings.turn_timeout_seconds;
+    patch.turn_timeout_explicit = true;
+    if (initial.sandbox != settings.sandbox or initial.yolo != settings.yolo) {
+        patch.policy_explicit = true;
+        patch.sandbox = settings.sandbox;
+        patch.yolo = settings.yolo;
+    }
+    patch.log_dir = settings.log_dir;
+    patch.log_dir_explicit = true;
+    patch.path_prepend = settings.path_prepend;
+    patch.path_prepend_explicit = true;
+    patch.env = settings.env;
+    patch.env_replace = true;
+    patch.env_files = settings.env_files;
+    if (settings.verify_enabled) {
+        if (initial.verifier != settings.verifier or
+            initial.verifier_explicit != settings.verifier_explicit)
+        {
+            patch.verifier_backend = settings.verifier;
+            patch.verifier_backend_explicit = true;
         }
-        if (byte == 3) return error.ConfigCancelled;
-        var changed = false;
-        if (byte == 0x1b) {
-            var poll_fd = c.pollfd{ .fd = c.STDIN_FILENO, .events = c.POLL.IN, .revents = 0 };
-            if (c.poll((&poll_fd)[0..1], 1, 80) > 0 and (poll_fd.revents & c.POLL.IN) != 0) {
-                var sequence: [2]u8 = undefined;
-                if (c.read(c.STDIN_FILENO, &sequence, 2) == 2 and sequence[0] == '[') {
-                    if (sequence[1] == 'A') {
-                        selected = if (selected == 0) choices.len - 1 else selected - 1;
-                        changed = true;
-                    } else if (sequence[1] == 'B') {
-                        selected = (selected + 1) % choices.len;
-                        changed = true;
-                    }
-                }
-            }
-        } else if (byte == 'k' or byte == 'K') {
-            selected = if (selected == 0) choices.len - 1 else selected - 1;
-            changed = true;
-        } else if (byte == 'j' or byte == 'J') {
-            selected = (selected + 1) % choices.len;
-            changed = true;
-        }
-        if (changed) {
-            std.debug.assert(selected < choices.len);
-            first_visible = visibleMenuStart(selected, choices.len);
-            try drawConfigMenu(stdout, title, choices, selected, first_visible, true);
-        }
+        patch.verifier_settings = settings.verifier_options;
+        patch.verifier_model_explicit = false;
+        patch.verifier_reasoning_explicit = false;
+        patch.verifier_bin_explicit = false;
     }
-}
-
-const ConfigModelChoice = struct {
-    id: ?[]const u8,
-    label: []const u8,
-    owns_label: bool = false,
-    custom: bool = false,
-};
-
-fn visibleMenuStart(selected: usize, count: usize) usize {
-    std.debug.assert(count > 0);
-    std.debug.assert(selected < count);
-    const visible_count = @min(count, 10);
-    if (selected >= visible_count) return selected - visible_count + 1;
-    return 0;
-}
-
-fn drawConfigMenu(
-    stdout: *std.Io.Writer,
-    title: []const u8,
-    choices: []const []const u8,
-    selected: usize,
-    first_visible: usize,
-    redraw: bool,
-) !void {
-    std.debug.assert(choices.len > 0);
-    const visible_count = @min(choices.len, 10);
-    const columns = configMenuColumns();
-    std.debug.assert(columns > 0);
-    std.debug.assert(selected < choices.len);
-    std.debug.assert(first_visible + visible_count <= choices.len);
-    if (redraw) {
-        try stdout.print("\x1b[{d}A\r\x1b[J", .{visible_count + 1});
-    }
-    var header_buffer: [512]u8 = undefined;
-    const header = try std.fmt.bufPrint(
-        &header_buffer,
-        "{s} ({d}/{d}; ↑/↓, Enter)",
-        .{ title, selected + 1, choices.len },
-    );
-    try stdout.writeAll(truncateUtf8(header, columns));
-    try stdout.writeByte('\n');
-    for (choices[first_visible .. first_visible + visible_count], first_visible..) |choice, index| {
-        try stdout.writeAll(if (index == selected) "> " else "  ");
-        try stdout.writeAll(truncateUtf8(choice, columns -| 2));
-        try stdout.writeByte('\n');
-    }
-    try stdout.flush();
-}
-
-fn configMenuColumns() usize {
-    var window: c.winsize = undefined;
-    if (c.ioctl(c.STDOUT_FILENO, c.T.IOCGWINSZ, &window) == 0 and window.col > 0) {
-        std.debug.assert(window.col > 0);
-        return window.col;
-    }
-    return 80;
-}
-
-fn readConfigLine(
-    allocator: std.mem.Allocator,
-    acquirer: DirectoryAcquirer,
-    stderr: *std.Io.Writer,
-) ![]const u8 {
-    return switch (acquirer.readLine(allocator)) {
-        .ok => |line| blk: {
-            std.debug.assert(line.len <= std.math.maxInt(u32));
-            break :blk line;
-        },
-        .err => |err| {
-            try stderr.print("Could not read configuration input: {s}\n", .{@tagName(err)});
-            return error.ConfigInputFailed;
-        },
-    };
+    return patch;
 }
 
 fn resolveLoopId(explicit_id: ?[]const u8, io: std.Io) ?[]const u8 {
@@ -1929,7 +1613,7 @@ pub fn writeLoopHelp(writer: *std.Io.Writer) std.Io.Writer.Error!void {
         \\matcha loop
         \\
         \\Usage:
-        \\  matcha loop [options]                  Run from configured prompt or piped stdin
+        \\  matcha loop [options]                  Open the startup form or run from piped stdin
         \\  matcha loop [options] <prompt> [options]
         \\  matcha loop --prompt-file <path> [options]
         \\  matcha loop config
@@ -1941,7 +1625,7 @@ pub fn writeLoopHelp(writer: *std.Io.Writer) std.Io.Writer.Error!void {
         \\
         \\Loop callbacks accept MATCHA_LOOP_ID when <id> is omitted.
         \\The default backend is codex; use -b to select droid or agy.
-        \\Use matcha loop config to edit user backend, model, turn, and etiquette reminder defaults.
+        \\Use matcha loop config to edit user defaults in the startup form.
         \\Run options --model, -b, --max-turns, and --unlimited override config defaults.
         \\Prompt may come from positional text, --prompt-file, or piped stdin.
         \\Options work before or after the prompt text.
@@ -1959,8 +1643,8 @@ pub fn writeLoopHelp(writer: *std.Io.Writer) std.Io.Writer.Error!void {
         \\Env values are literal; env files use KEY=VALUE lines and are flattened into snapshots.
         \\Configured PATH prefixes follow Matcha's callback binary directory in order.
         \\Resume uses saved settings and current ambient env; listed execution overrides persist.
-        \\Backend identities cannot change on resume; --config, prompts,
-        \\  and verifier args are run-only.
+        \\The worker backend cannot change on resume; --config, prompts,
+        \\  and worker args are run-only. Use resume -i for verifier settings.
         \\--log-dir creates fresh .log/.jsonl audit files for each invocation and resume.
         \\Audit logs preserve raw backend output; logging failures stop the loop.
         \\--sandbox <workspace-write|danger-full-access|backend-default> selects isolation.

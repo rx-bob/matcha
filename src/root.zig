@@ -24,6 +24,8 @@ pub const loop_config = @import("loop/loop_config.zig");
 pub const loop_summary = @import("loop/loop_summary.zig");
 pub const loop_store = @import("loop/loop_store.zig");
 pub const loop_stream = @import("loop/loop_stream.zig");
+pub const loop_tui_form = @import("loop/tui/form.zig");
+pub const loop_tui_render = @import("loop/tui/render.zig");
 
 pub const version = cli.version;
 

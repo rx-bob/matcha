@@ -32,6 +32,7 @@ test "loop help documents project configuration and resume controls" {
         "--context-window",
         "--configure",
         "--yes",
+        "startup form",
     }) |fragment| {
         try std.testing.expect(std.mem.indexOf(u8, help, fragment) != null);
     }
@@ -101,6 +102,8 @@ const ProjectWorkflowRunner = struct {
         else
             (if (repaired) self.repaired_worker else self.worker);
         try std.testing.expectEqual(expected_attempt, request.log_context.attempt.?);
+        const expected_timeout: ?u64 = if (repaired) 90_000 else 60_000;
+        try std.testing.expectEqual(expected_timeout, request.timeout_ms);
         try std.testing.expectEqualStrings(self.project, request.cwd.path);
         try std.testing.expectEqualStrings(expected_bin, request.argv[0]);
         try std.testing.expectEqualStrings(
@@ -330,6 +333,7 @@ test "offline project config drives real worker verifier logs and durable resume
         \\"model":"worker-model","reasoning_effort":"high","prompt_file":"task.md",
         \\"env_files":["project.env"],"path_prepend":["toolchain-bin"],"log_dir":"logs",
         \\"sandbox":"workspace-write","extra_backend_args":["--worker-only"],
+        \\"turn_timeout_seconds":60,
         \\"verifier":{"backend":"codex","backend_bin":"./verifier.sh","model":"verifier-model",
         \\"reasoning_effort":"medium","args":["--verifier-only"]}}}
     ;
@@ -491,6 +495,7 @@ test "offline project config drives real worker verifier logs and durable resume
                 "--verifier-reasoning-effort=xhigh",
                 "--sandbox=workspace-write",
                 "--log-dir=repair-logs",
+                "--turn-timeout=90s",
             },
             io,
             &out.writer,
@@ -504,6 +509,7 @@ test "offline project config drives real worker verifier logs and durable resume
     var repaired = try store.loadState(std.testing.allocator, id);
     defer repaired.deinit();
     try std.testing.expectEqualStrings(repaired_worker, repaired.value.backend_bin.?);
+    try std.testing.expectEqual(@as(?u64, 90), repaired.value.turn_timeout_seconds);
     try std.testing.expectEqualStrings(new_log_dir, repaired.value.log_dir.?);
     try std.testing.expectEqualStrings(new_toolchain, repaired.value.path_prepend[0]);
     const repair_invocation = try a.dupe(u8, repaired.value.last_invocation_id.?);
