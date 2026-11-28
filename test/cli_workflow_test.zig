@@ -25,6 +25,13 @@ test "loop help documents project configuration and resume controls" {
         "--yolo",
         "current ambient env",
         "logging failures",
+        "--context-mode",
+        "--fresh-context",
+        "--compact-threshold",
+        "--turn-timeout",
+        "--context-window",
+        "--configure",
+        "--yes",
     }) |fragment| {
         try std.testing.expect(std.mem.indexOf(u8, help, fragment) != null);
     }

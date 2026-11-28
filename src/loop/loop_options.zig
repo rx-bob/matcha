@@ -10,6 +10,7 @@ pub const SandboxPolicy = enum {
     @"backend-default",
 };
 pub const OutputMode = enum { live, quiet, json };
+pub const ContextMode = enum { @"continue", fresh };
 pub const LoopStatus = enum { complete, blocked };
 pub const EnvEntry = struct { key: []const u8, value: []const u8 };
 
@@ -53,6 +54,15 @@ pub const RunOptions = struct {
     log_dir: ?[]const u8 = null,
     extra_backend_args: []const []const u8 = &.{},
     etiquette_reminder_every: u32 = etiquette.default_reminder_every,
+    context_mode: ContextMode = .@"continue",
+    context_mode_explicit: bool = false,
+    compact_threshold_pct: ?u8 = null,
+    compact_threshold_explicit: bool = false,
+    context_window: ?u64 = null,
+    context_window_explicit: bool = false,
+    turn_timeout_seconds: ?u64 = null,
+    turn_timeout_explicit: bool = false,
+    skip_tui: bool = false,
 };
 
 pub fn deinitParsedRun(allocator: std.mem.Allocator, run: RunOptions) void {
@@ -85,6 +95,14 @@ pub const ResumeOptions = struct {
     verifier_reasoning_effort: ?[]const u8 = null,
     verifier_reasoning_explicit: bool = false,
     log_dir: ?[]const u8 = null,
+    configure: bool = false,
+    context_mode: ?ContextMode = null,
+    compact_threshold_pct: ?u8 = null,
+    compact_threshold_explicit: bool = false,
+    turn_timeout_seconds: ?u64 = null,
+    turn_timeout_explicit: bool = false,
+    context_window: ?u64 = null,
+    context_window_explicit: bool = false,
 };
 
 pub fn deinitParsedResume(allocator: std.mem.Allocator, parsed: ResumeOptions) void {
@@ -120,6 +138,10 @@ pub const LoopCommandResult = union(enum) { ok: LoopCommand, err: errors.CliErro
 const sandbox_usage = "--sandbox requires one of read-only, workspace-write, " ++
     "danger-full-access, or backend-default";
 const env_requirement = "--env requires KEY=VALUE with a valid name";
+const context_mode_usage = "--context-mode requires continue or fresh";
+const compact_threshold_usage = "--compact-threshold requires a percentage from 1 to 100, " ++
+    "optionally suffixed with %, or off/none to clear";
+const context_window_usage = "--context-window requires a positive token count";
 
 fn commandFailure(err: errors.CliError) LoopCommandResult {
     return .{ .err = err };
@@ -163,6 +185,35 @@ fn parseBackend(value: []const u8) ?BackendKind {
     return null;
 }
 
+pub fn parseContextMode(value: []const u8) ?ContextMode {
+    if (std.mem.eql(u8, value, "continue")) return .@"continue";
+    if (std.mem.eql(u8, value, "fresh")) return .fresh;
+    return null;
+}
+
+pub fn validCompactThreshold(percent: u8) bool {
+    return percent >= 1 and percent <= 100;
+}
+
+pub fn parseCompactPercent(value: []const u8) ?u8 {
+    if (value.len == 0) return null;
+    const digits = if (value[value.len - 1] == '%') value[0 .. value.len - 1] else value;
+    std.debug.assert(digits.len <= value.len);
+    if (digits.len == 0) return null;
+    const percent = parseInteger(u8, digits) orelse return null;
+    if (!validCompactThreshold(percent)) return null;
+    std.debug.assert(validCompactThreshold(percent));
+    return percent;
+}
+
+fn isCompactClear(value: []const u8) bool {
+    return std.mem.eql(u8, value, "off") or std.mem.eql(u8, value, "none");
+}
+
+fn isTimeoutClear(value: []const u8) bool {
+    return std.mem.eql(u8, value, "off") or std.mem.eql(u8, value, "unlimited");
+}
+
 fn parseRun(
     allocator: std.mem.Allocator,
     args: []const []const u8,
@@ -204,6 +255,17 @@ const RunParser = struct {
     turn_limit_explicit: bool = false,
     token_budget: ?u64 = null,
     timeout_seconds: ?u64 = null,
+    context_mode: ContextMode = .@"continue",
+    context_mode_explicit: bool = false,
+    explicit_continue: bool = false,
+    fresh_context_flag: bool = false,
+    compact_threshold_pct: ?u8 = null,
+    compact_threshold_explicit: bool = false,
+    context_window: ?u64 = null,
+    context_window_explicit: bool = false,
+    turn_timeout_seconds: ?u64 = null,
+    turn_timeout_explicit: bool = false,
+    skip_tui: bool = false,
     output_mode: OutputMode = .live,
     quiet_set: bool = false,
     json_set: bool = false,
@@ -459,12 +521,70 @@ const RunParser = struct {
 
     fn parseLimitArgument(self: *RunParser, index: *usize) ArgumentResult {
         std.debug.assert(index.* < self.args.len);
+        const context_result = self.parseContextArgument(index);
+        switch (context_result) {
+            .unmatched => {},
+            else => return context_result,
+        }
         const policy_result = self.parsePolicyArgument(index);
         switch (policy_result) {
             .unmatched => {},
             else => return policy_result,
         }
         return self.parseBudgetArgument(index);
+    }
+
+    fn parseContextArgument(self: *RunParser, index: *usize) ArgumentResult {
+        std.debug.assert(index.* < self.args.len);
+        const args = self.args;
+        const arg = args[index.*];
+        if (optionValue(args, index, "--context-mode")) |value| {
+            self.context_mode = parseContextMode(value) orelse
+                return argFailure(.{ .invalid_loop_arguments = context_mode_usage });
+            self.context_mode_explicit = true;
+            self.explicit_continue = self.context_mode == .@"continue";
+            std.debug.assert(self.context_mode_explicit);
+        } else if (std.mem.eql(u8, arg, "--fresh-context")) {
+            self.context_mode = .fresh;
+            self.context_mode_explicit = true;
+            self.fresh_context_flag = true;
+            std.debug.assert(self.context_mode == .fresh);
+        } else if (optionValue(args, index, "--compact-threshold")) |value| {
+            if (isCompactClear(value)) {
+                self.compact_threshold_pct = null;
+            } else {
+                self.compact_threshold_pct = parseCompactPercent(value) orelse
+                    return argFailure(.{ .invalid_loop_arguments = compact_threshold_usage });
+            }
+            self.compact_threshold_explicit = true;
+            std.debug.assert(self.compact_threshold_explicit);
+        } else if (optionValue(args, index, "--turn-timeout")) |value| {
+            if (isTimeoutClear(value)) {
+                self.turn_timeout_seconds = null;
+            } else {
+                const seconds = parseDuration(value) orelse
+                    return argFailure(.{ .invalid_duration = value });
+                if (seconds == 0) return argFailure(.{ .invalid_duration = value });
+                self.turn_timeout_seconds = seconds;
+                std.debug.assert(self.turn_timeout_seconds.? > 0);
+            }
+            self.turn_timeout_explicit = true;
+            std.debug.assert(self.turn_timeout_explicit);
+        } else if (optionValue(args, index, "--context-window")) |value| {
+            const tokens = parseInteger(u64, value) orelse
+                return argFailure(.{ .invalid_loop_arguments = context_window_usage });
+            if (tokens == 0) {
+                return argFailure(.{ .invalid_loop_arguments = context_window_usage });
+            }
+            self.context_window = tokens;
+            self.context_window_explicit = true;
+            std.debug.assert(self.context_window.? > 0);
+        } else if (std.mem.eql(u8, arg, "-y") or std.mem.eql(u8, arg, "--yes")) {
+            self.skip_tui = true;
+            std.debug.assert(self.skip_tui);
+        } else return .unmatched;
+        std.debug.assert(index.* <= args.len);
+        return .handled;
     }
 
     fn parsePolicyArgument(self: *RunParser, index: *usize) ArgumentResult {
@@ -583,6 +703,21 @@ const RunParser = struct {
                 .invalid_loop_arguments = "positional prompt and --prompt-file cannot be combined",
             });
         }
+        if (self.fresh_context_flag and self.explicit_continue) {
+            return commandFailure(.{
+                .invalid_loop_arguments = "--fresh-context cannot be combined with " ++
+                    "--context-mode continue",
+            });
+        }
+        if (self.context_mode == .fresh and
+            self.compact_threshold_explicit and
+            self.compact_threshold_pct != null)
+        {
+            return commandFailure(.{
+                .invalid_loop_arguments = "--compact-threshold cannot be combined with " ++
+                    "fresh context mode",
+            });
+        }
         std.debug.assert(self.output_mode != .quiet or self.quiet_set);
         if (self.buildPrompt()) |result| return result;
         return self.intoResult();
@@ -668,6 +803,15 @@ const RunParser = struct {
             .config_path = self.config_path,
             .log_dir = self.log_dir,
             .extra_backend_args = self.extra_args,
+            .context_mode = self.context_mode,
+            .context_mode_explicit = self.context_mode_explicit,
+            .compact_threshold_pct = self.compact_threshold_pct,
+            .compact_threshold_explicit = self.compact_threshold_explicit,
+            .context_window = self.context_window,
+            .context_window_explicit = self.context_window_explicit,
+            .turn_timeout_seconds = self.turn_timeout_seconds,
+            .turn_timeout_explicit = self.turn_timeout_explicit,
+            .skip_tui = self.skip_tui,
         } } };
     }
 };
@@ -802,6 +946,43 @@ fn applyResumeOption(
     } else if (optionValue(args, i, "--log-dir")) |value| {
         if (value.len == 0) return .{ .err = .{ .missing_value = "--log-dir" } };
         o.log_dir = value;
+    } else if (optionValue(args, i, "--context-mode")) |value| {
+        o.context_mode = parseContextMode(value) orelse
+            return .{ .err = .{ .invalid_loop_arguments = context_mode_usage } };
+        std.debug.assert(o.context_mode != null);
+    } else if (optionValue(args, i, "--compact-threshold")) |value| {
+        if (isCompactClear(value)) {
+            o.compact_threshold_pct = null;
+        } else {
+            o.compact_threshold_pct = parseCompactPercent(value) orelse
+                return .{ .err = .{ .invalid_loop_arguments = compact_threshold_usage } };
+        }
+        o.compact_threshold_explicit = true;
+        std.debug.assert(o.compact_threshold_explicit);
+    } else if (optionValue(args, i, "--turn-timeout")) |value| {
+        if (isTimeoutClear(value)) {
+            o.turn_timeout_seconds = null;
+        } else {
+            const seconds = parseDuration(value) orelse
+                return .{ .err = .{ .invalid_duration = value } };
+            if (seconds == 0) return .{ .err = .{ .invalid_duration = value } };
+            o.turn_timeout_seconds = seconds;
+            std.debug.assert(o.turn_timeout_seconds.? > 0);
+        }
+        o.turn_timeout_explicit = true;
+        std.debug.assert(o.turn_timeout_explicit);
+    } else if (optionValue(args, i, "--context-window")) |value| {
+        const tokens = parseInteger(u64, value) orelse
+            return .{ .err = .{ .invalid_loop_arguments = context_window_usage } };
+        if (tokens == 0) {
+            return .{ .err = .{ .invalid_loop_arguments = context_window_usage } };
+        }
+        o.context_window = tokens;
+        o.context_window_explicit = true;
+        std.debug.assert(o.context_window.? > 0);
+    } else if (std.mem.eql(u8, arg, "-i") or std.mem.eql(u8, arg, "--configure")) {
+        o.configure = true;
+        std.debug.assert(o.configure);
     } else if (std.mem.eql(u8, arg, "--objective")) {
         i.* += 1;
         if (i.* >= args.len or o.objective != null) {
@@ -861,8 +1042,12 @@ fn needsValue(arg: []const u8) bool {
         "--reasoning-effort",
         "--verifier-reasoning-effort",
         "--log-dir",
+        "--context-mode",
+        "--compact-threshold",
+        "--turn-timeout",
+        "--context-window",
     };
-    std.debug.assert(names.len == 10);
+    std.debug.assert(names.len == 14);
     for (names) |name| {
         std.debug.assert(name.len > 0);
         if (std.mem.eql(u8, arg, name)) return true;

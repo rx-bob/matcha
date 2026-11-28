@@ -1,11 +1,14 @@
 const std = @import("std");
 const subject = @import("../../src/loop/loop_options.zig");
 const BackendKind = subject.BackendKind;
+const ContextMode = subject.ContextMode;
 const OutputMode = subject.OutputMode;
 const SandboxPolicy = subject.SandboxPolicy;
 const deinitParsedResume = subject.deinitParsedResume;
 const deinitParsedRun = subject.deinitParsedRun;
+const parseCompactPercent = subject.parseCompactPercent;
 const parseLoopCommand = subject.parseLoopCommand;
+const validCompactThreshold = subject.validCompactThreshold;
 
 test "loop run parses backend, limits, prompt, and passthrough" {
     const r = parseLoopCommand(
@@ -423,4 +426,372 @@ test "run parser accepts repeatable environment and reasoning settings" {
     try std.testing.expectEqualStrings("bin-two", run_options.path_prepend[1]);
     try std.testing.expectEqualStrings("high", run_options.reasoning_effort.?);
     try std.testing.expectEqualStrings("medium", run_options.verifier_options.reasoning_effort.?);
+}
+
+test "run context mode flags record explicit selections" {
+    const a = std.testing.allocator;
+    for ([_][]const []const u8{
+        &.{ "task", "--context-mode", "fresh" },
+        &.{ "task", "--context-mode=fresh" },
+        &.{ "task", "--fresh-context" },
+    }) |args| {
+        const parsed = parseLoopCommand(a, args, true, "");
+        try std.testing.expect(parsed == .ok);
+        const run_options = parsed.ok.run;
+        defer deinitParsedRun(a, run_options);
+        try std.testing.expectEqual(ContextMode.fresh, run_options.context_mode);
+        try std.testing.expect(run_options.context_mode_explicit);
+        try std.testing.expect(run_options.compact_threshold_pct == null);
+        try std.testing.expect(!run_options.compact_threshold_explicit);
+        try std.testing.expect(!run_options.skip_tui);
+    }
+    const continued = parseLoopCommand(a, &.{ "task", "--context-mode=continue" }, true, "");
+    try std.testing.expect(continued == .ok);
+    defer deinitParsedRun(a, continued.ok.run);
+    try std.testing.expectEqual(ContextMode.@"continue", continued.ok.run.context_mode);
+    try std.testing.expect(continued.ok.run.context_mode_explicit);
+}
+
+test "run without context flags keeps continue defaults" {
+    const a = std.testing.allocator;
+    const parsed = parseLoopCommand(a, &.{"task"}, true, "");
+    try std.testing.expect(parsed == .ok);
+    const run_options = parsed.ok.run;
+    defer deinitParsedRun(a, run_options);
+    try std.testing.expectEqual(ContextMode.@"continue", run_options.context_mode);
+    try std.testing.expect(!run_options.context_mode_explicit);
+    try std.testing.expect(run_options.compact_threshold_pct == null);
+    try std.testing.expect(!run_options.compact_threshold_explicit);
+    try std.testing.expect(run_options.context_window == null);
+    try std.testing.expect(!run_options.context_window_explicit);
+    try std.testing.expect(run_options.turn_timeout_seconds == null);
+    try std.testing.expect(!run_options.turn_timeout_explicit);
+    try std.testing.expect(!run_options.skip_tui);
+}
+
+test "compact threshold parsing accepts percents and rejects out of range" {
+    try std.testing.expectEqual(@as(?u8, 1), parseCompactPercent("1"));
+    try std.testing.expectEqual(@as(?u8, 1), parseCompactPercent("1%"));
+    try std.testing.expectEqual(@as(?u8, 75), parseCompactPercent("75"));
+    try std.testing.expectEqual(@as(?u8, 75), parseCompactPercent("75%"));
+    try std.testing.expectEqual(@as(?u8, 100), parseCompactPercent("100"));
+    try std.testing.expectEqual(@as(?u8, 100), parseCompactPercent("100%"));
+    try std.testing.expect(parseCompactPercent("0") == null);
+    try std.testing.expect(parseCompactPercent("0%") == null);
+    try std.testing.expect(parseCompactPercent("101") == null);
+    try std.testing.expect(parseCompactPercent("-5") == null);
+    try std.testing.expect(parseCompactPercent("%") == null);
+    try std.testing.expect(parseCompactPercent("") == null);
+    try std.testing.expect(parseCompactPercent("7x") == null);
+    try std.testing.expect(parseCompactPercent("75%%") == null);
+    try std.testing.expect(validCompactThreshold(1));
+    try std.testing.expect(validCompactThreshold(100));
+    try std.testing.expect(!validCompactThreshold(0));
+    try std.testing.expect(!validCompactThreshold(101));
+}
+
+test "run compact threshold parses numbers percents and clear tokens" {
+    const a = std.testing.allocator;
+    for ([_][]const []const u8{
+        &.{ "task", "--compact-threshold", "80" },
+        &.{ "task", "--compact-threshold=80" },
+        &.{ "task", "--compact-threshold", "80%" },
+        &.{ "task", "--compact-threshold=80%" },
+    }) |args| {
+        const parsed = parseLoopCommand(a, args, true, "");
+        try std.testing.expect(parsed == .ok);
+        const run_options = parsed.ok.run;
+        defer deinitParsedRun(a, run_options);
+        try std.testing.expectEqual(@as(?u8, 80), run_options.compact_threshold_pct);
+        try std.testing.expect(run_options.compact_threshold_explicit);
+        try std.testing.expectEqual(ContextMode.@"continue", run_options.context_mode);
+    }
+    for ([_][]const []const u8{
+        &.{ "task", "--compact-threshold", "off" },
+        &.{ "task", "--compact-threshold=none" },
+    }) |args| {
+        const parsed = parseLoopCommand(a, args, true, "");
+        try std.testing.expect(parsed == .ok);
+        const run_options = parsed.ok.run;
+        defer deinitParsedRun(a, run_options);
+        try std.testing.expect(run_options.compact_threshold_pct == null);
+        try std.testing.expect(run_options.compact_threshold_explicit);
+    }
+    const fresh_clear = parseLoopCommand(
+        a,
+        &.{ "task", "--fresh-context", "--compact-threshold", "off" },
+        true,
+        "",
+    );
+    try std.testing.expect(fresh_clear == .ok);
+    defer deinitParsedRun(a, fresh_clear.ok.run);
+    try std.testing.expectEqual(ContextMode.fresh, fresh_clear.ok.run.context_mode);
+    try std.testing.expect(fresh_clear.ok.run.compact_threshold_pct == null);
+    try std.testing.expect(fresh_clear.ok.run.compact_threshold_explicit);
+}
+
+test "context mode and compact threshold combinations respect flag order" {
+    const a = std.testing.allocator;
+    const repeated = parseLoopCommand(
+        a,
+        &.{ "task", "--context-mode", "fresh", "--fresh-context" },
+        true,
+        "",
+    );
+    try std.testing.expect(repeated == .ok);
+    defer deinitParsedRun(a, repeated.ok.run);
+    try std.testing.expectEqual(ContextMode.fresh, repeated.ok.run.context_mode);
+    try std.testing.expect(repeated.ok.run.context_mode_explicit);
+    try std.testing.expect(repeated.ok.run.compact_threshold_pct == null);
+    try std.testing.expect(!repeated.ok.run.compact_threshold_explicit);
+
+    const continued = parseLoopCommand(
+        a,
+        &.{ "task", "--context-mode=continue", "--compact-threshold", "80" },
+        true,
+        "",
+    );
+    try std.testing.expect(continued == .ok);
+    defer deinitParsedRun(a, continued.ok.run);
+    try std.testing.expectEqual(ContextMode.@"continue", continued.ok.run.context_mode);
+    try std.testing.expectEqual(@as(?u8, 80), continued.ok.run.compact_threshold_pct);
+    try std.testing.expect(continued.ok.run.compact_threshold_explicit);
+
+    try std.testing.expect(switch (parseLoopCommand(
+        a,
+        &.{ "task", "--compact-threshold", "80", "--fresh-context" },
+        true,
+        "",
+    )) {
+        .err => |e| e == .invalid_loop_arguments,
+        else => false,
+    });
+}
+
+test "run turn timeout parses durations and clear tokens" {
+    const a = std.testing.allocator;
+    for ([_][]const []const u8{
+        &.{ "task", "--turn-timeout", "5m" },
+        &.{ "task", "--turn-timeout=5m" },
+        &.{ "task", "--turn-timeout", "90s" },
+        &.{ "task", "--turn-timeout=2h" },
+    }) |args| {
+        const parsed = parseLoopCommand(a, args, true, "");
+        try std.testing.expect(parsed == .ok);
+        const run_options = parsed.ok.run;
+        defer deinitParsedRun(a, run_options);
+        try std.testing.expect(run_options.turn_timeout_seconds != null);
+        try std.testing.expect(run_options.turn_timeout_seconds.? > 0);
+        try std.testing.expect(run_options.turn_timeout_explicit);
+        try std.testing.expect(run_options.timeout_seconds == null);
+    }
+    const five_minutes = parseLoopCommand(a, &.{ "task", "--turn-timeout", "5m" }, true, "");
+    try std.testing.expect(five_minutes == .ok);
+    defer deinitParsedRun(a, five_minutes.ok.run);
+    try std.testing.expectEqual(@as(?u64, 300), five_minutes.ok.run.turn_timeout_seconds);
+    for ([_][]const []const u8{
+        &.{ "task", "--turn-timeout", "off" },
+        &.{ "task", "--turn-timeout=unlimited" },
+    }) |args| {
+        const parsed = parseLoopCommand(a, args, true, "");
+        try std.testing.expect(parsed == .ok);
+        const run_options = parsed.ok.run;
+        defer deinitParsedRun(a, run_options);
+        try std.testing.expect(run_options.turn_timeout_seconds == null);
+        try std.testing.expect(run_options.turn_timeout_explicit);
+    }
+}
+
+test "run context window accepts positive token counts" {
+    const a = std.testing.allocator;
+    for ([_][]const []const u8{
+        &.{ "task", "--context-window", "200000" },
+        &.{ "task", "--context-window=200000" },
+    }) |args| {
+        const parsed = parseLoopCommand(a, args, true, "");
+        try std.testing.expect(parsed == .ok);
+        const run_options = parsed.ok.run;
+        defer deinitParsedRun(a, run_options);
+        try std.testing.expectEqual(@as(?u64, 200000), run_options.context_window);
+        try std.testing.expect(run_options.context_window_explicit);
+    }
+}
+
+test "run yes flags skip the startup tui" {
+    const a = std.testing.allocator;
+    for ([_][]const []const u8{
+        &.{ "task", "-y" },
+        &.{ "task", "--yes" },
+        &.{ "-y", "task" },
+    }) |args| {
+        const parsed = parseLoopCommand(a, args, true, "");
+        try std.testing.expect(parsed == .ok);
+        const run_options = parsed.ok.run;
+        defer deinitParsedRun(a, run_options);
+        try std.testing.expect(run_options.skip_tui);
+        try std.testing.expectEqual(ContextMode.@"continue", run_options.context_mode);
+    }
+}
+
+test "invalid context and timeout values return usage errors" {
+    const a = std.testing.allocator;
+    for ([_][]const []const u8{
+        &.{ "task", "--compact-threshold", "0" },
+        &.{ "task", "--compact-threshold=0%" },
+        &.{ "task", "--compact-threshold", "101" },
+        &.{ "task", "--compact-threshold=101%" },
+        &.{ "task", "--compact-threshold=bogus" },
+        &.{ "task", "--turn-timeout", "0s" },
+        &.{ "task", "--turn-timeout=0m" },
+        &.{ "task", "--turn-timeout=bogus" },
+        &.{ "task", "--context-window", "0" },
+        &.{ "task", "--context-window=bogus" },
+        &.{ "task", "--context-mode=bogus" },
+        &.{ "task", "--context-mode", "" },
+        &.{ "task", "--fresh-context", "--compact-threshold", "80" },
+        &.{ "task", "--context-mode=fresh", "--compact-threshold=80%" },
+        &.{ "task", "--fresh-context", "--context-mode", "continue" },
+        &.{ "task", "--context-mode=continue", "--fresh-context" },
+    }) |args| {
+        const parsed = parseLoopCommand(a, args, true, "");
+        try std.testing.expect(parsed == .err);
+    }
+    try std.testing.expect(switch (parseLoopCommand(
+        a,
+        &.{ "task", "--context-mode=sideways" },
+        true,
+        "",
+    )) {
+        .err => |e| e == .invalid_loop_arguments,
+        else => false,
+    });
+    try std.testing.expect(switch (parseLoopCommand(
+        a,
+        &.{ "task", "--turn-timeout", "0s" },
+        true,
+        "",
+    )) {
+        .err => |e| e == .invalid_duration,
+        else => false,
+    });
+    try std.testing.expect(switch (parseLoopCommand(
+        a,
+        &.{ "task", "--fresh-context", "--compact-threshold", "80" },
+        true,
+        "",
+    )) {
+        .err => |e| e == .invalid_loop_arguments,
+        else => false,
+    });
+}
+
+test "context and timeout flags reject missing trailing values" {
+    const a = std.testing.allocator;
+    for ([_][]const u8{
+        "--context-mode",
+        "--compact-threshold",
+        "--turn-timeout",
+        "--context-window",
+    }) |flag| {
+        try std.testing.expect(switch (parseLoopCommand(
+            a,
+            &.{ "task", flag },
+            true,
+            "",
+        )) {
+            .err => |e| e == .missing_value,
+            else => false,
+        });
+        try std.testing.expect(switch (parseLoopCommand(
+            a,
+            &.{ "resume", "id", flag },
+            true,
+            "",
+        )) {
+            .err => |e| e == .missing_value,
+            else => false,
+        });
+    }
+}
+
+test "resume parses configure and context patches" {
+    const a = std.testing.allocator;
+    const parsed = parseLoopCommand(
+        a,
+        &.{
+            "resume",
+            "--last",
+            "-i",
+            "--turn-timeout",
+            "10m",
+            "--context-mode",
+            "fresh",
+            "--compact-threshold",
+            "off",
+            "--context-window=200000",
+        },
+        true,
+        "",
+    );
+    try std.testing.expect(parsed == .ok);
+    const resume_options = parsed.ok.@"resume";
+    defer deinitParsedResume(a, resume_options);
+    try std.testing.expect(resume_options.last);
+    try std.testing.expect(resume_options.configure);
+    try std.testing.expect(resume_options.context_mode != null);
+    try std.testing.expectEqual(ContextMode.fresh, resume_options.context_mode.?);
+    try std.testing.expectEqual(@as(?u64, 600), resume_options.turn_timeout_seconds);
+    try std.testing.expect(resume_options.turn_timeout_explicit);
+    try std.testing.expect(resume_options.compact_threshold_pct == null);
+    try std.testing.expect(resume_options.compact_threshold_explicit);
+    try std.testing.expectEqual(@as(?u64, 200000), resume_options.context_window);
+    try std.testing.expect(resume_options.context_window_explicit);
+}
+
+test "resume defaults leave context patches untouched" {
+    const a = std.testing.allocator;
+    const parsed = parseLoopCommand(a, &.{ "resume", "id" }, true, "");
+    try std.testing.expect(parsed == .ok);
+    const resume_options = parsed.ok.@"resume";
+    defer deinitParsedResume(a, resume_options);
+    try std.testing.expect(!resume_options.configure);
+    try std.testing.expect(resume_options.context_mode == null);
+    try std.testing.expect(resume_options.compact_threshold_pct == null);
+    try std.testing.expect(!resume_options.compact_threshold_explicit);
+    try std.testing.expect(resume_options.turn_timeout_seconds == null);
+    try std.testing.expect(!resume_options.turn_timeout_explicit);
+    try std.testing.expect(resume_options.context_window == null);
+    try std.testing.expect(!resume_options.context_window_explicit);
+}
+
+test "resume configure long form and percent threshold parse" {
+    const a = std.testing.allocator;
+    const parsed = parseLoopCommand(
+        a,
+        &.{ "resume", "id", "--configure", "--compact-threshold", "60%", "--context-mode=continue" },
+        true,
+        "",
+    );
+    try std.testing.expect(parsed == .ok);
+    const resume_options = parsed.ok.@"resume";
+    defer deinitParsedResume(a, resume_options);
+    try std.testing.expect(resume_options.configure);
+    try std.testing.expectEqual(@as(?u8, 60), resume_options.compact_threshold_pct);
+    try std.testing.expect(resume_options.compact_threshold_explicit);
+    try std.testing.expectEqual(ContextMode.@"continue", resume_options.context_mode.?);
+}
+
+test "resume rejects invalid context and timeout patches" {
+    const a = std.testing.allocator;
+    for ([_][]const []const u8{
+        &.{ "resume", "id", "--context-mode", "bogus" },
+        &.{ "resume", "id", "--compact-threshold=0" },
+        &.{ "resume", "id", "--compact-threshold=101" },
+        &.{ "resume", "id", "--turn-timeout=0s" },
+        &.{ "resume", "id", "--context-window=0" },
+        &.{ "resume", "id", "--context-window=nope" },
+    }) |args| {
+        const parsed = parseLoopCommand(a, args, true, "");
+        try std.testing.expect(parsed == .err);
+    }
 }

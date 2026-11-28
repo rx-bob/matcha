@@ -1972,6 +1972,19 @@ pub fn writeLoopHelp(writer: *std.Io.Writer) std.Io.Writer.Error!void {
         \\Precedence: CLI > project > user defaults > built-ins.
         \\Prompt source: explicit > pipe > configured file.
         \\Prompt files and stdin are limited to 1 MiB; file paths in configs are source-relative.
+        \\Context and turn options (run): --context-mode <continue|fresh>, --fresh-context,
+        \\  --compact-threshold <1..100[%]|off|none>, --turn-timeout <duration>|off|unlimited,
+        \\  --context-window <tokens>, and -y|--yes to skip the startup form.
+        \\--fresh-context is shorthand for --context-mode fresh and skips session reuse.
+        \\--compact-threshold accepts 1..100 with an optional trailing % and defaults to off.
+        \\--turn-timeout accepts durations such as 90s, 10m, or 2h; zero is rejected.
+        \\--compact-threshold and --turn-timeout accept off to clear saved defaults;
+        \\  turn timeout also accepts unlimited.
+        \\Fresh context cannot be combined with a compact threshold percentage,
+        \\  and --fresh-context conflicts with --context-mode continue.
+        \\Resume patches: --context-mode <continue|fresh>, --compact-threshold <1..100[%]|off|none>,
+        \\  --turn-timeout <duration>|off|unlimited, --context-window <tokens>,
+        \\  and -i|--configure to open the startup form.
         \\Use matcha loop --help for this help.
         \\
     ;
