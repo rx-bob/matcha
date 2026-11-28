@@ -206,6 +206,7 @@ test "store reads legacy version one snapshots with historical shared execution 
     try std.testing.expect(legacy.value.context_window == null);
     try std.testing.expect(legacy.value.turn_timeout_seconds == null);
     try std.testing.expectEqual(@as(u8, 0), legacy.value.consecutive_turn_timeouts);
+    try std.testing.expectEqual(@as(u8, 0), legacy.value.consecutive_verifier_timeouts);
     try std.testing.expectEqual(@as(u64, 0), legacy.value.last_turn_input_tokens);
     try std.testing.expect(legacy.value.pending_handoff == null);
     try std.testing.expect(!legacy.value.last_turn_timed_out);
@@ -224,6 +225,7 @@ test "store reads legacy version one snapshots with historical shared execution 
     try std.testing.expect(legacy_two.value.context_window == null);
     try std.testing.expect(legacy_two.value.turn_timeout_seconds == null);
     try std.testing.expectEqual(@as(u8, 0), legacy_two.value.consecutive_turn_timeouts);
+    try std.testing.expectEqual(@as(u8, 0), legacy_two.value.consecutive_verifier_timeouts);
     try std.testing.expectEqual(@as(u64, 0), legacy_two.value.last_turn_input_tokens);
     try std.testing.expect(legacy_two.value.pending_handoff == null);
     try std.testing.expect(!legacy_two.value.last_turn_timed_out);
@@ -451,6 +453,7 @@ test "store round-trips context settings timeout counters and pending handoff" {
         .context_window = 200_000,
         .turn_timeout_seconds = 900,
         .consecutive_turn_timeouts = 1,
+        .consecutive_verifier_timeouts = 2,
         .last_turn_input_tokens = 123_456,
         .pending_handoff = "handoff \"quoted\"\nbody",
         .last_turn_timed_out = true,
@@ -463,6 +466,7 @@ test "store round-trips context settings timeout counters and pending handoff" {
     try std.testing.expectEqual(@as(?u64, 200_000), loaded.value.context_window);
     try std.testing.expectEqual(@as(?u64, 900), loaded.value.turn_timeout_seconds);
     try std.testing.expectEqual(@as(u8, 1), loaded.value.consecutive_turn_timeouts);
+    try std.testing.expectEqual(@as(u8, 2), loaded.value.consecutive_verifier_timeouts);
     try std.testing.expectEqual(@as(u64, 123_456), loaded.value.last_turn_input_tokens);
     try std.testing.expectEqualStrings(state.pending_handoff.?, loaded.value.pending_handoff.?);
     try std.testing.expect(loaded.value.last_turn_timed_out);
@@ -473,6 +477,7 @@ test "store round-trips context settings timeout counters and pending handoff" {
     cleared.context_window = null;
     cleared.turn_timeout_seconds = null;
     cleared.consecutive_turn_timeouts = 0;
+    cleared.consecutive_verifier_timeouts = 0;
     cleared.last_turn_input_tokens = 0;
     cleared.pending_handoff = null;
     cleared.last_turn_timed_out = false;
@@ -484,6 +489,7 @@ test "store round-trips context settings timeout counters and pending handoff" {
     try std.testing.expect(reloaded.value.context_window == null);
     try std.testing.expect(reloaded.value.turn_timeout_seconds == null);
     try std.testing.expectEqual(@as(u8, 0), reloaded.value.consecutive_turn_timeouts);
+    try std.testing.expectEqual(@as(u8, 0), reloaded.value.consecutive_verifier_timeouts);
     try std.testing.expectEqual(@as(u64, 0), reloaded.value.last_turn_input_tokens);
     try std.testing.expect(reloaded.value.pending_handoff == null);
     try std.testing.expect(!reloaded.value.last_turn_timed_out);

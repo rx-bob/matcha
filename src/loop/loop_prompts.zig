@@ -10,11 +10,14 @@ pub const PromptContext = struct {
     max_turns: ?u32,
     elapsed_seconds: u64,
     timeout_seconds: ?u64,
+    turn_timeout_seconds: ?u64 = null,
     blocked_strikes: u8,
     last_blocker_summary: ?[]const u8 = null,
     last_verifier_feedback: ?[]const u8 = null,
+    pending_handoff: ?[]const u8 = null,
     worker_completion_summary: ?[]const u8 = null,
     etiquette: ?[]const u8 = null,
+    last_turn_timed_out: bool = false,
 };
 
 pub const PromptKind = enum {
@@ -24,6 +27,7 @@ pub const PromptKind = enum {
     verifier,
     objective_updated,
     budget_limit,
+    handoff,
 };
 
 pub const RenderError = std.mem.Allocator.Error || std.Io.Writer.Error || error{
@@ -68,20 +72,21 @@ const PromptBuffers = struct {
     turns_limit: [16]u8 = undefined,
     timeout: [24]u8 = undefined,
     budget: [384]u8 = undefined,
+    timeout_section: [384]u8 = undefined,
 };
 
 fn buildReplacements(
     context: PromptContext,
     buffers: *PromptBuffers,
-    replacements: *[17]Replacement,
+    replacements: *[18]Replacement,
 ) RenderError!usize {
     std.debug.assert(context.loop_id.len > 0);
     var count: usize = 0;
     count = try buildBasicReplacements(context, buffers, replacements, count);
     count = try buildLimitReplacements(context, buffers, replacements, count);
-    const total = try buildSectionReplacements(context, replacements, count);
+    const total = try buildSectionReplacements(context, buffers, replacements, count);
     std.debug.assert(total <= replacements.len);
-    std.debug.assert(total >= 17);
+    std.debug.assert(total >= 18);
     for (replacements[0..total]) |item| {
         std.debug.assert(item.key.len > 0);
     }
@@ -94,7 +99,7 @@ fn buildReplacements(
 fn buildBasicReplacements(
     context: PromptContext,
     buffers: *PromptBuffers,
-    replacements: *[17]Replacement,
+    replacements: *[18]Replacement,
     start: usize,
 ) RenderError!usize {
     std.debug.assert(start + 6 <= replacements.len);
@@ -127,7 +132,7 @@ fn buildBasicReplacements(
 fn buildLimitReplacements(
     context: PromptContext,
     buffers: *PromptBuffers,
-    replacements: *[17]Replacement,
+    replacements: *[18]Replacement,
     start: usize,
 ) RenderError!usize {
     std.debug.assert(start + 4 <= replacements.len);
@@ -180,10 +185,11 @@ fn buildLimitReplacements(
 
 fn buildSectionReplacements(
     context: PromptContext,
-    replacements: *[17]Replacement,
+    buffers: *PromptBuffers,
+    replacements: *[18]Replacement,
     start: usize,
 ) RenderError!usize {
-    std.debug.assert(start + 7 <= replacements.len);
+    std.debug.assert(start + 8 <= replacements.len);
     var count = start;
     replacements[count] = .value("last_blocker_summary", context.last_blocker_summary orelse "");
     count += 1;
@@ -224,8 +230,40 @@ fn buildSectionReplacements(
         );
     std.debug.assert(count == start + 5);
     count += 1;
-    replacements[count] = .value("timeout_section", "");
+    replacements[count] = if (!context.last_turn_timed_out)
+        .value("timeout_section", "")
+    else blk: {
+        var notice: std.Io.Writer = .fixed(&buffers.timeout_section);
+        if (context.turn_timeout_seconds) |seconds| {
+            std.debug.assert(seconds > 0);
+            try notice.print(
+                "Previous turn timed out: the per-turn timeout of {d} seconds was " ++
+                    "exceeded and the watchdog stopped it. Continue with a smaller step, " ++
+                    "or report a blocker if the same stall would recur.\n",
+                .{seconds},
+            );
+        } else {
+            try notice.writeAll(
+                "Previous turn timed out: the per-turn timeout was exceeded and the " ++
+                    "watchdog stopped it. Continue with a smaller step, or report a " ++
+                    "blocker if the same stall would recur.\n",
+            );
+        }
+        break :blk .value("timeout_section", buffers.timeout_section[0..notice.end]);
+    };
+    std.debug.assert(replacements[count].part_count >= 1);
     std.debug.assert(count == start + 6);
+    count += 1;
+    const handoff = context.pending_handoff orelse "";
+    replacements[count] = if (handoff.len == 0)
+        .value("handoff_section", "")
+    else
+        .wrapped(
+            "handoff_section",
+            "<compaction_handoff>\n",
+            handoff,
+            "\n</compaction_handoff>",
+        );
     return count + 1;
 }
 
@@ -241,10 +279,11 @@ pub fn renderPrompt(
         .verifier => assets.loop_verifier.contents,
         .objective_updated => assets.loop_objective_updated.contents,
         .budget_limit => assets.loop_budget_limit.contents,
+        .handoff => assets.loop_handoff.contents,
     };
     std.debug.assert(template.len > 0);
     var buffers: PromptBuffers = .{};
-    var replacements: [17]Replacement = undefined;
+    var replacements: [18]Replacement = undefined;
     const count = try buildReplacements(context, &buffers, &replacements);
     std.debug.assert(count <= replacements.len);
     const active_replacements = replacements[0..count];

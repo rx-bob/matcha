@@ -4,6 +4,7 @@ pub const etiquette = @import("../etiquette/etiquette.zig");
 const loop_config = @import("loop_config.zig");
 pub const options = @import("loop_options.zig");
 pub const loop_log = @import("loop_log.zig");
+const loop_models = @import("loop_models.zig");
 const prompts = @import("loop_prompts.zig");
 pub const store_mod = @import("loop_store.zig");
 const stream = @import("loop_stream.zig");
@@ -144,6 +145,7 @@ pub fn run(services: Services, run_options: options.RunOptions) !ExitCode {
     std.debug.assert(state.context_window == run_options.context_window);
     std.debug.assert(state.turn_timeout_seconds == run_options.turn_timeout_seconds);
     std.debug.assert(state.consecutive_turn_timeouts == 0);
+    std.debug.assert(state.consecutive_verifier_timeouts == 0);
     std.debug.assert(state.last_turn_input_tokens == 0);
     std.debug.assert(state.pending_handoff == null);
     std.debug.assert(!state.last_turn_timed_out);
@@ -197,7 +199,8 @@ pub fn resumeLoopWithOptions(
     const cwd = try std.process.currentPathAlloc(services.io, a);
     const verifier_disabled = patch.verifier_bin_explicit or
         patch.verifier_model_explicit or
-        patch.verifier_reasoning_explicit;
+        patch.verifier_reasoning_explicit or
+        patch.verifier_backend_explicit or patch.verifier_settings != null;
     if (!state.verify_enabled and verifier_disabled) {
         return invalidResume(services, "verifier override", error.VerificationDisabled);
     }
@@ -240,7 +243,7 @@ pub fn resumeLoopWithOptions(
     return runExisting(services, run_options, id, true);
 }
 
-fn applyResumePatch(
+pub fn applyResumePatch(
     services: Services,
     state: *store_mod.LoopState,
     patch: options.ResumeOptions,
@@ -257,14 +260,24 @@ fn applyResumePatch(
             return try invalidResume(services, "--backend-bin", err);
         };
     }
+    if (patch.verifier_backend_explicit) {
+        state.verifier_backend = patch.verifier_backend;
+        state.verifier_override_present = patch.verifier_backend != null;
+    }
+    if (patch.verifier_settings) |settings| state.verifier_options = settings;
     if (patch.verifier_bin_explicit) {
-        state.verifier_options.backend_bin = if (patch.verifier_bin) |value|
-            loop_config.resolveExecutablePath(a, services.io, cwd, value) catch |err|
-                return try invalidResume(services, "--verifier-bin", err)
-        else
-            null;
+        state.verifier_options.backend_bin = patch.verifier_bin;
         state.verifier_options.backend_bin_explicit = true;
-        std.debug.assert(state.verifier_options.backend_bin_explicit);
+    }
+    if (patch.verifier_settings != null or patch.verifier_bin_explicit) {
+        if (state.verifier_options.backend_bin) |value| {
+            state.verifier_options.backend_bin = loop_config.resolveExecutablePath(
+                a,
+                services.io,
+                cwd,
+                value,
+            ) catch |err| return try invalidResume(services, "--verifier-bin", err);
+        }
     }
     if (patch.model_explicit) state.model = patch.model;
     if (patch.verifier_model_explicit) {
@@ -278,13 +291,18 @@ fn applyResumePatch(
     }
     if (try applyResumeEnvironment(services, state, patch, a, cwd)) |code| return code;
     if (try applyResumeContextSettings(services, state, patch)) |code| return code;
-    if (patch.sandbox != null or patch.yolo) state.policy_validation_enabled = true;
+    if (patch.policy_explicit or patch.sandbox != null or patch.yolo) {
+        state.policy_validation_enabled = true;
+    }
     if (patch.sandbox) |policy| {
         state.sandbox = policy;
         state.yolo = false;
     } else if (patch.yolo) {
         state.sandbox = null;
         state.yolo = true;
+    } else if (patch.policy_explicit) {
+        state.sandbox = null;
+        state.yolo = false;
     }
     return null;
 }
@@ -309,7 +327,14 @@ fn applyResumeContextSettings(
             return try invalidResume(services, "--turn-timeout", error.InvalidLimit);
         }
     }
-    if (patch.context_mode) |mode| state.context_mode = mode;
+    if (patch.context_mode) |mode| {
+        if (state.context_mode != mode) {
+            state.worker_context_restart_pending =
+                mode == .@"continue" and state.turns_completed > 0;
+            state.etiquette_submissions = 0;
+        }
+        state.context_mode = mode;
+    }
     if (patch.compact_threshold_explicit) {
         state.compact_threshold_pct = patch.compact_threshold_pct;
     }
@@ -320,6 +345,7 @@ fn applyResumeContextSettings(
     if (state.context_mode == .fresh) {
         state.worker_session_id = null;
         state.last_turn_input_tokens = 0;
+        state.pending_handoff = null;
     }
     std.debug.assert(state.context_mode == .@"continue" or state.context_mode == .fresh);
     std.debug.assert(state.context_mode != .fresh or state.worker_session_id == null);
@@ -339,6 +365,7 @@ fn applyResumeEnvironment(
     cwd: []const u8,
 ) !?ExitCode {
     std.debug.assert(cwd.len > 0);
+    if (patch.env_replace) state.env = &.{};
     for (patch.env_files) |file| {
         const resolved = try std.fs.path.resolve(a, &.{ cwd, file });
         std.debug.assert(resolved.len > 0);
@@ -369,6 +396,8 @@ fn applyResumeEnvironment(
         state.log_dir = std.fs.path.resolve(a, &.{ cwd, value }) catch |err| {
             return try invalidResume(services, "--log-dir", err);
         };
+    } else if (patch.log_dir_explicit) {
+        state.log_dir = null;
     }
     return null;
 }
@@ -521,6 +550,38 @@ pub fn runExisting(
 ) !ExitCode {
     const allocator = services.allocator;
     std.debug.assert(id.len > 0);
+    var model_catalog: ?loop_models.Catalog = null;
+    defer if (model_catalog) |*catalog| catalog.deinit(allocator);
+    const needs_context_window = run_options.context_mode == .@"continue" and
+        run_options.compact_threshold_pct != null;
+    if (needs_context_window and run_options.context_window == null and
+        run_options.backend == .codex)
+    {
+        model_catalog = try loop_models.load(
+            allocator,
+            services.io,
+            run_options.backend,
+            run_options.backend_bin,
+        );
+    }
+    const resolved_context_window: ?loop_models.ResolvedContextWindow = if (needs_context_window)
+        loop_models.resolveContextWindow(
+            run_options.context_window,
+            if (model_catalog) |*catalog| catalog else null,
+            run_options.model,
+        )
+    else
+        null;
+    if (resolved_context_window) |resolved| {
+        if (resolved.source == .fallback) {
+            const writer = services.stderr orelse services.stdout;
+            try writer.print(
+                "Context window metadata unavailable; using 300000-token fallback.\n",
+                .{},
+            );
+            try writer.flush();
+        }
+    }
     var open_failure: ?loop_log.OpenFailure = null;
     defer if (open_failure) |failure| failure.deinit(allocator);
     var log_pair: ?loop_log.Pair = if (run_options.log_dir) |directory|
@@ -562,7 +623,13 @@ pub fn runExisting(
             try stderr.flush();
         }
     }
-    const exit_code = runExistingBody(services, run_options, id, &log_pair) catch |err| {
+    const exit_code = runExistingBody(
+        services,
+        run_options,
+        id,
+        &log_pair,
+        resolved_context_window,
+    ) catch |err| {
         if (log_pair) |*pair| {
             if (pair.failure != null) {
                 return auditStopPair(services, id, run_options.log_dir.?, pair, err);
@@ -663,6 +730,7 @@ fn runExistingBody(
     run_options: options.RunOptions,
     id: []const u8,
     log_pair: *?loop_log.Pair,
+    resolved_context_window: ?loop_models.ResolvedContextWindow,
 ) !ExitCode {
     const allocator = services.allocator;
     std.debug.assert(id.len > 0);
@@ -684,12 +752,25 @@ fn runExistingBody(
         run_options.model,
         run_options.max_turns,
         elapsed_base_seconds,
+        initial_state.value.context_mode,
+        initial_state.value.compact_threshold_pct,
+        if (resolved_context_window) |window| window.tokens else null,
+        initial_state.value.turn_timeout_seconds,
+        initial_state.value.last_turn_input_tokens,
     );
     std.debug.assert(presenter.loop_id.len > 0);
     std.debug.assert(presenter.loop_id.len == id.len);
     defer presenter.deinit(allocator);
     try presenter.loopStarted(allocator);
-    return runTurnLoop(services, allocator, run_options, id, &presenter, log_pair);
+    return runTurnLoop(
+        services,
+        allocator,
+        run_options,
+        id,
+        &presenter,
+        log_pair,
+        resolved_context_window,
+    );
 }
 
 fn runTurnLoop(
@@ -699,11 +780,19 @@ fn runTurnLoop(
     id: []const u8,
     presenter: *stream.Presenter,
     log_pair: *?loop_log.Pair,
+    resolved_context_window: ?loop_models.ResolvedContextWindow,
 ) !ExitCode {
     var verifier_unconfirmed_attempts: u8 = 0;
     std.debug.assert(id.len > 0);
     std.debug.assert(presenter.loop_id.len > 0);
     std.debug.assert(log_pair.* == null or log_pair.*.?.invocation_id.len > 0);
+    if (run_options.context_mode == .@"continue") {
+        std.debug.assert(
+            (run_options.compact_threshold_pct == null) == (resolved_context_window == null),
+        );
+    } else {
+        std.debug.assert(resolved_context_window == null);
+    }
     var budget_wrapup_done = false;
     while (true) {
         var loaded = try services.store.loadState(services.allocator, id);
@@ -749,6 +838,7 @@ fn runTurnLoop(
             .session_prior = prompt_work.session_prior,
             .previous_status = current.status,
             .blocked_strikes_before = current.blocked_strikes,
+            .resolved_context_window = resolved_context_window,
         };
         const executed = try executeTurnWork(&work, prompt_work.prompt);
         switch (executed) {
@@ -772,6 +862,7 @@ fn missingWorkerSession(
     std.debug.assert(id.len > 0);
     if (plan.role != .worker or current.turns_completed == 0) return false;
     if (current.context_mode == .fresh) return false;
+    if (startsNewWorkerContext(current)) return false;
     std.debug.assert(plan.role == .worker or current.turns_completed == 0);
     std.debug.assert(current.turns_completed > 0);
     if (plan.session_id != null) return false;
@@ -855,6 +946,7 @@ const TurnWork = struct {
     session_prior: u32,
     previous_status: store_mod.LoopStatus,
     blocked_strikes_before: u8,
+    resolved_context_window: ?loop_models.ResolvedContextWindow,
 };
 
 const ExecutedTurn = union(enum) {
@@ -925,6 +1017,12 @@ fn terminalExit(
     }
 }
 
+fn startsNewWorkerContext(current: store_mod.LoopState) bool {
+    return current.pending_handoff != null or
+        (current.worker_session_id == null and
+            (current.worker_context_restart_pending or current.last_turn_timed_out));
+}
+
 fn planTurn(current: *const store_mod.LoopState, is_budget_wrapup: bool) TurnPlan {
     std.debug.assert(current.status == .active or current.status == .verifying);
     std.debug.assert(current.id.len > 0);
@@ -939,15 +1037,16 @@ fn planTurn(current: *const store_mod.LoopState, is_budget_wrapup: bool) TurnPla
         .budget_limit
     else if (current.turns_completed == 0)
         .initial
-    else if (fresh_worker)
+    else if (fresh_worker or startsNewWorkerContext(current.*))
         .fresh
     else
         .continuation;
     std.debug.assert(current.turns_completed +| 1 > 0);
     std.debug.assert(prompt_kind != .verifier or role == .verifier);
     std.debug.assert(!is_budget_wrapup or role == .worker);
-    std.debug.assert(prompt_kind != .fresh or fresh_worker);
-    const session_id: ?[]const u8 = if (role == .worker and !fresh_worker)
+    std.debug.assert(prompt_kind != .fresh or role == .worker);
+    const session_id: ?[]const u8 = if (role == .worker and !fresh_worker and
+        current.pending_handoff == null)
         current.worker_session_id
     else
         null;
@@ -1209,7 +1308,13 @@ fn executePreparedTurn(
         &event_context,
     );
     const active_pair: ?*loop_log.Pair = if (work.log_pair.*) |*pair| pair else null;
-    const retry_result = runWithRetries(services, request, active_pair, log_context) catch |err| {
+    const retry_result = runWithRetries(
+        services,
+        request,
+        active_pair,
+        log_context,
+        plan.role != .handoff,
+    ) catch |err| {
         return turnFailure(work, err);
     };
     if (retry_result.interrupted and retry_result.result == null) {
@@ -1240,6 +1345,11 @@ fn buildTurnRequest(
     std.debug.assert(work.id.len > 0);
     std.debug.assert(prompt.len > 0);
     std.debug.assert(loop_dir.len > 0);
+    const timeout_ms: ?u64 = if (work.current.turn_timeout_seconds) |seconds|
+        seconds *| 1000
+    else
+        null;
+    std.debug.assert(timeout_ms == null or timeout_ms.? > 0);
     var request = backend.TurnRequest{
         .allocator = services.allocator,
         .io = services.io,
@@ -1257,13 +1367,15 @@ fn buildTurnRequest(
         .diagnostics = services.stderr,
         .log_pair = if (work.log_pair.*) |*pair| pair else null,
         .log_context = log_context,
+        .timeout_ms = timeout_ms,
     };
     if (plan.role == .worker and work.current.context_mode != .fresh) {
         request.session_context = persist_context;
         request.on_session_id = PersistSessionContext.persist;
     }
     std.debug.assert(request.argv.len == argv.items.len);
-    std.debug.assert(plan.session_id == null or request.on_session_id != null);
+    std.debug.assert(plan.session_id == null or request.on_session_id != null or
+        plan.role == .handoff);
     return request;
 }
 
@@ -1324,12 +1436,23 @@ fn applyTurnResult(
     );
     after_turn.updated_at_ms = nowMilliseconds(services);
     if (plan.role == .worker) after_turn.objective_update_pending = false;
+    if (plan.role == .worker) after_turn.last_turn_input_tokens = result.last_input_tokens;
     std.debug.assert(!after_turn.objective_update_pending or plan.role != .worker);
     if (plan.role == .worker and after_turn.status == .active) {
         if (after_turn.blocked_strikes == work.blocked_strikes_before) {
             after_turn.blocked_strikes = 0;
             after_turn.last_blocker_summary = null;
         }
+    }
+    const interrupted = retry.interrupted or result.was_interrupted;
+    if (result.timed_out and !interrupted) {
+        return try recordTurnTimeout(work, &after_turn, result, elapsed_ms);
+    }
+    if (plan.role == .worker) {
+        after_turn.consecutive_turn_timeouts = 0;
+        after_turn.last_turn_timed_out = false;
+    } else if (plan.role == .verifier) {
+        after_turn.consecutive_verifier_timeouts = 0;
     }
     const wrapup_claimed_unverified_completion = plan.is_budget_wrapup and
         plan.role == .worker and
@@ -1344,7 +1467,6 @@ fn applyTurnResult(
         after_turn.status == .verifying and
         result.exit_code != 0 and
         !result.was_interrupted;
-    const interrupted = retry.interrupted or result.was_interrupted;
     applyScheduledWorkerEtiquette(
         &after_turn,
         plan.role,
@@ -1357,6 +1479,9 @@ fn applyTurnResult(
         return try recordTurnFailure(work, &after_turn, result, &retry, elapsed_ms);
     }
     try recordTurnSuccess(work, &after_turn, result, elapsed_ms);
+    if (shouldCompact(work, after_turn, result)) {
+        try runCompactionHandoff(work, &after_turn, result);
+    }
     if (plan.is_budget_wrapup and after_turn.status == .budget_limited) {
         const reason: BudgetFinish = if (wrapup_claimed_unverified_completion)
             .unverified_completion
@@ -1365,6 +1490,157 @@ fn applyTurnResult(
         return try finishBudgetLimited(services, work.presenter, &after_turn, reason);
     }
     return try handleVerifierDisposition(work, &after_turn, verifier_unconfirmed_attempts);
+}
+
+fn shouldCompact(
+    work: *const TurnWork,
+    state: store_mod.LoopState,
+    result: *const backend.TurnExecutionResult,
+) bool {
+    const threshold = state.compact_threshold_pct orelse return false;
+    const window = work.resolved_context_window orelse return false;
+    if (state.context_mode != .@"continue" or work.plan.role != .worker or
+        work.plan.is_budget_wrapup or state.status != .active or state.worker_session_id == null)
+        return false;
+    std.debug.assert(threshold > 0 and threshold <= 100);
+    std.debug.assert(window.tokens > 0);
+    return compactionThresholdReached(result.last_input_tokens, window.tokens, threshold);
+}
+
+pub fn compactionThresholdReached(
+    last_input_tokens: u64,
+    window_tokens: u64,
+    threshold_pct: u8,
+) bool {
+    std.debug.assert(window_tokens > 0);
+    std.debug.assert(threshold_pct > 0 and threshold_pct <= 100);
+    const scaled_input = @as(u128, last_input_tokens) * @as(u128, 100);
+    const scaled_window = @as(u128, window_tokens) * @as(u128, threshold_pct);
+    std.debug.assert(scaled_input / 100 == @as(u128, last_input_tokens));
+    return scaled_input >= scaled_window;
+}
+
+fn runCompactionHandoff(
+    work: *const TurnWork,
+    state: *store_mod.LoopState,
+    worker_result: *const backend.TurnExecutionResult,
+) !void {
+    const services = work.services;
+    const allocator = services.allocator;
+    const window = work.resolved_context_window orelse return;
+    const threshold = state.compact_threshold_pct orelse return;
+    const session_id = state.worker_session_id orelse return;
+    std.debug.assert(work.plan.role == .worker);
+    std.debug.assert(state.context_mode == .@"continue");
+    std.debug.assert(state.status == .active);
+    std.debug.assert(session_id.len > 0);
+    const handoff_plan: TurnPlan = .{
+        .role = .handoff,
+        .turn_number = state.turns_completed,
+        .execution = roleSettings(state.*, .handoff),
+        .turn_backend = state.backend,
+        .session_id = session_id,
+        .prompt_kind = .handoff,
+        .is_budget_wrapup = false,
+    };
+    std.debug.assert(handoff_plan.turn_number > 0);
+    const context = promptContext(services, state.*, handoff_plan.turn_number, null);
+    const prompt = try prompts.renderPrompt(allocator, .handoff, context);
+    defer allocator.free(prompt);
+    var handoff_work = work.*;
+    handoff_work.current = state.*;
+    handoff_work.plan = handoff_plan;
+    handoff_work.session_active = state.etiquette_active;
+    handoff_work.session_prior = state.etiquette_submissions;
+    handoff_work.previous_status = state.status;
+    const execution = try executeTurnWork(&handoff_work, prompt);
+    var handoff_result: ?backend.TurnExecutionResult = null;
+    var elapsed_ms: u64 = 0;
+    switch (execution) {
+        .finished => {},
+        .retry => |retry| {
+            elapsed_ms = retry.elapsed_ms;
+            handoff_result = retry.run.result;
+            if (handoff_result == null) {
+                std.debug.assert(retry.run.interrupted or retry.run.exhausted);
+            }
+        },
+    }
+    defer if (handoff_result) |*result| result.deinit();
+    const result = if (handoff_result) |*value| value else null;
+    const succeeded = if (result) |value|
+        !value.timed_out and value.exit_code == 0 and !value.was_interrupted
+    else
+        false;
+    const candidate_text = if (result) |value| value.last_assistant_text else null;
+    const has_handoff_text = succeeded and candidate_text != null and
+        std.mem.trim(u8, candidate_text.?, " \t\r\n").len > 0;
+    const assistant_text = if (has_handoff_text)
+        candidate_text.?
+    else if (worker_result.last_assistant_text) |text|
+        text
+    else
+        "Handoff unavailable; inspect the latest turn summary and current worktree.";
+    const pending = try allocator.dupe(u8, assistant_text);
+    errdefer allocator.free(pending);
+    state.pending_handoff = pending;
+    state.worker_session_id = null;
+    state.last_turn_input_tokens = 0;
+    state.etiquette_submissions = 0;
+    state.updated_at_ms = nowMilliseconds(services);
+    if (result) |value| {
+        state.tokens_used +|= value.tokens_used;
+        try services.store.appendTurnLog(allocator, work.id, .{
+            .turn = state.turns_completed,
+            .role = .handoff,
+            .backend = state.backend,
+            .session_id = session_id,
+            .tokens_delta = value.tokens_used,
+            .duration_ms = elapsed_ms,
+            .outcome = if (value.timed_out)
+                .timed_out
+            else if (succeeded)
+                .continued
+            else
+                .@"error",
+            .summary = assistant_text,
+        });
+    } else {
+        try services.store.appendTurnLog(allocator, work.id, .{
+            .turn = state.turns_completed,
+            .role = .handoff,
+            .backend = state.backend,
+            .session_id = session_id,
+            .duration_ms = elapsed_ms,
+            .outcome = .@"error",
+            .summary = assistant_text,
+        });
+    }
+    try services.store.saveState(allocator, state.*);
+    if (result) |value| {
+        if (value.timed_out) {
+            try work.presenter.turnTimedOut(
+                allocator,
+                state.turn_timeout_seconds orelse 1,
+                false,
+            );
+        }
+        try work.presenter.turnCompleted(
+            allocator,
+            state.status,
+            value.tokens_used,
+            elapsed_ms,
+        );
+    }
+    try work.presenter.compactionRotated(
+        allocator,
+        worker_result.last_input_tokens,
+        window.tokens,
+        threshold,
+        !has_handoff_text,
+    );
+    allocator.free(pending);
+    state.pending_handoff = null;
 }
 
 fn logTurnCompletion(
@@ -1486,6 +1762,98 @@ fn recordTurnFailure(
     return .failure;
 }
 
+fn recordTurnTimeout(
+    work: *const TurnWork,
+    after_turn: *store_mod.LoopState,
+    result: *const backend.TurnExecutionResult,
+    elapsed_ms: u64,
+) !?ExitCode {
+    const services = work.services;
+    const plan = work.plan;
+    std.debug.assert(result.timed_out);
+    std.debug.assert(plan.turn_number > 0);
+    std.debug.assert(after_turn.turns_completed >= work.current.turns_completed);
+    const timeout_seconds = work.current.turn_timeout_seconds;
+    const summary = if (timeout_seconds) |seconds|
+        try std.fmt.allocPrint(services.allocator, "Turn timed out after {d}s.", .{seconds})
+    else
+        try services.allocator.dupe(u8, "Turn timed out.");
+    defer services.allocator.free(summary);
+    if (work.log_pair.*) |*pair| {
+        try pair.recordContext(
+            services.allocator,
+            services.io,
+            work.id,
+            turnLogContext(plan),
+            "timeout",
+            summary,
+        );
+        try pair.sync(services.io, .turn_sync);
+    }
+    try services.store.appendTurnLog(services.allocator, work.id, .{
+        .turn = plan.turn_number,
+        .role = plan.role,
+        .backend = plan.turn_backend,
+        .session_id = loggedSessionId(&plan, after_turn, result),
+        .tokens_delta = result.tokens_used,
+        .duration_ms = elapsed_ms,
+        .outcome = .timed_out,
+        .summary = summary,
+    });
+    if (plan.role == .worker) {
+        after_turn.consecutive_turn_timeouts +|= 1;
+        after_turn.consecutive_verifier_timeouts = 0;
+        after_turn.last_turn_timed_out = true;
+        if (after_turn.worker_session_id == null) {
+            after_turn.worker_context_restart_pending = true;
+        }
+    } else if (plan.role == .verifier) {
+        std.debug.assert(work.current.status == .verifying);
+        after_turn.status = .verifying;
+        after_turn.last_verifier_feedback = work.current.last_verifier_feedback;
+        after_turn.blocked_strikes = work.current.blocked_strikes;
+        after_turn.consecutive_verifier_timeouts +|= 1;
+    }
+    after_turn.updated_at_ms = nowMilliseconds(services);
+    try services.store.saveState(services.allocator, after_turn.*);
+    if (timeout_seconds) |seconds| {
+        const pauses = if (plan.role == .worker)
+            after_turn.consecutive_turn_timeouts >= 2
+        else if (plan.role == .verifier)
+            after_turn.consecutive_verifier_timeouts >= 2
+        else
+            false;
+        try work.presenter.turnTimedOut(services.allocator, seconds, pauses);
+    }
+    try work.presenter.turnCompleted(
+        services.allocator,
+        after_turn.status,
+        result.tokens_used,
+        elapsed_ms,
+    );
+    if (plan.is_budget_wrapup and plan.role == .worker) {
+        return try finishBudgetLimited(services, work.presenter, after_turn, .wrapup_failed);
+    }
+    if (plan.role == .verifier and after_turn.consecutive_verifier_timeouts < 2) return null;
+    if (plan.role == .worker and after_turn.consecutive_turn_timeouts < 2) return null;
+    const reason = if (timeout_seconds) |seconds|
+        try std.fmt.allocPrint(
+            services.allocator,
+            "Loop {s} paused after 2 consecutive {s} turn timeouts of {d}s each. " ++
+                "Raise --turn-timeout or reduce the work per turn.",
+            .{ work.id, @tagName(plan.role), seconds },
+        )
+    else
+        try std.fmt.allocPrint(
+            services.allocator,
+            "Loop {s} paused after 2 consecutive {s} turn timeouts. " ++
+                "Raise --turn-timeout or reduce the work per turn.",
+            .{ work.id, @tagName(plan.role) },
+        );
+    defer services.allocator.free(reason);
+    return try pauseLoop(services, work.presenter, work.id, reason);
+}
+
 fn recordTurnSuccess(
     work: *const TurnWork,
     after_turn: *store_mod.LoopState,
@@ -1515,6 +1883,10 @@ fn recordTurnSuccess(
     });
     const clears_feedback = plan.prompt_kind == .continuation or plan.prompt_kind == .fresh;
     if (plan.role == .worker and clears_feedback) after_turn.last_verifier_feedback = null;
+    if (plan.role == .worker) {
+        if (after_turn.pending_handoff != null) after_turn.pending_handoff = null;
+        after_turn.worker_context_restart_pending = false;
+    }
     try services.store.saveState(services.allocator, after_turn.*);
     if (after_turn.status != work.previous_status) {
         if (work.log_pair.*) |*pair| {
@@ -1589,6 +1961,7 @@ fn runWithRetries(
     request: backend.TurnRequest,
     log_pair: ?*loop_log.Pair,
     log_context: loop_log.Pair.Context,
+    allow_retries: bool,
 ) !RetryRun {
     const delays_ms = [_]u64{ 5000, 15000, 45000 };
     std.debug.assert(request.argv.len > 0);
@@ -1634,6 +2007,8 @@ fn runWithRetries(
         if (result.was_interrupted or signalWasCaught()) {
             return .{ .result = result, .interrupted = true };
         }
+        if (result.timed_out) return .{ .result = result };
+        if (!allow_retries) return .{ .result = result };
         if (retry_index == delays_ms.len) return .{ .result = result, .exhausted = true };
 
         result.deinit();
@@ -1814,11 +2189,14 @@ fn promptContext(
         .max_turns = state.max_turns,
         .elapsed_seconds = (current_ms -| state.started_at_ms) / 1000,
         .timeout_seconds = state.timeout_seconds,
+        .turn_timeout_seconds = state.turn_timeout_seconds,
         .blocked_strikes = state.blocked_strikes,
         .last_blocker_summary = state.last_blocker_summary,
         .last_verifier_feedback = state.last_verifier_feedback,
+        .pending_handoff = state.pending_handoff,
         .worker_completion_summary = state.completion_summary,
         .etiquette = etiquette_text,
+        .last_turn_timed_out = state.last_turn_timed_out,
     };
 }
 

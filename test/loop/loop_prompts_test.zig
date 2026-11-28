@@ -33,6 +33,7 @@ test "renders all six prompt kinds with unlimited and bounded budget context" {
         .verifier,
         .objective_updated,
         .budget_limit,
+        .handoff,
     };
     for (kinds) |kind| {
         const rendered = try renderPrompt(allocator, kind, context);
@@ -60,6 +61,17 @@ test "renders all six prompt kinds with unlimited and bounded budget context" {
     try std.testing.expect(std.mem.indexOf(u8, bounded, "Token budget: 5000") != null);
     try std.testing.expect(std.mem.indexOf(u8, bounded, "Turn limit: 12") != null);
     try std.testing.expect(std.mem.indexOf(u8, bounded, "Timeout: 600 seconds") != null);
+}
+
+test "continuation injects a one-shot compaction handoff block" {
+    const allocator = std.testing.allocator;
+    var context = testContext("continue objective");
+    context.pending_handoff = "Completed step A. Next: implement step B.";
+    const rendered = try renderContinuationPrompt(allocator, context);
+    defer allocator.free(rendered);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "<compaction_handoff>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, context.pending_handoff.?) != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "</compaction_handoff>") != null);
 }
 
 test "objective replacement is single pass and verifier findings are exact" {
@@ -181,6 +193,41 @@ test "fresh prompt omits blocker and timeout notices when unused" {
     try std.testing.expect(
         std.mem.indexOf(u8, blocked, "Last blocker report:\nnetwork unavailable\n") != null,
     );
+}
+
+test "timeout notice renders only after a timed-out turn for fresh and continuation" {
+    const allocator = std.testing.allocator;
+    var context = testContext("finish the timeout work");
+    context.turn_timeout_seconds = 600;
+    const kinds = [_]PromptKind{ .continuation, .fresh };
+    for (kinds) |kind| {
+        const silent = try renderPrompt(allocator, kind, context);
+        defer allocator.free(silent);
+        try std.testing.expect(std.mem.indexOf(u8, silent, "{{") == null);
+        try std.testing.expect(std.mem.indexOf(u8, silent, "timed out") == null);
+        try std.testing.expect(std.mem.indexOf(u8, silent, "per-turn timeout") == null);
+    }
+
+    context.last_turn_timed_out = true;
+    for (kinds) |kind| {
+        const noticed = try renderPrompt(allocator, kind, context);
+        defer allocator.free(noticed);
+        try std.testing.expect(std.mem.indexOf(u8, noticed, "{{") == null);
+        try std.testing.expect(std.mem.indexOf(u8, noticed, "timed out") != null);
+        try std.testing.expect(std.mem.indexOf(u8, noticed, "600 seconds") != null);
+        try std.testing.expect(std.mem.indexOf(u8, noticed, "smaller step") != null);
+    }
+
+    context.turn_timeout_seconds = null;
+    const unbounded = try renderContinuationPrompt(allocator, context);
+    defer allocator.free(unbounded);
+    try std.testing.expect(std.mem.indexOf(u8, unbounded, "timed out") != null);
+    try std.testing.expect(std.mem.indexOf(u8, unbounded, "per-turn timeout") != null);
+
+    context.last_turn_timed_out = false;
+    const reset = try renderContinuationPrompt(allocator, context);
+    defer allocator.free(reset);
+    try std.testing.expect(std.mem.indexOf(u8, reset, "timed out") == null);
 }
 
 test "fresh prompt appends etiquette text identically to initial" {

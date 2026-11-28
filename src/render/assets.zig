@@ -86,6 +86,11 @@ pub const loop_budget_limit: TextAsset = .{
     .contents = @embedFile("../../prompts/loop_budget_limit.md"),
 };
 
+pub const loop_handoff: TextAsset = .{
+    .name = "loop_handoff.md",
+    .contents = @embedFile("../../prompts/loop_handoff.md"),
+};
+
 pub const required_assets = [_]TextAsset{
     plan_js,
     plan_css,
@@ -102,6 +107,7 @@ pub const required_assets = [_]TextAsset{
     loop_verifier,
     loop_objective_updated,
     loop_budget_limit,
+    loop_handoff,
 };
 
 pub const themes = [_]ThemeAsset{

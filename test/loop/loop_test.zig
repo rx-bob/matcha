@@ -324,6 +324,7 @@ test "resume patches persist context mode compaction window and turn timeout" {
         .compact_threshold_pct = 90,
         .context_window = 100_000,
         .turn_timeout_seconds = 60,
+        .turns_completed = 2,
         .started_at_ms = 1,
         .updated_at_ms = 1,
     });
@@ -1145,6 +1146,296 @@ test "three retry delays run before exhausted backend turn pauses with diagnosti
     const log = try store.readRecentTurnLog(std.testing.allocator, id.?, 1);
     defer allocator.free(log);
     try std.testing.expect(std.mem.indexOf(u8, log, "transient backend outage") != null);
+}
+
+test "single worker turn timeout continues with a timeout notice and no backoff" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer allocator.free(root);
+    var store = try store_mod.Store.init(allocator, std.testing.io, root);
+    defer store.deinit(std.testing.allocator);
+    var environment = std.process.Environ.Map.init(allocator);
+    defer environment.deinit();
+    var output = std.Io.Writer.Allocating.init(allocator);
+    defer output.deinit();
+    var sleeper = FakeSleeper{ .allocator = allocator };
+    defer sleeper.deinit();
+    var fake = FakeRunner{
+        .store = &store,
+        .script = &.{ .worker_timeout, .worker_complete },
+        .no_session_id = true,
+    };
+    defer fake.deinit(allocator);
+    const exit_code = try run(.{
+        .allocator = allocator,
+        .io = std.testing.io,
+        .store = &store,
+        .parent_environment = &environment,
+        .runner = fake.runner(),
+        .stdout = &output.writer,
+        .sleeper = sleeper.sleeper(),
+    }, .{
+        .backend = .codex,
+        .verify_enabled = false,
+        .prompt = "Recover from a stalled turn.",
+        .turn_timeout_seconds = 120,
+    });
+    try std.testing.expectEqual(ExitCode.ok, exit_code);
+    try std.testing.expectEqual(@as(usize, 2), fake.calls.items.len);
+    try std.testing.expect(fake.calls.items[1].session_id_absent);
+    try std.testing.expectEqual(@as(usize, 0), sleeper.delays.items.len);
+    try std.testing.expectEqual(@as(?u64, 120_000), fake.calls.items[0].timeout_ms);
+    try std.testing.expectEqual(@as(?u64, 120_000), fake.calls.items[1].timeout_ms);
+    try std.testing.expect(std.mem.indexOf(u8, fake.calls.items[0].prompt, "timed out") == null);
+    try std.testing.expect(std.mem.indexOf(u8, fake.calls.items[1].prompt, "timed out") != null);
+    try std.testing.expect(
+        std.mem.indexOf(u8, fake.calls.items[1].prompt, "120 seconds") != null,
+    );
+    const id = (try store.resolveLatestLoopId(std.testing.allocator)).?;
+    defer allocator.free(id);
+    const log = try store.readRecentTurnLog(std.testing.allocator, id, 2);
+    defer allocator.free(log);
+    try std.testing.expect(std.mem.indexOf(u8, log, "\"outcome\":\"timed_out\"") != null);
+    var state = try store.loadState(std.testing.allocator, id);
+    defer state.deinit();
+    try std.testing.expectEqual(store_mod.LoopStatus.complete, state.value.status);
+    try std.testing.expectEqual(@as(u8, 0), state.value.consecutive_turn_timeouts);
+    try std.testing.expect(!state.value.last_turn_timed_out);
+}
+
+test "two consecutive worker turn timeouts pause with a resume hint" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer allocator.free(root);
+    var store = try store_mod.Store.init(allocator, std.testing.io, root);
+    defer store.deinit(std.testing.allocator);
+    var environment = std.process.Environ.Map.init(allocator);
+    defer environment.deinit();
+    var output = std.Io.Writer.Allocating.init(allocator);
+    defer output.deinit();
+    var sleeper = FakeSleeper{ .allocator = allocator };
+    defer sleeper.deinit();
+    var fake = FakeRunner{
+        .store = &store,
+        .script = &.{ .worker_timeout, .worker_timeout },
+    };
+    defer fake.deinit(allocator);
+    const exit_code = try run(.{
+        .allocator = allocator,
+        .io = std.testing.io,
+        .store = &store,
+        .parent_environment = &environment,
+        .runner = fake.runner(),
+        .stdout = &output.writer,
+        .sleeper = sleeper.sleeper(),
+    }, .{
+        .backend = .codex,
+        .verify_enabled = false,
+        .prompt = "Pause after stalled turns.",
+        .turn_timeout_seconds = 45,
+    });
+    try std.testing.expectEqual(ExitCode.failure, exit_code);
+    try std.testing.expectEqual(@as(usize, 2), fake.calls.items.len);
+    try std.testing.expectEqual(@as(usize, 0), sleeper.delays.items.len);
+    try std.testing.expect(
+        std.mem.indexOf(u8, output.written(), "paused after 2 consecutive worker turn") != null,
+    );
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "matcha loop resume") != null);
+    const id = (try store.resolveLatestLoopId(std.testing.allocator)).?;
+    defer allocator.free(id);
+    var state = try store.loadState(std.testing.allocator, id);
+    defer state.deinit();
+    try std.testing.expectEqual(store_mod.LoopStatus.paused, state.value.status);
+    try std.testing.expectEqual(@as(u8, 2), state.value.consecutive_turn_timeouts);
+    try std.testing.expect(state.value.last_turn_timed_out);
+}
+
+test "worker success between timeouts resets the consecutive counter" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer allocator.free(root);
+    var store = try store_mod.Store.init(allocator, std.testing.io, root);
+    defer store.deinit(std.testing.allocator);
+    var environment = std.process.Environ.Map.init(allocator);
+    defer environment.deinit();
+    var output = std.Io.Writer.Allocating.init(allocator);
+    defer output.deinit();
+    var sleeper = FakeSleeper{ .allocator = allocator };
+    defer sleeper.deinit();
+    var fake = FakeRunner{
+        .store = &store,
+        .script = &.{ .worker_timeout, .worker_progress, .worker_timeout, .worker_complete },
+    };
+    defer fake.deinit(allocator);
+    const exit_code = try run(.{
+        .allocator = allocator,
+        .io = std.testing.io,
+        .store = &store,
+        .parent_environment = &environment,
+        .runner = fake.runner(),
+        .stdout = &output.writer,
+        .sleeper = sleeper.sleeper(),
+    }, .{
+        .backend = .droid,
+        .verify_enabled = false,
+        .prompt = "Recover between stalled turns.",
+        .turn_timeout_seconds = 90,
+    });
+    try std.testing.expectEqual(ExitCode.ok, exit_code);
+    try std.testing.expectEqual(@as(usize, 4), fake.calls.items.len);
+    try std.testing.expectEqual(@as(usize, 0), sleeper.delays.items.len);
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "paused after") == null);
+    try std.testing.expect(std.mem.indexOf(u8, fake.calls.items[1].prompt, "timed out") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fake.calls.items[2].prompt, "timed out") == null);
+    try std.testing.expect(std.mem.indexOf(u8, fake.calls.items[3].prompt, "timed out") != null);
+    const id = (try store.resolveLatestLoopId(std.testing.allocator)).?;
+    defer allocator.free(id);
+    var state = try store.loadState(std.testing.allocator, id);
+    defer state.deinit();
+    try std.testing.expectEqual(store_mod.LoopStatus.complete, state.value.status);
+    try std.testing.expectEqual(@as(u8, 0), state.value.consecutive_turn_timeouts);
+    try std.testing.expect(!state.value.last_turn_timed_out);
+}
+
+test "verifier timeout retries once then pauses instead of passing" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer allocator.free(root);
+    var store = try store_mod.Store.init(allocator, std.testing.io, root);
+    defer store.deinit(std.testing.allocator);
+    var environment = std.process.Environ.Map.init(allocator);
+    defer environment.deinit();
+    var output = std.Io.Writer.Allocating.init(allocator);
+    defer output.deinit();
+    var sleeper = FakeSleeper{ .allocator = allocator };
+    defer sleeper.deinit();
+    var fake = FakeRunner{
+        .store = &store,
+        .script = &.{ .worker_complete, .verifier_pass_timeout, .verifier_timeout },
+    };
+    defer fake.deinit(allocator);
+    const exit_code = try run(.{
+        .allocator = allocator,
+        .io = std.testing.io,
+        .store = &store,
+        .parent_environment = &environment,
+        .runner = fake.runner(),
+        .stdout = &output.writer,
+        .sleeper = sleeper.sleeper(),
+    }, .{
+        .backend = .codex,
+        .verify_enabled = true,
+        .prompt = "Verify a stalled turn.",
+        .turn_timeout_seconds = 30,
+    });
+    try std.testing.expectEqual(ExitCode.failure, exit_code);
+    try std.testing.expectEqual(@as(usize, 3), fake.calls.items.len);
+    try std.testing.expectEqual(@as(usize, 0), sleeper.delays.items.len);
+    try std.testing.expect(fake.calls.items[1].is_verifier);
+    try std.testing.expect(fake.calls.items[2].is_verifier);
+    try std.testing.expectEqual(@as(?u64, 30_000), fake.calls.items[1].timeout_ms);
+    try std.testing.expectEqual(@as(?u64, 30_000), fake.calls.items[2].timeout_ms);
+    try std.testing.expect(
+        std.mem.indexOf(u8, output.written(), "paused after 2 consecutive verifier turn") != null,
+    );
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "matcha loop resume") != null);
+    const id = (try store.resolveLatestLoopId(std.testing.allocator)).?;
+    defer allocator.free(id);
+    const log = try store.readRecentTurnLog(std.testing.allocator, id, 3);
+    defer allocator.free(log);
+    try std.testing.expect(std.mem.indexOf(u8, log, "\"outcome\":\"timed_out\"") != null);
+    var state = try store.loadState(std.testing.allocator, id);
+    defer state.deinit();
+    try std.testing.expectEqual(store_mod.LoopStatus.paused, state.value.status);
+    try std.testing.expectEqual(@as(u8, 2), state.value.consecutive_verifier_timeouts);
+    try std.testing.expect(!state.value.last_turn_timed_out);
+}
+
+test "verifier success after a timeout resets the consecutive counter" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer allocator.free(root);
+    var store = try store_mod.Store.init(allocator, std.testing.io, root);
+    defer store.deinit(std.testing.allocator);
+    var environment = std.process.Environ.Map.init(allocator);
+    defer environment.deinit();
+    var output = std.Io.Writer.Allocating.init(allocator);
+    defer output.deinit();
+    var sleeper = FakeSleeper{ .allocator = allocator };
+    defer sleeper.deinit();
+    var fake = FakeRunner{
+        .store = &store,
+        .script = &.{ .worker_complete, .verifier_timeout, .verifier_pass },
+    };
+    defer fake.deinit(allocator);
+    const exit_code = try run(.{
+        .allocator = allocator,
+        .io = std.testing.io,
+        .store = &store,
+        .parent_environment = &environment,
+        .runner = fake.runner(),
+        .stdout = &output.writer,
+        .sleeper = sleeper.sleeper(),
+    }, .{
+        .backend = .codex,
+        .verify_enabled = true,
+        .prompt = "Verify after a stalled verifier.",
+        .turn_timeout_seconds = 30,
+    });
+    try std.testing.expectEqual(ExitCode.ok, exit_code);
+    try std.testing.expectEqual(@as(usize, 3), fake.calls.items.len);
+    try std.testing.expectEqual(@as(usize, 0), sleeper.delays.items.len);
+    const id = (try store.resolveLatestLoopId(std.testing.allocator)).?;
+    defer allocator.free(id);
+    var state = try store.loadState(std.testing.allocator, id);
+    defer state.deinit();
+    try std.testing.expectEqual(store_mod.LoopStatus.complete, state.value.status);
+    try std.testing.expectEqual(@as(u8, 0), state.value.consecutive_verifier_timeouts);
+}
+
+test "unset turn timeout leaves worker and verifier requests unbounded" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer allocator.free(root);
+    var store = try store_mod.Store.init(allocator, std.testing.io, root);
+    defer store.deinit(std.testing.allocator);
+    var environment = std.process.Environ.Map.init(allocator);
+    defer environment.deinit();
+    var output = std.Io.Writer.Allocating.init(allocator);
+    defer output.deinit();
+    var fake = FakeRunner{
+        .store = &store,
+        .script = &.{ .worker_complete, .verifier_pass },
+    };
+    defer fake.deinit(allocator);
+    const exit_code = try run(.{
+        .allocator = allocator,
+        .io = std.testing.io,
+        .store = &store,
+        .parent_environment = &environment,
+        .runner = fake.runner(),
+        .stdout = &output.writer,
+    }, .{
+        .backend = .agy,
+        .verify_enabled = true,
+        .prompt = "Run without a turn timeout.",
+    });
+    try std.testing.expectEqual(ExitCode.ok, exit_code);
+    try std.testing.expectEqual(@as(usize, 2), fake.calls.items.len);
+    try std.testing.expect(fake.calls.items[0].timeout_ms == null);
+    try std.testing.expect(fake.calls.items[1].timeout_ms == null);
 }
 
 test "interrupted turn pauses and prints both resume commands" {
@@ -2532,6 +2823,266 @@ pub fn expectBudgetRun(
     try std.testing.expectEqual(expected_tokens, state.value.tokens_used);
 }
 
+test "compaction handoff resets session and injects a one-shot prompt without consuming turns" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer allocator.free(root);
+    var store = try store_mod.Store.init(allocator, std.testing.io, root);
+    defer store.deinit(std.testing.allocator);
+    var environment = std.process.Environ.Map.init(allocator);
+    defer environment.deinit();
+    var output = std.Io.Writer.Allocating.init(allocator);
+    defer output.deinit();
+    var fake = FakeRunner{
+        .store = &store,
+        .script = &.{
+            .worker_progress,
+            .handoff_progress,
+            .worker_progress_below_threshold,
+            .worker_complete,
+        },
+        .input_tokens_per_turn = 80,
+    };
+    defer fake.deinit(allocator);
+    const exit_code = try run(.{
+        .allocator = allocator,
+        .io = std.testing.io,
+        .store = &store,
+        .parent_environment = &environment,
+        .runner = fake.runner(),
+        .stdout = &output.writer,
+    }, .{
+        .backend = .codex,
+        .verify_enabled = false,
+        .max_turns = 3,
+        .context_window = 100,
+        .compact_threshold_pct = 50,
+        .prompt = "Finish the work.",
+    });
+    try std.testing.expectEqual(ExitCode.ok, exit_code);
+    try std.testing.expectEqual(@as(usize, 4), fake.calls.items.len);
+    try std.testing.expect(fake.calls.items[0].session_id_absent);
+    try std.testing.expect(!fake.calls.items[1].session_id_absent);
+    try std.testing.expect(
+        std.mem.indexOf(u8, fake.calls.items[1].prompt, "concise handoff") != null,
+    );
+    try std.testing.expect(fake.calls.items[2].session_id_absent);
+    try std.testing.expect(
+        std.mem.indexOf(u8, fake.calls.items[2].prompt, "<compaction_handoff>") != null,
+    );
+    try std.testing.expect(!fake.calls.items[3].session_id_absent);
+    try std.testing.expect(
+        std.mem.indexOf(u8, fake.calls.items[3].prompt, "<compaction_handoff>") == null,
+    );
+    const id = try store.resolveLatestLoopId(allocator);
+    defer allocator.free(id.?);
+    var final_state = try store.loadState(allocator, id.?);
+    defer final_state.deinit();
+    try std.testing.expectEqual(store_mod.LoopStatus.complete, final_state.value.status);
+    try std.testing.expectEqual(@as(u32, 3), final_state.value.turns_completed);
+    try std.testing.expectEqual(@as(u64, 40), final_state.value.tokens_used);
+    try std.testing.expectEqual(@as(u64, 80), final_state.value.last_turn_input_tokens);
+    try std.testing.expect(final_state.value.pending_handoff == null);
+}
+
+test "failed compaction handoff falls back to worker summary and still rotates" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer allocator.free(root);
+    var store = try store_mod.Store.init(allocator, std.testing.io, root);
+    defer store.deinit(std.testing.allocator);
+    var environment = std.process.Environ.Map.init(allocator);
+    defer environment.deinit();
+    var output = std.Io.Writer.Allocating.init(allocator);
+    defer output.deinit();
+    var fake = FakeRunner{
+        .store = &store,
+        .script = &.{ .worker_progress, .handoff_timeout, .worker_complete },
+        .input_tokens_per_turn = 80,
+    };
+    defer fake.deinit(allocator);
+    const exit_code = try run(.{
+        .allocator = allocator,
+        .io = std.testing.io,
+        .store = &store,
+        .parent_environment = &environment,
+        .runner = fake.runner(),
+        .stdout = &output.writer,
+    }, .{
+        .backend = .codex,
+        .verify_enabled = false,
+        .context_window = 100,
+        .compact_threshold_pct = 50,
+        .turn_timeout_seconds = 1,
+        .prompt = "Finish the work.",
+    });
+    try std.testing.expectEqual(ExitCode.ok, exit_code);
+    try std.testing.expectEqual(@as(usize, 3), fake.calls.items.len);
+    try std.testing.expect(fake.calls.items[2].session_id_absent);
+    try std.testing.expect(
+        std.mem.indexOf(u8, fake.calls.items[2].prompt, "fake progress") != null,
+    );
+    try std.testing.expect(
+        std.mem.indexOf(u8, output.written(), "handoff fallback summary") != null,
+    );
+    const id = try store.resolveLatestLoopId(allocator);
+    defer allocator.free(id.?);
+    var final_state = try store.loadState(allocator, id.?);
+    defer final_state.deinit();
+    try std.testing.expectEqual(store_mod.LoopStatus.complete, final_state.value.status);
+    try std.testing.expectEqual(@as(u32, 2), final_state.value.turns_completed);
+    try std.testing.expectEqual(@as(u64, 20), final_state.value.tokens_used);
+}
+
+test "compaction does not run when a worker enters verification or completes" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer allocator.free(root);
+    var store = try store_mod.Store.init(allocator, std.testing.io, root);
+    defer store.deinit(std.testing.allocator);
+    var environment = std.process.Environ.Map.init(allocator);
+    defer environment.deinit();
+    var output = std.Io.Writer.Allocating.init(allocator);
+    defer output.deinit();
+    var fake = FakeRunner{
+        .store = &store,
+        .script = &.{ .worker_complete, .verifier_pass },
+        .input_tokens_per_turn = 80,
+    };
+    defer fake.deinit(allocator);
+    const exit_code = try run(.{
+        .allocator = allocator,
+        .io = std.testing.io,
+        .store = &store,
+        .parent_environment = &environment,
+        .runner = fake.runner(),
+        .stdout = &output.writer,
+    }, .{
+        .backend = .codex,
+        .context_window = 100,
+        .compact_threshold_pct = 50,
+        .prompt = "Finish the work.",
+    });
+    try std.testing.expectEqual(ExitCode.ok, exit_code);
+    try std.testing.expectEqual(@as(usize, 2), fake.calls.items.len);
+    try std.testing.expect(fake.calls.items[1].is_verifier);
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "context compacted") == null);
+}
+
+test "compaction does not run in fresh mode or when threshold is unset" {
+    const allocator = std.testing.allocator;
+    const cases = [_]struct {
+        name: []const u8,
+        context_mode: options.ContextMode,
+        threshold: ?u8,
+    }{
+        .{ .name = "fresh", .context_mode = .fresh, .threshold = 50 },
+        .{ .name = "unset", .context_mode = .@"continue", .threshold = null },
+    };
+    for (cases, 0..) |case, index| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root = try std.fmt.allocPrint(
+            allocator,
+            ".zig-cache/tmp/{s}/{s}",
+            .{ tmp.sub_path, case.name },
+        );
+        defer allocator.free(root);
+        var store = try store_mod.Store.init(allocator, std.testing.io, root);
+        defer store.deinit(std.testing.allocator);
+        var environment = std.process.Environ.Map.init(allocator);
+        defer environment.deinit();
+        var output = std.Io.Writer.Allocating.init(allocator);
+        defer output.deinit();
+        var fake = FakeRunner{
+            .store = &store,
+            .script = &.{ .worker_progress, .worker_complete },
+            .input_tokens_per_turn = 80,
+        };
+        defer fake.deinit(allocator);
+        const exit_code = try run(.{
+            .allocator = allocator,
+            .io = std.testing.io,
+            .store = &store,
+            .parent_environment = &environment,
+            .runner = fake.runner(),
+            .stdout = &output.writer,
+        }, .{
+            .backend = .codex,
+            .verify_enabled = false,
+            .context_mode = case.context_mode,
+            .context_window = 100,
+            .compact_threshold_pct = case.threshold,
+            .prompt = "Finish the work.",
+        });
+        try std.testing.expectEqual(ExitCode.ok, exit_code);
+        try std.testing.expectEqual(@as(usize, 2), fake.calls.items.len);
+        try std.testing.expect(fake.calls.items[0].session_id_absent);
+        try std.testing.expectEqual(index == 0, fake.calls.items[1].session_id_absent);
+        try std.testing.expect(std.mem.indexOf(u8, output.written(), "context compacted") == null);
+    }
+}
+
+test "compaction does not run after a worker reaches blocked status" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer allocator.free(root);
+    var store = try store_mod.Store.init(allocator, io, root);
+    defer store.deinit(std.testing.allocator);
+    const state: store_mod.LoopState = .{
+        .id = "blocked-compaction",
+        .status = .active,
+        .backend = .codex,
+        .verify_enabled = false,
+        .cwd = root,
+        .objective = "Finish the work.",
+        .worker_session_id = "worker-session",
+        .turns_completed = 1,
+        .blocked_strikes = store_mod.max_blocked_strikes - 1,
+        .compact_threshold_pct = 50,
+        .context_window = 100,
+        .started_at_ms = 1,
+        .updated_at_ms = 1,
+    };
+    try store.createLoop(allocator, state);
+    var environment = std.process.Environ.Map.init(allocator);
+    defer environment.deinit();
+    var output = std.Io.Writer.Allocating.init(allocator);
+    defer output.deinit();
+    var fake = FakeRunner{
+        .store = &store,
+        .script = &.{.worker_blocked},
+        .input_tokens_per_turn = 80,
+    };
+    defer fake.deinit(allocator);
+    const services: Services = .{
+        .allocator = allocator,
+        .io = io,
+        .store = &store,
+        .parent_environment = &environment,
+        .runner = fake.runner(),
+        .stdout = &output.writer,
+    };
+    try std.testing.expectEqual(
+        ExitCode.failure,
+        try runExisting(services, runOptionsFromState(state), state.id, false),
+    );
+    try std.testing.expectEqual(@as(usize, 1), fake.calls.items.len);
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "context compacted") == null);
+    var final_state = try store.loadState(allocator, state.id);
+    defer final_state.deinit();
+    try std.testing.expectEqual(store_mod.LoopStatus.blocked, final_state.value.status);
+}
+
 test "fresh context worker turns omit session ids for every backend" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
@@ -3094,6 +3645,7 @@ test "resuming with fresh context clears the stale worker session id" {
 
 pub const FakeStep = enum {
     worker_progress,
+    worker_progress_below_threshold,
     worker_complete,
     verifier_reject,
     verifier_no_verdict,
@@ -3103,6 +3655,11 @@ pub const FakeStep = enum {
     worker_budget_wrapup,
     worker_retry_fail,
     worker_interrupted,
+    worker_timeout,
+    handoff_progress,
+    handoff_timeout,
+    verifier_timeout,
+    verifier_pass_timeout,
 };
 
 pub const FakeSleeper = struct {
@@ -3143,6 +3700,7 @@ const FakeCall = struct {
     is_verifier: bool,
     session_id_absent: bool,
     prompt: []u8,
+    timeout_ms: ?u64 = null,
     java_home: ?[]u8 = null,
     unrelated: ?[]u8 = null,
     child_path: ?[]u8 = null,
@@ -3166,6 +3724,7 @@ pub const FakeRunner = struct {
     fail_second_preflight: bool = false,
     validate_executables: bool = false,
     tokens_per_turn: u64 = 10,
+    input_tokens_per_turn: u64 = 0,
     no_session_id: bool = false,
     clock: ?*FakeClock = null,
     advance_clock_ms: u64 = 0,
@@ -3235,6 +3794,7 @@ pub const FakeRunner = struct {
             .is_verifier = is_verifier,
             .session_id_absent = !has_session_flag,
             .prompt = prompt,
+            .timeout_ms = request.timeout_ms,
             .java_home = java_home,
             .unrelated = unrelated,
             .child_path = child_path,
@@ -3259,8 +3819,9 @@ pub const FakeRunner = struct {
         const step = self.script[self.next_step];
         self.next_step += 1;
         const is_verifier = step == .verifier_reject or step == .verifier_no_verdict or
-            step == .verifier_pass;
-        if (is_verifier) {
+            step == .verifier_pass or step == .verifier_timeout or step == .verifier_pass_timeout;
+        const is_handoff = step == .handoff_progress or step == .handoff_timeout;
+        if (is_verifier or is_handoff) {
             try std.testing.expect(request.on_session_id == null);
             try std.testing.expect(request.session_context == null);
         } else {
@@ -3300,11 +3861,36 @@ pub const FakeRunner = struct {
             };
         }
 
+        if (step == .verifier_pass_timeout) {
+            var loaded = try self.store.loadState(std.testing.allocator, request.loop_id);
+            defer loaded.deinit();
+            var passed = loaded.value;
+            passed.status = .complete;
+            try self.store.saveState(std.testing.allocator, passed);
+        }
+        if (step == .worker_timeout or step == .verifier_timeout or
+            step == .verifier_pass_timeout or step == .handoff_timeout)
+        {
+            return .{
+                .allocator = request.allocator,
+                .exit_code = -1,
+                .session_id = if (is_verifier or is_handoff or self.no_session_id)
+                    null
+                else
+                    try request.allocator.dupe(u8, "worker-session"),
+                .tokens_used = 0,
+                .last_assistant_text = null,
+                .stderr_tail = try request.allocator.dupe(u8, ""),
+                .was_interrupted = false,
+                .timed_out = true,
+            };
+        }
+
         var loaded = try self.store.loadState(std.testing.allocator, request.loop_id);
         defer loaded.deinit();
         var state = loaded.value;
         switch (step) {
-            .worker_progress => {},
+            .worker_progress, .worker_progress_below_threshold, .handoff_progress => {},
             .worker_complete, .worker_repaired => {
                 state.status = if (state.verify_enabled) .verifying else .complete;
                 state.completion_summary = if (step == .worker_repaired) "Fixed the verifier " ++
@@ -3333,6 +3919,11 @@ pub const FakeRunner = struct {
             },
             .worker_budget_wrapup => {},
             .worker_retry_fail, .worker_interrupted => unreachable,
+            .worker_timeout,
+            .handoff_timeout,
+            .verifier_timeout,
+            .verifier_pass_timeout,
+            => unreachable,
         }
         try self.store.saveState(std.testing.allocator, state);
         if (self.clock) |clock| clock.now_ms +|= self.advance_clock_ms;
@@ -3351,6 +3942,10 @@ pub const FakeRunner = struct {
                 "worker-session",
             ),
             .tokens_used = self.tokens_per_turn,
+            .last_input_tokens = if (step == .worker_progress_below_threshold)
+                10
+            else
+                self.input_tokens_per_turn,
             .last_assistant_text = try request.allocator.dupe(u8, "fake progress"),
             .stderr_tail = try request.allocator.dupe(u8, ""),
             .was_interrupted = false,
@@ -3444,6 +4039,80 @@ pub fn runReminderCase(
 
     try expectReminderCalls(fake.calls.items, kind, case);
     try expectReminderFinalState(&store, id, case);
+}
+
+test "compaction comparison stays exact beyond u64 multiplication overflow" {
+    const huge_input: u64 = 2_000_000_000_000_000_000;
+    try std.testing.expect(subject.compactionThresholdReached(huge_input, 1_000_000, 50));
+    try std.testing.expect(subject.compactionThresholdReached(
+        9_223_372_036_854_775_808,
+        1_000_000,
+        50,
+    ));
+    try std.testing.expect(!subject.compactionThresholdReached(
+        100_000_000_000_000_000,
+        200_000_000_000_000_000,
+        100,
+    ));
+    try std.testing.expect(subject.compactionThresholdReached(500, 1_000, 50));
+    try std.testing.expect(!subject.compactionThresholdReached(499, 1_000, 50));
+    try std.testing.expect(subject.compactionThresholdReached(100, 100, 100));
+}
+
+test "fallback context window notice prints once only without a window or family match" {
+    const a = std.testing.allocator;
+    const cases = [_]struct {
+        window: ?u64,
+        model: []const u8,
+        notices: usize,
+    }{
+        .{ .window = null, .model = "unknown-model", .notices = 1 },
+        .{ .window = 100, .model = "unknown-model", .notices = 0 },
+        .{ .window = null, .model = "claude-opus-4", .notices = 0 },
+    };
+    for (cases, 0..) |case, index| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const relative = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/{d}", .{
+            tmp.sub_path,
+            index,
+        });
+        defer a.free(relative);
+        const root = try std.fmt.allocPrint(a, "{s}/loops", .{relative});
+        defer a.free(root);
+        var store = try store_mod.Store.init(a, std.testing.io, root);
+        defer store.deinit(std.testing.allocator);
+        var env = std.process.Environ.Map.init(a);
+        defer env.deinit();
+        var output: std.Io.Writer.Allocating = .init(a);
+        defer output.deinit();
+        var fake = FakeRunner{ .store = &store, .script = &.{.worker_complete} };
+        defer fake.deinit(a);
+        const services: Services = .{
+            .allocator = a,
+            .io = std.testing.io,
+            .store = &store,
+            .parent_environment = &env,
+            .runner = fake.runner(),
+            .stdout = &output.writer,
+            .stderr = &output.writer,
+        };
+        const exit_code = try run(services, .{
+            .backend = .codex,
+            .backend_bin = "/bin/sh",
+            .model = case.model,
+            .verify_enabled = false,
+            .context_mode = .@"continue",
+            .compact_threshold_pct = 50,
+            .context_window = case.window,
+            .prompt = "Finish the work.",
+        });
+        try std.testing.expectEqual(ExitCode.ok, exit_code);
+        try std.testing.expectEqual(
+            case.notices,
+            std.mem.count(u8, output.written(), "300000-token fallback"),
+        );
+    }
 }
 
 fn expectReminderCalls(
