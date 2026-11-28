@@ -13,6 +13,7 @@ pub const ToolSummary = struct {
 
 pub const TokenUsage = struct {
     input_tokens: u64 = 0,
+    input_tokens_present: bool = false,
     output_tokens: u64 = 0,
     total_tokens: u64 = 0,
 };
@@ -119,6 +120,7 @@ pub const ActivityState = enum {
 pub const TurnAccumulator = struct {
     session_id: ?[]const u8 = null,
     tokens_used: u64 = 0,
+    last_input_tokens: u64 = 0,
     last_assistant_message: ?[]const u8 = null,
     had_error: bool = false,
 
@@ -183,6 +185,12 @@ pub const Presenter = struct {
     max_turns: ?u32 = null,
     elapsed_base_seconds: u64 = 0,
     status_started_at: ?std.Io.Timestamp = null,
+    context_mode: options.ContextMode = .@"continue",
+    compact_threshold_pct: ?u8 = null,
+    context_window_tokens: ?u64 = null,
+    turn_timeout_seconds: ?u64 = null,
+    turn_started_at: ?std.Io.Timestamp = null,
+    latest_input_tokens: u64 = 0,
     terminal_ui: bool = false,
     terminal_rows: usize = 0,
     output_mutex: std.Io.Mutex = .init,
@@ -241,12 +249,22 @@ pub const Presenter = struct {
         model: ?[]const u8,
         max_turns: ?u32,
         elapsed_base_seconds: u64,
+        context_mode: options.ContextMode,
+        compact_threshold_pct: ?u8,
+        context_window_tokens: ?u64,
+        turn_timeout_seconds: ?u64,
+        initial_input_tokens: u64,
     ) void {
         std.debug.assert(self.loop_id.len > 0);
         self.io = io;
         self.model = model;
         self.max_turns = max_turns;
         self.elapsed_base_seconds = elapsed_base_seconds;
+        self.context_mode = context_mode;
+        self.compact_threshold_pct = compact_threshold_pct;
+        self.context_window_tokens = context_window_tokens;
+        self.turn_timeout_seconds = turn_timeout_seconds;
+        self.latest_input_tokens = initial_input_tokens;
         self.status_started_at = std.Io.Clock.awake.now(io);
         std.debug.assert(self.status_started_at != null);
     }
@@ -338,6 +356,7 @@ pub const Presenter = struct {
         if (turn_number > 1 and self.mode != .json) try self.writeTurnSeparator(allocator);
         self.turn_number = turn_number;
         self.role = role;
+        if (self.io) |io| self.turn_started_at = std.Io.Clock.awake.now(io);
         try self.setActivity(allocator, if (role == .verifier) .verifying else .thinking, null);
         try self.updateStatusBar(allocator);
         switch (self.mode) {
@@ -411,7 +430,12 @@ pub const Presenter = struct {
             .thinking => try self.handleThinkingEvent(allocator),
             .tool_call => |tool| try self.handleToolCallEvent(allocator, tool),
             .assistant_text => |text| try self.handleAssistantTextEvent(allocator, text),
-            .token_usage, .ignored => try self.updateStatusBar(allocator),
+            .token_usage => |usage| {
+                if (self.role == .worker and usage.input_tokens_present)
+                    self.latest_input_tokens = usage.input_tokens;
+                try self.updateStatusBar(allocator);
+            },
+            .ignored => try self.updateStatusBar(allocator),
             .error_message => |message| try self.handleErrorMessageEvent(allocator, message),
         }
     }
@@ -572,6 +596,7 @@ pub const Presenter = struct {
         std.debug.assert(self.command_count == 0);
         try self.setActivity(allocator, .completed, @tagName(status));
         try self.updateStatusBar(allocator);
+        self.turn_started_at = null;
         switch (self.mode) {
             .live => {
                 try self.printState(
@@ -600,6 +625,90 @@ pub const Presenter = struct {
                 .tokens_used = tokens_used,
                 .elapsed_ms = elapsed_ms,
                 .error_message = self.last_error_message,
+            }),
+        }
+    }
+
+    pub fn compactionRotated(
+        self: *Presenter,
+        allocator: std.mem.Allocator,
+        used_tokens: u64,
+        window_tokens: u64,
+        pct: u8,
+        fallback_used: bool,
+    ) !void {
+        std.debug.assert(window_tokens > 0);
+        std.debug.assert(pct > 0 and pct <= 100);
+        try self.lockOutput();
+        defer self.unlockOutput();
+        self.latest_input_tokens = 0;
+        try self.updateStatusBar(allocator);
+        switch (self.mode) {
+            .live => {
+                try self.printStyled(
+                    allocator,
+                    .meta,
+                    "  context compacted at {d}/{d} tokens ({d}% threshold){s}; " ++
+                        "starting a fresh session\n",
+                    .{
+                        used_tokens,
+                        window_tokens,
+                        pct,
+                        if (fallback_used) " (handoff fallback summary)" else "",
+                    },
+                );
+                try self.flush(allocator);
+            },
+            .quiet => {},
+            .json => try self.writeJson(allocator, .{
+                .type = "context.compaction_rotated",
+                .loop_id = self.loop_id,
+                .used_tokens = used_tokens,
+                .window_tokens = window_tokens,
+                .threshold_pct = pct,
+                .fallback_used = fallback_used,
+            }),
+        }
+    }
+
+    pub fn turnTimedOut(
+        self: *Presenter,
+        allocator: std.mem.Allocator,
+        timeout_seconds: u64,
+        will_pause: bool,
+    ) !void {
+        std.debug.assert(self.turn_number > 0);
+        std.debug.assert(timeout_seconds > 0);
+        try self.lockOutput();
+        defer self.unlockOutput();
+        const message = if (will_pause)
+            try std.fmt.allocPrint(
+                allocator,
+                "Turn {d} timed out after {d}s; pausing after 2 consecutive timeouts\n",
+                .{ self.turn_number, timeout_seconds },
+            )
+        else
+            try std.fmt.allocPrint(
+                allocator,
+                "Turn {d} timed out after {d}s; continuing\n",
+                .{ self.turn_number, timeout_seconds },
+            );
+        defer allocator.free(message);
+        switch (self.mode) {
+            .live => {
+                try self.printStyled(allocator, .meta, "  {s}", .{message});
+                try self.flush(allocator);
+            },
+            .quiet => {
+                try self.printState(allocator, "[loop {s}] {s}", .{ self.loop_id, message });
+                try self.flush(allocator);
+            },
+            .json => try self.writeJson(allocator, .{
+                .type = "turn.timed_out",
+                .loop_id = self.loop_id,
+                .turn = self.turn_number,
+                .timeout_seconds = timeout_seconds,
+                .will_pause = will_pause,
             }),
         }
     }
@@ -963,8 +1072,8 @@ pub const Presenter = struct {
         const columns: usize = if (width_known) window.col else 80;
         std.debug.assert(columns > 0);
         const elapsed_seconds: u64 = self.elapsed_base_seconds + elapsedSince(self);
-        const turn_text = try std.fmt.allocPrint(allocator, "{d}", .{self.turn_number});
-        defer allocator.free(turn_text);
+        const turn_number_text = try std.fmt.allocPrint(allocator, "{d}", .{self.turn_number});
+        defer allocator.free(turn_number_text);
         const limit_text = if (self.max_turns) |limit|
             try std.fmt.allocPrint(allocator, "{d}", .{limit})
         else
@@ -980,15 +1089,65 @@ pub const Presenter = struct {
             },
         );
         defer allocator.free(elapsed_text);
+        const context_text: []const u8 = if (self.context_mode == .fresh)
+            " | [fresh]"
+        else if (self.compact_threshold_pct) |threshold|
+            if (self.context_window_tokens) |window_tokens| if (window_tokens > 0)
+                try std.fmt.allocPrint(
+                    allocator,
+                    " | ctx {d}%/{d}%",
+                    .{
+                        @divTrunc(@as(u128, self.latest_input_tokens) * 100, window_tokens),
+                        threshold,
+                    },
+                )
+            else
+                "" else ""
+        else
+            "";
+        defer if (self.context_mode != .fresh and self.compact_threshold_pct != null and
+            self.context_window_tokens != null and self.context_window_tokens.? > 0)
+        {
+            allocator.free(context_text);
+        };
+        const turn_timer_text: []const u8 = if (self.turn_timeout_seconds) |limit|
+            if (self.turn_started_at) |started|
+                if (self.io) |io| blk: {
+                    const duration = started.durationTo(std.Io.Clock.awake.now(io));
+                    const seconds: u64 = @intCast(@max(
+                        @as(i96, 0),
+                        @divTrunc(duration.nanoseconds, std.time.ns_per_s),
+                    ));
+                    break :blk try std.fmt.allocPrint(
+                        allocator,
+                        " | turn {d:0>2}:{d:0>2}/{d:0>2}:{d:0>2}",
+                        .{ seconds / 60, seconds % 60, limit / 60, limit % 60 },
+                    );
+                } else ""
+            else
+                ""
+        else
+            "";
+        defer if (self.turn_timeout_seconds != null and
+            self.turn_started_at != null and
+            self.io != null)
+        {
+            allocator.free(turn_timer_text);
+        };
         var line_buffer: [1024]u8 = undefined;
         const line = try std.fmt.bufPrint(
             &line_buffer,
-            " matcha » TURN {s} | LIMIT {s} | {s} | MODEL {s} | ELAPSED {s} | {s} ",
+            " matcha » TURN {s}/{s} | {s} | {s}{s}{s} | ELAPSED {s} | {s} ",
             .{
-                turn_text,
+                turn_number_text,
                 limit_text,
                 @tagName(self.backend),
                 self.model orelse "default",
+                context_text,
+                if (self.turn_timeout_seconds != null and self.turn_started_at != null)
+                    turn_timer_text
+                else
+                    "",
                 elapsed_text,
                 if (self.view_top == null) "LIVE" else "SCROLLED (End: live)",
             },
@@ -1801,9 +1960,10 @@ fn emitUsage(
     handler: EventHandler,
     emitted: *bool,
 ) void {
-    const input = numberField(value, "input_tokens") orelse
+    const reported_input = numberField(value, "input_tokens") orelse
         numberField(value, "inputTokens") orelse
-        numberField(value, "prompt_tokens") orelse 0;
+        numberField(value, "prompt_tokens");
+    const input = reported_input orelse 0;
     const output = numberField(value, "output_tokens") orelse
         numberField(value, "outputTokens") orelse
         numberField(value, "completion_tokens") orelse 0;
@@ -1811,10 +1971,16 @@ fn emitUsage(
         numberField(value, "totalTokens") orelse
         input +| output;
     if (input == 0 and output == 0 and total == 0) return;
+    if (reported_input) |tokens| {
+        accumulator.last_input_tokens = tokens;
+    } else if (accumulator.last_input_tokens == 0) {
+        accumulator.last_input_tokens = total;
+    }
     accumulator.tokens_used = @max(accumulator.tokens_used, total);
     std.debug.assert(accumulator.tokens_used >= total);
     handler(context, .{ .token_usage = .{
         .input_tokens = input,
+        .input_tokens_present = reported_input != null,
         .output_tokens = output,
         .total_tokens = total,
     } });

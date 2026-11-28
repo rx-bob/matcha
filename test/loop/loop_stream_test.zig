@@ -53,6 +53,7 @@ test "normalizes Codex session, tool, assistant, token, and ignored events" {
         \\{"type":"item.started","item":{"type":"command_execution","command":"zig test"}}
         \\{"type":"item.completed","item":{"type":"agent_message","text":"tests pass"}}
         \\{"type":"turn.completed","usage":{"input_tokens":12,"output_tokens":4}}
+        \\{"type":"turn.completed","usage":{"input_tokens":18,"output_tokens":3}}
         \\{"type":"future.event","value":true}
         \\banner from shell
     ;
@@ -63,7 +64,8 @@ test "normalizes Codex session, tool, assistant, token, and ignored events" {
     defer capture.deinit();
     try readStream(std.testing.allocator, &reader, .codex, &accumulator, &capture, Capture.handle);
     try std.testing.expectEqualStrings("thread-1", accumulator.session_id.?);
-    try std.testing.expectEqual(@as(u64, 16), accumulator.tokens_used);
+    try std.testing.expectEqual(@as(u64, 21), accumulator.tokens_used);
+    try std.testing.expectEqual(@as(u64, 18), accumulator.last_input_tokens);
     try std.testing.expectEqualStrings("tests pass", accumulator.last_assistant_message.?);
     try std.testing.expect(capture.count(.session_id) == 1);
     try std.testing.expectEqual(
@@ -71,7 +73,7 @@ test "normalizes Codex session, tool, assistant, token, and ignored events" {
         capture.events.items[0].kind,
     );
     try std.testing.expect(capture.count(.tool_call) == 1);
-    try std.testing.expect(capture.count(.token_usage) == 1);
+    try std.testing.expect(capture.count(.token_usage) == 2);
     try std.testing.expect(capture.count(.ignored) == 2);
 }
 
@@ -91,6 +93,7 @@ test "normalizes Droid final response, tool activity, session, and usage" {
     try readStream(std.testing.allocator, &reader, .droid, &accumulator, &capture, Capture.handle);
     try std.testing.expectEqualStrings("droid-1", accumulator.session_id.?);
     try std.testing.expectEqual(@as(u64, 12), accumulator.tokens_used);
+    try std.testing.expectEqual(@as(u64, 9), accumulator.last_input_tokens);
     try std.testing.expectEqualStrings("finished", accumulator.last_assistant_message.?);
     try std.testing.expect(capture.count(.tool_call) == 1);
 }
@@ -115,8 +118,50 @@ test "normalizes Antigravity chunked text and cumulative terminal usage" {
     try readStream(std.testing.allocator, &reader, .agy, &accumulator, &capture, Capture.handle);
     try std.testing.expectEqualStrings("agy-1", accumulator.session_id.?);
     try std.testing.expectEqual(@as(u64, 22), accumulator.tokens_used);
+    try std.testing.expectEqual(@as(u64, 20), accumulator.last_input_tokens);
     try std.testing.expectEqualStrings("hello world", accumulator.last_assistant_message.?);
     try std.testing.expect(capture.count(.tool_call) == 1);
+}
+
+test "input token tracking keeps known input across totals and honors explicit zero" {
+    const cases = [_]struct {
+        input: []const u8,
+        expected: u64,
+    }{
+        .{
+            .input = "{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":12," ++
+                "\"total_tokens\":16}}\n{\"type\":\"turn.completed\"," ++
+                "\"usage\":{\"total_tokens\":22}}",
+            .expected = 12,
+        },
+        .{
+            .input = "{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":12," ++
+                "\"total_tokens\":16}}\n{\"type\":\"turn.completed\",\"usage\":{" ++
+                "\"input_tokens\":0," ++
+                "\"total_tokens\":22}}",
+            .expected = 0,
+        },
+        .{
+            .input = "{\"type\":\"turn.completed\",\"usage\":{\"total_tokens\":77}}",
+            .expected = 77,
+        },
+    };
+    for (cases) |case| {
+        var reader: std.Io.Reader = .fixed(case.input);
+        var accumulator: TurnAccumulator = .{};
+        defer accumulator.deinit(std.testing.allocator);
+        var capture = Capture.init(std.testing.allocator);
+        defer capture.deinit();
+        try readStream(
+            std.testing.allocator,
+            &reader,
+            .codex,
+            &accumulator,
+            &capture,
+            Capture.handle,
+        );
+        try std.testing.expectEqual(case.expected, accumulator.last_input_tokens);
+    }
 }
 
 test "streams oversized JSON lines through a small reader buffer" {
@@ -360,6 +405,115 @@ test "pinned activity bar updates on turn lifecycle and tool events" {
             output.written(),
             "\x1b[38;2;144;238;144m ✓ Turn completed\x1b[0m\x1b[38;2;130;148;135m — " ++
                 "complete\x1b[0m",
+        ) != null,
+    );
+}
+
+test "status bar shows context mode, usage threshold, and turn timer" {
+    var output = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer output.deinit();
+    var presenter = Presenter.init(&output.writer, .live, "status-options", .codex);
+    defer presenter.deinit(std.testing.allocator);
+    presenter.history = std.Io.Writer.Allocating.init(std.testing.allocator);
+    presenter.terminal_ui = true;
+    presenter.terminal_rows = 4;
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    presenter.configureStatus(
+        threaded.io(),
+        null,
+        null,
+        0,
+        .@"continue",
+        null,
+        null,
+        null,
+        0,
+    );
+    try presenter.turnStarted(std.testing.allocator, 1, .worker, 0);
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "[fresh]") == null);
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "ctx ") == null);
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "turn 00:00/00:00") == null);
+
+    presenter.context_mode = .fresh;
+    output.clearRetainingCapacity();
+    try presenter.handleEvent(std.testing.allocator, .ignored);
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "[fresh]") != null);
+
+    presenter.context_mode = .@"continue";
+    presenter.compact_threshold_pct = 80;
+    presenter.context_window_tokens = 1000;
+    presenter.turn_timeout_seconds = 600;
+    output.clearRetainingCapacity();
+    try presenter.handleEvent(
+        std.testing.allocator,
+        .{
+            .token_usage = .{
+                .input_tokens = 420,
+                .input_tokens_present = true,
+                .output_tokens = 0,
+                .total_tokens = 420,
+            },
+        },
+    );
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "ctx 42%/80%") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "turn 00:00/10:00") != null);
+
+    output.clearRetainingCapacity();
+    try presenter.handleEvent(
+        std.testing.allocator,
+        .{ .token_usage = .{ .total_tokens = 720 } },
+    );
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "ctx 42%/80%") != null);
+
+    output.clearRetainingCapacity();
+    try presenter.turnStarted(std.testing.allocator, 2, .verifier, 420);
+    try presenter.handleEvent(
+        std.testing.allocator,
+        .{
+            .token_usage = .{
+                .input_tokens = 900,
+                .input_tokens_present = true,
+                .output_tokens = 20,
+                .total_tokens = 920,
+            },
+        },
+    );
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "ctx 42%/80%") != null);
+
+    output.clearRetainingCapacity();
+    try presenter.compactionRotated(std.testing.allocator, 800, 1000, 80, false);
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "ctx 0%/80%") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "context compacted") != null);
+}
+
+test "compaction and timeout notices emit structured events" {
+    var output = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer output.deinit();
+    var presenter = Presenter.init(&output.writer, .json, "structured-status", .codex);
+    defer presenter.deinit(std.testing.allocator);
+    try presenter.turnStarted(std.testing.allocator, 2, .worker, 0);
+    try presenter.turnTimedOut(std.testing.allocator, 10, true);
+    try presenter.compactionRotated(std.testing.allocator, 800, 1000, 80, true);
+    try std.testing.expect(
+        std.mem.indexOf(u8, output.written(), "\"type\":\"turn.timed_out\"") != null,
+    );
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "\"will_pause\":true") != null);
+    try std.testing.expect(
+        std.mem.indexOf(u8, output.written(), "\"type\":\"context.compaction_rotated\"") != null,
+    );
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "\"fallback_used\":true") != null);
+
+    output.clearRetainingCapacity();
+    var live_presenter = Presenter.init(&output.writer, .live, "live-timeout", .codex);
+    defer live_presenter.deinit(std.testing.allocator);
+    try live_presenter.turnStarted(std.testing.allocator, 3, .worker, 0);
+    try live_presenter.turnTimedOut(std.testing.allocator, 10, false);
+    try std.testing.expect(
+        std.mem.indexOf(
+            u8,
+            output.written(),
+            "Turn 3 timed out after 10s; continuing",
         ) != null,
     );
 }
