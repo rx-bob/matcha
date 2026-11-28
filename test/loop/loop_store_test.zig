@@ -3,6 +3,9 @@ const subject = @import("../../src/loop/loop_store.zig");
 const LoopState = subject.LoopState;
 const LoopStatus = subject.LoopStatus;
 const Store = subject.Store;
+const TurnOutcome = subject.TurnOutcome;
+const TurnRecord = subject.TurnRecord;
+const TurnRole = subject.TurnRole;
 const etiquette = subject.etiquette;
 const options = subject.options;
 const validLoopId = subject.validLoopId;
@@ -198,6 +201,32 @@ test "store reads legacy version one snapshots with historical shared execution 
     try std.testing.expect(!legacy.value.etiquette_initialized);
     try std.testing.expectEqual(etiquette.default_reminder_every, legacy.value.etiquette_interval);
     try std.testing.expectEqual(@as(u32, 0), legacy.value.etiquette_submissions);
+    try std.testing.expectEqual(options.ContextMode.@"continue", legacy.value.context_mode);
+    try std.testing.expect(legacy.value.compact_threshold_pct == null);
+    try std.testing.expect(legacy.value.context_window == null);
+    try std.testing.expect(legacy.value.turn_timeout_seconds == null);
+    try std.testing.expectEqual(@as(u8, 0), legacy.value.consecutive_turn_timeouts);
+    try std.testing.expectEqual(@as(u64, 0), legacy.value.last_turn_input_tokens);
+    try std.testing.expect(legacy.value.pending_handoff == null);
+    try std.testing.expect(!legacy.value.last_turn_timed_out);
+    try tmp.dir.createDir(std.testing.io, "legacy-0002", .default_dir);
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "legacy-0002/state.json",
+        .data = "{\"schema_version\":2,\"id\":\"legacy-0002\",\"status\":\"active\"," ++
+            "\"backend\":\"droid\",\"cwd\":\"/new/tree\",\"objective\":\"v2 objective\"," ++
+            "\"started_at_ms\":3,\"updated_at_ms\":4}",
+    });
+    var legacy_two = try store.loadState(std.testing.allocator, "legacy-0002");
+    defer legacy_two.deinit();
+    try std.testing.expectEqual(@as(u32, 2), legacy_two.value.schema_version);
+    try std.testing.expectEqual(options.ContextMode.@"continue", legacy_two.value.context_mode);
+    try std.testing.expect(legacy_two.value.compact_threshold_pct == null);
+    try std.testing.expect(legacy_two.value.context_window == null);
+    try std.testing.expect(legacy_two.value.turn_timeout_seconds == null);
+    try std.testing.expectEqual(@as(u8, 0), legacy_two.value.consecutive_turn_timeouts);
+    try std.testing.expectEqual(@as(u64, 0), legacy_two.value.last_turn_input_tokens);
+    try std.testing.expect(legacy_two.value.pending_handoff == null);
+    try std.testing.expect(!legacy_two.value.last_turn_timed_out);
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = "legacy-0001/state.json",
         .data = "{\"schema_version\":99,\"id\":\"legacy-0001\",\"backend\":\"codex\",\"cwd\":\"" ++
@@ -399,4 +428,132 @@ test "load snapshot releases all partial parsed allocations" {
         if (succeeded and !failing.has_induced_failure) break;
     }
     try std.testing.expect(succeeded);
+}
+
+test "store round-trips context settings timeout counters and pending handoff" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer allocator.free(root);
+    var store = try Store.init(allocator, std.testing.io, root);
+    defer store.deinit(allocator);
+    const state: LoopState = .{
+        .schema_version = 2,
+        .id = "ctx-0001",
+        .backend = .codex,
+        .cwd = "/work",
+        .objective = "context objective",
+        .started_at_ms = 1,
+        .updated_at_ms = 2,
+        .context_mode = .fresh,
+        .compact_threshold_pct = 85,
+        .context_window = 200_000,
+        .turn_timeout_seconds = 900,
+        .consecutive_turn_timeouts = 1,
+        .last_turn_input_tokens = 123_456,
+        .pending_handoff = "handoff \"quoted\"\nbody",
+        .last_turn_timed_out = true,
+    };
+    try store.createLoop(allocator, state);
+    var loaded = try store.loadState(allocator, state.id);
+    defer loaded.deinit();
+    try std.testing.expectEqual(options.ContextMode.fresh, loaded.value.context_mode);
+    try std.testing.expectEqual(@as(?u8, 85), loaded.value.compact_threshold_pct);
+    try std.testing.expectEqual(@as(?u64, 200_000), loaded.value.context_window);
+    try std.testing.expectEqual(@as(?u64, 900), loaded.value.turn_timeout_seconds);
+    try std.testing.expectEqual(@as(u8, 1), loaded.value.consecutive_turn_timeouts);
+    try std.testing.expectEqual(@as(u64, 123_456), loaded.value.last_turn_input_tokens);
+    try std.testing.expectEqualStrings(state.pending_handoff.?, loaded.value.pending_handoff.?);
+    try std.testing.expect(loaded.value.last_turn_timed_out);
+
+    var cleared = state;
+    cleared.context_mode = .@"continue";
+    cleared.compact_threshold_pct = null;
+    cleared.context_window = null;
+    cleared.turn_timeout_seconds = null;
+    cleared.consecutive_turn_timeouts = 0;
+    cleared.last_turn_input_tokens = 0;
+    cleared.pending_handoff = null;
+    cleared.last_turn_timed_out = false;
+    try store.saveState(allocator, cleared);
+    var reloaded = try store.loadState(allocator, state.id);
+    defer reloaded.deinit();
+    try std.testing.expectEqual(options.ContextMode.@"continue", reloaded.value.context_mode);
+    try std.testing.expect(reloaded.value.compact_threshold_pct == null);
+    try std.testing.expect(reloaded.value.context_window == null);
+    try std.testing.expect(reloaded.value.turn_timeout_seconds == null);
+    try std.testing.expectEqual(@as(u8, 0), reloaded.value.consecutive_turn_timeouts);
+    try std.testing.expectEqual(@as(u64, 0), reloaded.value.last_turn_input_tokens);
+    try std.testing.expect(reloaded.value.pending_handoff == null);
+    try std.testing.expect(!reloaded.value.last_turn_timed_out);
+}
+
+test "turn log records timed out outcomes and handoff roles" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer allocator.free(root);
+    var store = try Store.init(allocator, std.testing.io, root);
+    defer store.deinit(allocator);
+    try store.createLoop(allocator, .{
+        .id = "turns-0001",
+        .backend = .codex,
+        .cwd = "/work",
+        .objective = "turn log objective",
+        .started_at_ms = 1,
+        .updated_at_ms = 2,
+    });
+    try store.appendTurnLog(allocator, "turns-0001", .{
+        .turn = 1,
+        .role = .worker,
+        .backend = .codex,
+        .session_id = "s1",
+        .tokens_delta = 10,
+        .duration_ms = 20,
+        .outcome = .timed_out,
+        .summary = "worker timed out",
+    });
+    try store.appendTurnLog(allocator, "turns-0001", .{
+        .turn = 1,
+        .role = .handoff,
+        .backend = .codex,
+        .session_id = "s1",
+        .tokens_delta = 7,
+        .duration_ms = 9,
+        .outcome = .continued,
+        .summary = "handoff summary",
+    });
+    const contents = try tmp.dir.readFileAlloc(
+        std.testing.io,
+        "turns-0001/turns.jsonl",
+        allocator,
+        .unlimited,
+    );
+    defer allocator.free(contents);
+    try std.testing.expect(std.mem.indexOf(u8, contents, "\"outcome\":\"timed_out\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, contents, "\"role\":\"handoff\"") != null);
+    var lines = std.mem.tokenizeScalar(u8, contents, '\n');
+    const first_line = lines.next().?;
+    var parsed = try std.json.parseFromSlice(
+        TurnRecord,
+        allocator,
+        first_line,
+        .{ .ignore_unknown_fields = true },
+    );
+    defer parsed.deinit();
+    try std.testing.expectEqual(TurnRole.worker, parsed.value.role);
+    try std.testing.expectEqual(TurnOutcome.timed_out, parsed.value.outcome);
+    const second_line = lines.next().?;
+    var handoff = try std.json.parseFromSlice(
+        TurnRecord,
+        allocator,
+        second_line,
+        .{ .ignore_unknown_fields = true },
+    );
+    defer handoff.deinit();
+    try std.testing.expectEqual(TurnRole.handoff, handoff.value.role);
+    try std.testing.expectEqual(TurnOutcome.continued, handoff.value.outcome);
+    try std.testing.expect(lines.next() == null);
 }

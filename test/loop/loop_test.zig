@@ -34,6 +34,10 @@ test "resume options come only from captured snapshot, including legacy shared v
         .max_turns = 7,
         .token_budget = 900,
         .timeout_seconds = 60,
+        .context_mode = .fresh,
+        .compact_threshold_pct = 75,
+        .context_window = 120_000,
+        .turn_timeout_seconds = 45,
         .extra_args = &.{ "--legacy", "value" },
     };
     const options_from_state = runOptionsFromState(state);
@@ -45,6 +49,14 @@ test "resume options come only from captured snapshot, including legacy shared v
     try std.testing.expectEqual(@as(u64, 900), options_from_state.token_budget.?);
     try std.testing.expectEqual(@as(u64, 60), options_from_state.timeout_seconds.?);
     try std.testing.expectEqualStrings("--legacy", options_from_state.extra_backend_args[0]);
+    try std.testing.expectEqual(options.ContextMode.fresh, options_from_state.context_mode);
+    try std.testing.expect(options_from_state.context_mode_explicit);
+    try std.testing.expectEqual(@as(?u8, 75), options_from_state.compact_threshold_pct);
+    try std.testing.expect(options_from_state.compact_threshold_explicit);
+    try std.testing.expectEqual(@as(?u64, 120_000), options_from_state.context_window);
+    try std.testing.expect(options_from_state.context_window_explicit);
+    try std.testing.expectEqual(@as(?u64, 45), options_from_state.turn_timeout_seconds);
+    try std.testing.expect(options_from_state.turn_timeout_explicit);
 }
 
 test "resume overrides persist across invocations and follow same-backend inheritance" {
@@ -232,6 +244,105 @@ test "resume overrides persist across invocations and follow same-backend inheri
     try std.testing.expectEqual(options.BackendKind.codex, second.value.verifier_backend.?);
 }
 
+test "resume patches persist context mode compaction window and turn timeout" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer a.free(root);
+    const store_dir = try std.fmt.allocPrint(a, "{s}/loops", .{root});
+    defer a.free(store_dir);
+    var store = try store_mod.Store.init(a, std.testing.io, store_dir);
+    defer store.deinit(std.testing.allocator);
+    const cwd = try std.process.currentPathAlloc(std.testing.io, a);
+    defer a.free(cwd);
+    var environment = std.process.Environ.Map.init(a);
+    defer environment.deinit();
+    try environment.put("PATH", "/bin:/usr/bin");
+    var output = std.Io.Writer.Allocating.init(a);
+    defer output.deinit();
+    var diagnostic = std.Io.Writer.Allocating.init(a);
+    defer diagnostic.deinit();
+    var fake = FakeRunner{
+        .store = &store,
+        .script = &.{ .worker_complete, .worker_complete },
+    };
+    defer fake.deinit(a);
+    const services: Services = .{
+        .allocator = a,
+        .io = std.testing.io,
+        .store = &store,
+        .parent_environment = &environment,
+        .runner = fake.runner(),
+        .stdout = &output.writer,
+        .stderr = &diagnostic.writer,
+    };
+    try store.createLoop(std.testing.allocator, .{
+        .id = "context-patch-01",
+        .status = .paused,
+        .backend = .codex,
+        .backend_bin = "/bin/sh",
+        .verify_enabled = false,
+        .cwd = cwd,
+        .objective = "patch context settings",
+        .started_at_ms = 1,
+        .updated_at_ms = 1,
+    });
+    try std.testing.expectEqual(
+        ExitCode.ok,
+        try resumeLoopWithOptions(services, "context-patch-01", .{
+            .context_mode = .fresh,
+            .compact_threshold_pct = 70,
+            .compact_threshold_explicit = true,
+            .context_window = 150_000,
+            .context_window_explicit = true,
+            .turn_timeout_seconds = 120,
+            .turn_timeout_explicit = true,
+        }),
+    );
+    var patched = try store.loadState(std.testing.allocator, "context-patch-01");
+    defer patched.deinit();
+    try std.testing.expectEqual(options.ContextMode.fresh, patched.value.context_mode);
+    try std.testing.expectEqual(@as(?u8, 70), patched.value.compact_threshold_pct);
+    try std.testing.expectEqual(@as(?u64, 150_000), patched.value.context_window);
+    try std.testing.expectEqual(@as(?u64, 120), patched.value.turn_timeout_seconds);
+
+    try store.createLoop(std.testing.allocator, .{
+        .id = "context-patch-02",
+        .status = .paused,
+        .backend = .codex,
+        .backend_bin = "/bin/sh",
+        .verify_enabled = false,
+        .cwd = cwd,
+        .objective = "clear context settings",
+        .context_mode = .fresh,
+        .compact_threshold_pct = 90,
+        .context_window = 100_000,
+        .turn_timeout_seconds = 60,
+        .started_at_ms = 1,
+        .updated_at_ms = 1,
+    });
+    try std.testing.expectEqual(
+        ExitCode.ok,
+        try resumeLoopWithOptions(services, "context-patch-02", .{
+            .context_mode = .@"continue",
+            .compact_threshold_pct = null,
+            .compact_threshold_explicit = true,
+            .context_window = null,
+            .context_window_explicit = true,
+            .turn_timeout_seconds = null,
+            .turn_timeout_explicit = true,
+        }),
+    );
+    var cleared = try store.loadState(std.testing.allocator, "context-patch-02");
+    defer cleared.deinit();
+    try std.testing.expectEqual(options.ContextMode.@"continue", cleared.value.context_mode);
+    try std.testing.expect(cleared.value.compact_threshold_pct == null);
+    try std.testing.expect(cleared.value.context_window == null);
+    try std.testing.expect(cleared.value.turn_timeout_seconds == null);
+    try std.testing.expectEqual(@as(usize, 2), fake.calls.items.len);
+}
+
 test "invalid resume candidate leaves durable snapshot and objective untouched" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -293,23 +404,56 @@ test "invalid resume candidate leaves durable snapshot and objective untouched" 
         .stdout = &output.writer,
         .stderr = &diagnostic.writer,
     };
-    const cases = [_]options.ResumeOptions{
-        .{ .objective = "wrong", .backend_bin = "/definitely/missing/matcha-backend" },
-        .{
+    const Case = struct {
+        patch: options.ResumeOptions,
+        flag: ?[]const u8 = null,
+    };
+    const cases = [_]Case{
+        .{ .patch = .{
+            .objective = "wrong",
+            .backend_bin = "/definitely/missing/matcha-backend",
+        } },
+        .{ .patch = .{
             .objective = "wrong",
             .verifier_bin = "/definitely/missing/matcha-verifier",
             .verifier_bin_explicit = true,
-        },
-        .{ .objective = "wrong", .sandbox = .@"read-only" },
-        .{ .objective = "wrong", .reasoning_effort = "unsupported", .reasoning_explicit = true },
-        .{ .objective = "wrong", .env_files = &.{bad_env} },
-        .{ .objective = "wrong", .log_dir = file_destination },
+        } },
+        .{ .patch = .{ .objective = "wrong", .sandbox = .@"read-only" } },
+        .{ .patch = .{
+            .objective = "wrong",
+            .reasoning_effort = "unsupported",
+            .reasoning_explicit = true,
+        } },
+        .{ .patch = .{ .objective = "wrong", .env_files = &.{bad_env} } },
+        .{ .patch = .{ .objective = "wrong", .log_dir = file_destination } },
+        .{ .patch = .{
+            .compact_threshold_pct = 0,
+            .compact_threshold_explicit = true,
+        }, .flag = "--compact-threshold" },
+        .{ .patch = .{
+            .compact_threshold_pct = 101,
+            .compact_threshold_explicit = true,
+        }, .flag = "--compact-threshold" },
+        .{ .patch = .{
+            .context_window = 0,
+            .context_window_explicit = true,
+        }, .flag = "--context-window" },
+        .{ .patch = .{
+            .turn_timeout_seconds = 0,
+            .turn_timeout_explicit = true,
+        }, .flag = "--turn-timeout" },
     };
-    for (cases) |patch| {
+    for (cases) |case| {
+        const written_before = diagnostic.written().len;
         try std.testing.expectEqual(
             ExitCode.failure,
-            try resumeLoopWithOptions(services, id, patch),
+            try resumeLoopWithOptions(services, id, case.patch),
         );
+        if (case.flag) |flag| {
+            try std.testing.expect(
+                std.mem.indexOf(u8, diagnostic.written()[written_before..], flag) != null,
+            );
+        }
         const after = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, state_path, a, .unlimited);
         defer a.free(after);
         try std.testing.expectEqualStrings(before, after);

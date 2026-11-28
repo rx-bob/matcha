@@ -128,6 +128,10 @@ pub fn run(services: Services, run_options: options.RunOptions) !ExitCode {
         .max_turns = run_options.max_turns,
         .token_budget = run_options.token_budget,
         .timeout_seconds = run_options.timeout_seconds,
+        .context_mode = run_options.context_mode,
+        .compact_threshold_pct = run_options.compact_threshold_pct,
+        .context_window = run_options.context_window,
+        .turn_timeout_seconds = run_options.turn_timeout_seconds,
         .extra_args = run_options.extra_backend_args,
         .etiquette_interval = run_options.etiquette_reminder_every,
     };
@@ -135,6 +139,14 @@ pub fn run(services: Services, run_options: options.RunOptions) !ExitCode {
     std.debug.assert(state.id.len == id.len);
     std.debug.assert(state.turns_completed == 0);
     std.debug.assert(state.started_at_ms == now);
+    std.debug.assert(state.context_mode == run_options.context_mode);
+    std.debug.assert(state.compact_threshold_pct == run_options.compact_threshold_pct);
+    std.debug.assert(state.context_window == run_options.context_window);
+    std.debug.assert(state.turn_timeout_seconds == run_options.turn_timeout_seconds);
+    std.debug.assert(state.consecutive_turn_timeouts == 0);
+    std.debug.assert(state.last_turn_input_tokens == 0);
+    std.debug.assert(state.pending_handoff == null);
+    std.debug.assert(!state.last_turn_timed_out);
     preflightRoles(services, state) catch return .failure;
     try services.store.createLoop(services.allocator, state);
 
@@ -265,6 +277,7 @@ fn applyResumePatch(
         state.verifier_options.reasoning_explicit = true;
     }
     if (try applyResumeEnvironment(services, state, patch, a, cwd)) |code| return code;
+    if (try applyResumeContextSettings(services, state, patch)) |code| return code;
     if (patch.sandbox != null or patch.yolo) state.policy_validation_enabled = true;
     if (patch.sandbox) |policy| {
         state.sandbox = policy;
@@ -273,6 +286,42 @@ fn applyResumePatch(
         state.sandbox = null;
         state.yolo = true;
     }
+    return null;
+}
+
+fn applyResumeContextSettings(
+    services: Services,
+    state: *store_mod.LoopState,
+    patch: options.ResumeOptions,
+) !?ExitCode {
+    if (patch.compact_threshold_pct) |percent| {
+        if (!options.validCompactThreshold(percent)) {
+            return try invalidResume(services, "--compact-threshold", error.InvalidLimit);
+        }
+    }
+    if (patch.context_window) |tokens| {
+        if (tokens == 0) {
+            return try invalidResume(services, "--context-window", error.InvalidLimit);
+        }
+    }
+    if (patch.turn_timeout_seconds) |seconds| {
+        if (seconds == 0) {
+            return try invalidResume(services, "--turn-timeout", error.InvalidLimit);
+        }
+    }
+    if (patch.context_mode) |mode| state.context_mode = mode;
+    if (patch.compact_threshold_explicit) {
+        state.compact_threshold_pct = patch.compact_threshold_pct;
+    }
+    if (patch.context_window_explicit) state.context_window = patch.context_window;
+    if (patch.turn_timeout_explicit) {
+        state.turn_timeout_seconds = patch.turn_timeout_seconds;
+    }
+    std.debug.assert(state.context_mode == .@"continue" or state.context_mode == .fresh);
+    std.debug.assert(state.compact_threshold_pct == null or
+        options.validCompactThreshold(state.compact_threshold_pct.?));
+    std.debug.assert(state.context_window == null or state.context_window.? > 0);
+    std.debug.assert(state.turn_timeout_seconds == null or state.turn_timeout_seconds.? > 0);
     return null;
 }
 
@@ -331,6 +380,9 @@ pub fn runOptionsFromState(state: store_mod.LoopState) options.RunOptions {
     std.debug.assert(state.schema_version >= 1);
     std.debug.assert(state.id.len >= 3);
     std.debug.assert(state.etiquette_interval > 0);
+    std.debug.assert(state.context_mode == .@"continue" or state.context_mode == .fresh);
+    std.debug.assert(state.compact_threshold_pct == null or
+        options.validCompactThreshold(state.compact_threshold_pct.?));
     return .{
         .backend = state.backend,
         .backend_bin = state.backend_bin,
@@ -347,6 +399,14 @@ pub fn runOptionsFromState(state: store_mod.LoopState) options.RunOptions {
         .max_turns = state.max_turns,
         .token_budget = state.token_budget,
         .timeout_seconds = state.timeout_seconds,
+        .context_mode = state.context_mode,
+        .context_mode_explicit = state.context_mode != .@"continue",
+        .compact_threshold_pct = state.compact_threshold_pct,
+        .compact_threshold_explicit = state.compact_threshold_pct != null,
+        .context_window = state.context_window,
+        .context_window_explicit = state.context_window != null,
+        .turn_timeout_seconds = state.turn_timeout_seconds,
+        .turn_timeout_explicit = state.turn_timeout_seconds != null,
         .output_mode = state.output_mode,
         .log_dir = state.log_dir,
         .prompt = state.objective,
@@ -373,7 +433,7 @@ pub fn roleSettings(state: store_mod.LoopState, role: store_mod.TurnRole) backen
         .legacy_policy_passthrough = !state.policy_validation_enabled,
         .extra_args = state.extra_args,
     };
-    if (role == .worker) return worker;
+    if (role == .worker or role == .handoff) return worker;
     std.debug.assert(role == .verifier);
     const verifier = state.verifier_options;
     return .{
@@ -1002,7 +1062,9 @@ fn preparePromptWork(
 
 fn turnLogContext(plan: TurnPlan) loop_log.Pair.Context {
     std.debug.assert(plan.turn_number > 0);
-    std.debug.assert(plan.session_id == null or plan.role == .worker);
+    std.debug.assert(plan.session_id == null or
+        plan.role == .worker or
+        plan.role == .handoff);
     return .{
         .turn = plan.turn_number,
         .role = @tagName(plan.role),

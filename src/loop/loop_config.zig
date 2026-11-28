@@ -24,11 +24,46 @@ pub const Config = struct {
     log_dir: ?[]const u8 = null,
     extra_backend_args: []const []const u8 = &.{},
     etiquette_reminder_every: u32 = etiquette.default_reminder_every,
+    context_mode: options.ContextMode = .@"continue",
+    compact_threshold_pct: ?u8 = null,
+    context_window: ?u64 = null,
+    turn_timeout_seconds: ?u64 = null,
+};
+
+pub const ProjectOverrides = struct {
+    backend: bool = false,
+    backend_bin: bool = false,
+    model: bool = false,
+    reasoning_effort: bool = false,
+    max_turns: bool = false,
+    prompt_file: bool = false,
+    verify_enabled: bool = false,
+    yolo: bool = false,
+    sandbox: bool = false,
+    token_budget: bool = false,
+    timeout_seconds: bool = false,
+    output_mode: bool = false,
+    log_dir: bool = false,
+    extra_backend_args: bool = false,
+    etiquette_reminder_every: bool = false,
+    env: bool = false,
+    env_files: bool = false,
+    path_prepend: bool = false,
+    verifier: bool = false,
+    verifier_model: bool = false,
+    verifier_backend_bin: bool = false,
+    verifier_reasoning_effort: bool = false,
+    verifier_args: bool = false,
+    context_mode: bool = false,
+    compact_threshold_pct: bool = false,
+    context_window: bool = false,
+    turn_timeout_seconds: bool = false,
 };
 
 pub const Resolved = struct {
     arena: *std.heap.ArenaAllocator,
     run: options.RunOptions,
+    project_overrides: ProjectOverrides = .{},
     pub fn deinit(self: *Resolved) void {
         const parent = self.arena.child_allocator;
         self.arena.deinit();
@@ -53,7 +88,7 @@ pub fn resolve(
     var settings: Config = .{};
     var verifier_present = false;
     if (user_path) |source| {
-        try applyLayer(a, io, &settings, source, false, false, diagnostic, &verifier_present);
+        try applyLayer(a, io, &settings, source, false, false, diagnostic, &verifier_present, null);
     }
     try applyLayer(
         a,
@@ -64,6 +99,7 @@ pub fn resolve(
         cli.config_path != null,
         diagnostic,
         &verifier_present,
+        &result.project_overrides,
     );
     result.run.backend = if (cli.backend_explicit) cli.backend else settings.backend;
     result.run.backend_bin = if (cli.backend_bin) |v|
@@ -82,6 +118,29 @@ pub fn resolve(
     result.run.yolo = if (cli.sandbox != null) false else cli.yolo or settings.yolo;
     result.run.token_budget = cli.token_budget orelse settings.token_budget;
     result.run.timeout_seconds = cli.timeout_seconds orelse settings.timeout_seconds;
+    result.run.context_mode = if (cli.context_mode_explicit)
+        cli.context_mode
+    else
+        settings.context_mode;
+    result.run.compact_threshold_pct = if (cli.compact_threshold_explicit)
+        cli.compact_threshold_pct
+    else
+        settings.compact_threshold_pct;
+    result.run.context_window = if (cli.context_window_explicit)
+        cli.context_window
+    else
+        settings.context_window;
+    result.run.turn_timeout_seconds = if (cli.turn_timeout_explicit)
+        cli.turn_timeout_seconds
+    else
+        settings.turn_timeout_seconds;
+    std.debug.assert(result.run.context_mode == .@"continue" or
+        result.run.context_mode == .fresh);
+    std.debug.assert(result.run.compact_threshold_pct == null or
+        options.validCompactThreshold(result.run.compact_threshold_pct.?));
+    std.debug.assert(result.run.context_window == null or result.run.context_window.? > 0);
+    std.debug.assert(result.run.turn_timeout_seconds == null or
+        result.run.turn_timeout_seconds.? > 0);
     result.run.output_mode = if (cli.output_mode != .live)
         cli.output_mode
     else
@@ -183,8 +242,11 @@ fn applyLayer(
     required: bool,
     diagnostic: *std.Io.Writer,
     verifier_present: *bool,
+    project_overrides: ?*ProjectOverrides,
 ) !void {
     std.debug.assert(source.len > 0);
+    std.debug.assert(!project or project_overrides != null);
+    std.debug.assert(project or project_overrides == null);
     const bytes = std.Io.Dir.cwd().readFileAlloc(io, source, a, .limited(64 * 1024)) catch |err| {
         if (err == error.FileNotFound and !required) return;
         try diagnostic.print("Cannot read config {s}: {s}\n", .{ source, @errorName(err) });
@@ -209,6 +271,7 @@ fn applyLayer(
         verifier_present,
         io,
         true,
+        project_overrides,
     ) catch |err| {
         try diagnostic.print("Invalid config {s}: {s}\n", .{ source, @errorName(err) });
         return err;
@@ -225,8 +288,10 @@ fn applyObject(
     verifier_present: *bool,
     io: std.Io,
     resolve_paths: bool,
+    project_overrides: ?*ProjectOverrides,
 ) !void {
     std.debug.assert(source.len > 0);
+    std.debug.assert(!project or project_overrides != null);
     if (root != .object) return error.InvalidConfigObject;
     if (root.object.get("schema_version")) |version| {
         if (version != .integer or version.integer != 1) return error.UnsupportedSchemaVersion;
@@ -237,7 +302,16 @@ fn applyObject(
         root;
     if (value != .object) return error.InvalidLoopSettings;
     std.debug.assert(value == .object);
-    try applyConfigEnvironment(a, settings, value, source, io, diagnostic, resolve_paths);
+    try applyConfigEnvironment(
+        a,
+        settings,
+        value,
+        source,
+        io,
+        diagnostic,
+        resolve_paths,
+        project_overrides,
+    );
     if (project) try validateProjectKeys(root);
     if (value.object.contains("sandbox") and value.object.contains("yolo")) {
         try diagnostic.print(
@@ -261,6 +335,7 @@ fn applyObject(
             verifier_present,
             io,
             resolve_paths,
+            project_overrides,
         )) continue;
         try applyGenericConfigKey(
             a,
@@ -272,6 +347,7 @@ fn applyObject(
             diagnostic,
             io,
             resolve_paths,
+            project_overrides,
         );
     }
     std.debug.assert(settings.schema_version == 1);
@@ -285,11 +361,13 @@ fn applyConfigEnvironment(
     io: std.Io,
     diagnostic: *std.Io.Writer,
     resolve_paths: bool,
+    project_overrides: ?*ProjectOverrides,
 ) !void {
     std.debug.assert(source.len > 0);
     std.debug.assert(value == .object);
     if (value.object.get("env_files")) |files| {
         if (files != .array) return error.InvalidFieldType;
+        if (project_overrides) |overrides| overrides.env_files = true;
         for (files.array.items) |item| {
             if (item != .string or item.string.len == 0) return error.InvalidFieldType;
             if (resolve_paths) {
@@ -301,6 +379,7 @@ fn applyConfigEnvironment(
     }
     if (value.object.get("env")) |env_value| {
         if (env_value != .object) return error.InvalidFieldType;
+        if (project_overrides) |overrides| overrides.env = true;
         var env_it = env_value.object.iterator();
         while (env_it.next()) |entry| {
             if (entry.value_ptr.* != .string) return error.InvalidFieldType;
@@ -312,6 +391,7 @@ fn applyConfigEnvironment(
     }
     if (value.object.get("path_prepend")) |paths| {
         if (paths != .array) return error.InvalidFieldType;
+        if (project_overrides) |overrides| overrides.path_prepend = true;
         const raw_paths = try a.alloc([]const u8, paths.array.items.len);
         for (paths.array.items, 0..) |item, index| {
             if (item != .string or item.string.len == 0) return error.InvalidFieldType;
@@ -375,6 +455,7 @@ fn applySpecialConfigKey(
     verifier_present: *bool,
     io: std.Io,
     resolve_paths: bool,
+    project_overrides: ?*ProjectOverrides,
 ) !bool {
     std.debug.assert(source.len > 0);
     const environment_key = std.mem.eql(u8, key, "env") or
@@ -386,12 +467,14 @@ fn applySpecialConfigKey(
     if (environment_key) return true;
     if (std.mem.eql(u8, key, "sandbox")) {
         try applySandboxKey(settings, raw, source, diagnostic);
+        if (project_overrides) |overrides| overrides.sandbox = true;
         return true;
     }
     if (std.mem.eql(u8, key, "yolo")) {
         if (raw != .bool) return error.InvalidFieldType;
         settings.yolo = raw.bool;
         if (raw.bool) settings.sandbox = null;
+        if (project_overrides) |overrides| overrides.yolo = true;
         return true;
     }
     if (std.mem.eql(u8, key, "verifier")) {
@@ -404,10 +487,12 @@ fn applySpecialConfigKey(
             io,
             resolve_paths,
             diagnostic,
+            project_overrides,
         ) catch |err| {
             try diagnostic.print("Config {s}, field verifier: {s}\n", .{ source, @errorName(err) });
             return err;
         };
+        if (project_overrides) |overrides| overrides.verifier = true;
         return true;
     }
     if (std.mem.eql(u8, key, "verifier_options")) return error.UnknownField;
@@ -423,6 +508,15 @@ fn applySpecialConfigKey(
     return false;
 }
 
+fn isLimitConfigKey(key: []const u8) bool {
+    return std.mem.eql(u8, key, "max_turns") or
+        std.mem.eql(u8, key, "token_budget") or
+        std.mem.eql(u8, key, "timeout_seconds") or
+        std.mem.eql(u8, key, "compact_threshold_pct") or
+        std.mem.eql(u8, key, "context_window") or
+        std.mem.eql(u8, key, "turn_timeout_seconds");
+}
+
 fn validateConfigValue(
     key: []const u8,
     raw: std.json.Value,
@@ -430,26 +524,35 @@ fn validateConfigValue(
     diagnostic: *std.Io.Writer,
 ) !void {
     std.debug.assert(source.len > 0);
-    const limit_key = std.mem.eql(u8, key, "max_turns") or
-        std.mem.eql(u8, key, "token_budget") or
-        std.mem.eql(u8, key, "timeout_seconds");
-    std.debug.assert(!limit_key or std.mem.eql(u8, key, "max_turns") or
-        std.mem.eql(u8, key, "token_budget") or
-        std.mem.eql(u8, key, "timeout_seconds"));
-    if (limit_key) {
-        if (raw != .integer and raw != .null) {
+    if (isLimitConfigKey(key)) {
+        if (raw != .integer and raw != .number_string and raw != .null) {
             try diagnostic.print(
                 "Config {s}, field {s}: expected integer or null\n",
                 .{ source, key },
             );
             return error.InvalidFieldType;
         }
+        if (raw == .integer and raw.integer < 0) {
+            try diagnostic.print(
+                "Config {s}, field {s}: expected positive integer or null\n",
+                .{ source, key },
+            );
+            return error.InvalidLimit;
+        }
     }
     const enum_key = std.mem.eql(u8, key, "backend") or
         std.mem.eql(u8, key, "output_mode") or
-        std.mem.eql(u8, key, "verifier");
+        std.mem.eql(u8, key, "verifier") or
+        std.mem.eql(u8, key, "context_mode");
     if (enum_key) {
         if (raw != .string and !(raw == .null and std.mem.eql(u8, key, "verifier"))) {
+            if (std.mem.eql(u8, key, "context_mode")) {
+                try diagnostic.print(
+                    "Config {s}, field context_mode: expected continue or fresh\n",
+                    .{source},
+                );
+                return error.InvalidEnumTag;
+            }
             try diagnostic.print(
                 "Config {s}, field {s}: expected backend/output name\n",
                 .{ source, key },
@@ -493,6 +596,7 @@ fn applyGenericConfigKey(
     diagnostic: *std.Io.Writer,
     io: std.Io,
     resolve_paths: bool,
+    project_overrides: ?*ProjectOverrides,
 ) !void {
     std.debug.assert(source.len > 0);
     var found = false;
@@ -520,6 +624,7 @@ fn applyGenericConfigKey(
         try diagnostic.print("Config {s}: unknown loop field {s}\n", .{ source, key });
         return error.UnknownField;
     }
+    if (project_overrides) |overrides| markProjectOverride(overrides, key);
     std.debug.assert(settings.schema_version == 1);
     std.debug.assert(std.mem.eql(u8, key, "schema_version") or settings.schema_version == 1);
     if (resolve_paths) {
@@ -533,6 +638,51 @@ fn applyGenericConfigKey(
     }
     if (std.mem.eql(u8, key, "timeout_seconds") and settings.timeout_seconds == 0) {
         return error.InvalidLimit;
+    }
+    if (std.mem.eql(u8, key, "compact_threshold_pct")) {
+        if (settings.compact_threshold_pct) |percent| {
+            if (!options.validCompactThreshold(percent)) {
+                try diagnostic.print(
+                    "Config {s}, field compact_threshold_pct: expected 1..100 or null\n",
+                    .{source},
+                );
+                return error.InvalidLimit;
+            }
+        }
+    }
+    if (std.mem.eql(u8, key, "context_window")) {
+        if (settings.context_window) |tokens| {
+            if (tokens == 0) {
+                try diagnostic.print(
+                    "Config {s}, field context_window: expected positive token count or null\n",
+                    .{source},
+                );
+                return error.InvalidLimit;
+            }
+        }
+    }
+    if (std.mem.eql(u8, key, "turn_timeout_seconds")) {
+        if (settings.turn_timeout_seconds) |seconds| {
+            if (seconds == 0) {
+                try diagnostic.print(
+                    "Config {s}, field turn_timeout_seconds: expected positive " ++
+                        "second count or null\n",
+                    .{source},
+                );
+                return error.InvalidLimit;
+            }
+        }
+    }
+}
+
+fn markProjectOverride(overrides: *ProjectOverrides, key: []const u8) void {
+    std.debug.assert(key.len > 0);
+    const fields = @typeInfo(ProjectOverrides).@"struct";
+    inline for (fields.field_names) |name| {
+        if (std.mem.eql(u8, key, name)) {
+            @field(overrides, name) = true;
+            return;
+        }
     }
 }
 
@@ -616,18 +766,21 @@ fn applyVerifier(
     io: std.Io,
     resolve_paths: bool,
     diagnostic: *std.Io.Writer,
+    project_overrides: ?*ProjectOverrides,
 ) !void {
     std.debug.assert(source.len > 0);
     if (value == .null) {
         settings.verifier = null;
         settings.verifier_options = .{};
         backend_present.* = true;
+        if (project_overrides) |overrides| overrides.verifier = true;
         return;
     }
     if (value == .string) {
         settings.verifier = std.meta.stringToEnum(options.BackendKind, value.string) orelse
             return error.InvalidEnumTag;
         backend_present.* = true;
+        if (project_overrides) |overrides| overrides.verifier = true;
         return;
     }
     if (value != .object) return error.InvalidFieldType;
@@ -648,12 +801,15 @@ fn applyVerifier(
                 std.meta.stringToEnum(options.BackendKind, raw.string) orelse
                     return error.InvalidEnumTag;
             backend_present.* = true;
+            if (project_overrides) |overrides| overrides.verifier = true;
         } else if (std.mem.eql(u8, key, "model")) {
             if (raw != .string and raw != .null) return error.InvalidFieldType;
             settings.verifier_options.model = if (raw == .null) null else raw.string;
             settings.verifier_options.model_explicit = true;
+            if (project_overrides) |overrides| overrides.verifier_model = true;
         } else if (std.mem.eql(u8, key, "backend_bin")) {
             try applyVerifierBackendBin(a, io, settings, raw, source, resolve_paths);
+            if (project_overrides) |overrides| overrides.verifier_backend_bin = true;
         } else if (std.mem.eql(u8, key, "args")) {
             if (raw != .array) return error.InvalidFieldType;
             const args = try a.alloc([]const u8, raw.array.items.len);
@@ -663,10 +819,12 @@ fn applyVerifier(
             }
             settings.verifier_options.args = args;
             settings.verifier_options.args_explicit = true;
+            if (project_overrides) |overrides| overrides.verifier_args = true;
         } else if (std.mem.eql(u8, key, "reasoning_effort")) {
             if (raw != .string and raw != .null) return error.InvalidFieldType;
             settings.verifier_options.reasoning_effort = if (raw == .null) null else raw.string;
             settings.verifier_options.reasoning_explicit = true;
+            if (project_overrides) |overrides| overrides.verifier_reasoning_effort = true;
         } else {
             try diagnostic.print("Config {s}: unknown verifier field {s}\n", .{ source, key });
             return error.UnknownField;
@@ -959,6 +1117,7 @@ pub fn loadAtPathWithDiagnostic(
         &verifier_present,
         io,
         false,
+        null,
     );
     std.debug.assert(settings.etiquette_reminder_every > 0);
     return .{ .arena = parsed.arena, .value = settings };
@@ -968,6 +1127,13 @@ pub fn save(allocator: std.mem.Allocator, io: std.Io, config: Config) ![]const u
     const config_path = try configPathAlloc(allocator);
     std.debug.assert(config_path.len > 0);
     return saveAtPath(allocator, io, config_path, config);
+}
+
+fn encodeUnsigned(a: std.mem.Allocator, value: u64) !std.json.Value {
+    if (value <= std.math.maxInt(i64)) return .{ .integer = @intCast(value) };
+    const digits = try std.fmt.allocPrint(a, "{d}", .{value});
+    std.debug.assert(digits.len > 0);
+    return .{ .number_string = digits };
 }
 
 pub fn saveAtPath(
@@ -1011,6 +1177,26 @@ pub fn saveAtPath(
         a,
         "max_turns",
         if (config.max_turns) |v| .{ .integer = v } else .null,
+    );
+    try document.value.object.put(
+        a,
+        "context_mode",
+        .{ .string = @tagName(config.context_mode) },
+    );
+    try document.value.object.put(
+        a,
+        "compact_threshold_pct",
+        if (config.compact_threshold_pct) |v| .{ .integer = v } else .null,
+    );
+    try document.value.object.put(
+        a,
+        "context_window",
+        if (config.context_window) |v| try encodeUnsigned(a, v) else .null,
+    );
+    try document.value.object.put(
+        a,
+        "turn_timeout_seconds",
+        if (config.turn_timeout_seconds) |v| try encodeUnsigned(a, v) else .null,
     );
     var etiquette_object: std.json.ObjectMap = .empty;
     if (document.value.object.getPtr("etiquette")) |existing| {

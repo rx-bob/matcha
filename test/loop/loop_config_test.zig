@@ -1,5 +1,7 @@
 const std = @import("std");
 const subject = @import("../../src/loop/loop_config.zig");
+const Config = subject.Config;
+const ProjectOverrides = subject.ProjectOverrides;
 const applyEnvFile = subject.applyEnvFile;
 const etiquette = subject.etiquette;
 const load = subject.load;
@@ -1078,4 +1080,372 @@ test "policy layers replace inherited sandbox or yolo as one choice" {
         );
     }
     try std.testing.expect(std.mem.indexOf(u8, diagnostic.written(), project) != null);
+}
+
+test "config round-trips context mode compaction window and turn timeout" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const source = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/loop.json", .{tmp.sub_path});
+    defer a.free(source);
+
+    const configured: Config = .{
+        .context_mode = .fresh,
+        .compact_threshold_pct = 80,
+        .context_window = 200_000,
+        .turn_timeout_seconds = 600,
+    };
+    const saved = try saveAtPath(a, std.testing.io, try a.dupe(u8, source), configured);
+    defer a.free(saved);
+    try std.testing.expectEqualStrings(source, saved);
+    var reread = try loadAtPath(a, std.testing.io, source);
+    defer reread.deinit();
+    try std.testing.expectEqual(options.ContextMode.fresh, reread.value.context_mode);
+    try std.testing.expectEqual(@as(?u8, 80), reread.value.compact_threshold_pct);
+    try std.testing.expectEqual(@as(?u64, 200_000), reread.value.context_window);
+    try std.testing.expectEqual(@as(?u64, 600), reread.value.turn_timeout_seconds);
+
+    const cleared = try saveAtPath(a, std.testing.io, try a.dupe(u8, source), .{});
+    defer a.free(cleared);
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, source, a, .limited(4096));
+    defer a.free(bytes);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "compact_threshold_pct") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "context_window") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "turn_timeout_seconds") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "context_mode") != null);
+    var cleared_read = try loadAtPath(a, std.testing.io, source);
+    defer cleared_read.deinit();
+    try std.testing.expectEqual(options.ContextMode.@"continue", cleared_read.value.context_mode);
+    try std.testing.expect(cleared_read.value.compact_threshold_pct == null);
+    try std.testing.expect(cleared_read.value.context_window == null);
+    try std.testing.expect(cleared_read.value.turn_timeout_seconds == null);
+
+    const huge: Config = .{ .context_window = std.math.maxInt(u64) };
+    const huge_saved = try saveAtPath(a, std.testing.io, try a.dupe(u8, source), huge);
+    defer a.free(huge_saved);
+    var huge_read = try loadAtPath(a, std.testing.io, source);
+    defer huge_read.deinit();
+    try std.testing.expectEqual(
+        @as(?u64, std.math.maxInt(u64)),
+        huge_read.value.context_window,
+    );
+}
+
+test "config rejects out-of-range context settings" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const project = try std.fmt.allocPrint(
+        a,
+        ".zig-cache/tmp/{s}/project.json",
+        .{tmp.sub_path},
+    );
+    defer a.free(project);
+    const cases = [_]struct {
+        json: []const u8,
+        err: anyerror,
+        field: []const u8,
+        message: ?[]const u8 = null,
+    }{
+        .{
+            .json = "{\"schema_version\":1,\"loop\":{\"compact_threshold_pct\":0}}",
+            .err = error.InvalidLimit,
+            .field = "compact_threshold_pct",
+        },
+        .{
+            .json = "{\"schema_version\":1,\"loop\":{\"compact_threshold_pct\":101}}",
+            .err = error.InvalidLimit,
+            .field = "compact_threshold_pct",
+        },
+        .{
+            .json = "{\"schema_version\":1,\"loop\":{\"compact_threshold_pct\":-1}}",
+            .err = error.InvalidLimit,
+            .field = "compact_threshold_pct",
+            .message = "expected positive integer or null",
+        },
+        .{
+            .json = "{\"schema_version\":1,\"loop\":{\"compact_threshold_pct\":\"80%\"}}",
+            .err = error.InvalidFieldType,
+            .field = "compact_threshold_pct",
+        },
+        .{
+            .json = "{\"schema_version\":1,\"loop\":{\"context_window\":0}}",
+            .err = error.InvalidLimit,
+            .field = "context_window",
+        },
+        .{
+            .json = "{\"schema_version\":1,\"loop\":{\"context_window\":-5}}",
+            .err = error.InvalidLimit,
+            .field = "context_window",
+            .message = "expected positive integer or null",
+        },
+        .{
+            .json = "{\"schema_version\":1,\"loop\":{\"context_window\":1.5}}",
+            .err = error.InvalidFieldType,
+            .field = "context_window",
+        },
+        .{
+            .json = "{\"schema_version\":1,\"loop\":{\"turn_timeout_seconds\":0}}",
+            .err = error.InvalidLimit,
+            .field = "turn_timeout_seconds",
+        },
+        .{
+            .json = "{\"schema_version\":1,\"loop\":{\"turn_timeout_seconds\":-1}}",
+            .err = error.InvalidLimit,
+            .field = "turn_timeout_seconds",
+            .message = "expected positive integer or null",
+        },
+        .{
+            .json = "{\"schema_version\":1,\"loop\":{\"turn_timeout_seconds\":[1]}}",
+            .err = error.InvalidFieldType,
+            .field = "turn_timeout_seconds",
+        },
+        .{
+            .json = "{\"schema_version\":1,\"loop\":{\"context_mode\":\"bogus\"}}",
+            .err = error.InvalidEnumTag,
+            .field = "context_mode",
+        },
+        .{
+            .json = "{\"schema_version\":1,\"loop\":{\"context_mode\":7}}",
+            .err = error.InvalidEnumTag,
+            .field = "context_mode",
+            .message = "expected continue or fresh",
+        },
+        .{
+            .json = "{\"schema_version\":1,\"loop\":{\"context_mode\":null}}",
+            .err = error.InvalidEnumTag,
+            .field = "context_mode",
+            .message = "expected continue or fresh",
+        },
+    };
+    for (cases) |case| {
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "project.json", .data = case.json });
+        var diagnostic: std.Io.Writer.Allocating = .init(a);
+        defer diagnostic.deinit();
+        try std.testing.expectError(
+            case.err,
+            resolve(
+                a,
+                std.testing.io,
+                .{ .backend = .codex, .prompt = "task" },
+                null,
+                project,
+                &diagnostic.writer,
+            ),
+        );
+        try std.testing.expect(std.mem.indexOf(u8, diagnostic.written(), case.field) != null);
+        if (case.message) |message| {
+            try std.testing.expect(std.mem.indexOf(u8, diagnostic.written(), message) != null);
+        }
+    }
+}
+
+test "resolution layers context settings and honors explicit clearing" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer a.free(root);
+    const user = try std.fs.path.join(a, &.{ root, "user.json" });
+    defer a.free(user);
+    const project = try std.fs.path.join(a, &.{ root, "project.json" });
+    defer a.free(project);
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "user.json",
+        .data = "{\"context_mode\":\"fresh\",\"compact_threshold_pct\":90," ++
+            "\"context_window\":100000,\"turn_timeout_seconds\":500}",
+    });
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "project.json",
+        .data = "{\"schema_version\":1,\"loop\":{\"context_mode\":\"continue\"," ++
+            "\"compact_threshold_pct\":50}}",
+    });
+    var diagnostic: std.Io.Writer.Allocating = .init(a);
+    defer diagnostic.deinit();
+    var inherited = try resolve(
+        a,
+        std.testing.io,
+        .{ .backend = .codex, .prompt = "task" },
+        user,
+        project,
+        &diagnostic.writer,
+    );
+    defer inherited.deinit();
+    try std.testing.expectEqual(options.ContextMode.@"continue", inherited.run.context_mode);
+    try std.testing.expectEqual(@as(?u8, 50), inherited.run.compact_threshold_pct);
+    try std.testing.expectEqual(@as(?u64, 100_000), inherited.run.context_window);
+    try std.testing.expectEqual(@as(?u64, 500), inherited.run.turn_timeout_seconds);
+
+    var cleared = try resolve(
+        a,
+        std.testing.io,
+        .{
+            .backend = .codex,
+            .prompt = "task",
+            .context_mode = .fresh,
+            .context_mode_explicit = true,
+            .compact_threshold_pct = null,
+            .compact_threshold_explicit = true,
+            .context_window = 320_000,
+            .context_window_explicit = true,
+            .turn_timeout_seconds = null,
+            .turn_timeout_explicit = true,
+        },
+        user,
+        project,
+        &diagnostic.writer,
+    );
+    defer cleared.deinit();
+    try std.testing.expectEqual(options.ContextMode.fresh, cleared.run.context_mode);
+    try std.testing.expect(cleared.run.compact_threshold_pct == null);
+    try std.testing.expectEqual(@as(?u64, 320_000), cleared.run.context_window);
+    try std.testing.expect(cleared.run.turn_timeout_seconds == null);
+    try std.testing.expect(cleared.run.context_mode_explicit);
+    try std.testing.expect(cleared.run.compact_threshold_explicit);
+    try std.testing.expect(cleared.run.context_window_explicit);
+    try std.testing.expect(cleared.run.turn_timeout_explicit);
+}
+
+test "project overrides flag every project layer key and nothing else" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer a.free(root);
+    const user = try std.fs.path.join(a, &.{ root, "user.json" });
+    defer a.free(user);
+    const project = try std.fs.path.join(a, &.{ root, "project.json" });
+    defer a.free(project);
+    const missing_project = try std.fs.path.join(a, &.{ root, "absent.json" });
+    defer a.free(missing_project);
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "user.json",
+        .data = "{\"backend\":\"droid\",\"model\":\"user-model\",\"context_mode\":\"fresh\"," ++
+            "\"compact_threshold_pct\":90,\"context_window\":100000," ++
+            "\"turn_timeout_seconds\":500,\"yolo\":true," ++
+            "\"etiquette\":{\"reminder_every\":2}}",
+    });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "project.env", .data = "P=one\n" });
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "project.json",
+        .data = "{\"schema_version\":1,\"loop\":{" ++
+            "\"backend\":\"agy\",\"backend_bin\":\"tool\",\"model\":\"project-model\"," ++
+            "\"reasoning_effort\":\"high\",\"max_turns\":20,\"prompt_file\":\"task.md\"," ++
+            "\"verify_enabled\":false,\"sandbox\":\"workspace-write\",\"token_budget\":1000," ++
+            "\"timeout_seconds\":60,\"output_mode\":\"json\",\"log_dir\":\"logs\"," ++
+            "\"extra_backend_args\":[\"--project\"],\"env\":{\"K\":\"V\"}," ++
+            "\"env_files\":[\"project.env\"],\"path_prepend\":[\"bin\"]," ++
+            "\"context_mode\":\"fresh\",\"compact_threshold_pct\":75," ++
+            "\"context_window\":200000,\"turn_timeout_seconds\":900," ++
+            "\"verifier\":{\"model\":\"verifier-model\",\"backend_bin\":\"verify-tool\"," ++
+            "\"reasoning_effort\":\"low\",\"args\":[\"--verify\"]}}}",
+    });
+    var diagnostic: std.Io.Writer.Allocating = .init(a);
+    defer diagnostic.deinit();
+    var resolved = try resolve(
+        a,
+        std.testing.io,
+        .{ .backend = .codex, .prompt = "task" },
+        user,
+        project,
+        &diagnostic.writer,
+    );
+    defer resolved.deinit();
+    const expected: ProjectOverrides = .{
+        .backend = true,
+        .backend_bin = true,
+        .model = true,
+        .reasoning_effort = true,
+        .max_turns = true,
+        .prompt_file = true,
+        .verify_enabled = true,
+        .sandbox = true,
+        .token_budget = true,
+        .timeout_seconds = true,
+        .output_mode = true,
+        .log_dir = true,
+        .extra_backend_args = true,
+        .env = true,
+        .env_files = true,
+        .path_prepend = true,
+        .verifier = true,
+        .verifier_model = true,
+        .verifier_backend_bin = true,
+        .verifier_reasoning_effort = true,
+        .verifier_args = true,
+        .context_mode = true,
+        .compact_threshold_pct = true,
+        .context_window = true,
+        .turn_timeout_seconds = true,
+    };
+    try std.testing.expectEqualDeep(expected, resolved.project_overrides);
+    try std.testing.expect(!resolved.project_overrides.yolo);
+    try std.testing.expect(!resolved.project_overrides.etiquette_reminder_every);
+    try std.testing.expectEqual(options.ContextMode.fresh, resolved.run.context_mode);
+    try std.testing.expectEqual(@as(?u8, 75), resolved.run.compact_threshold_pct);
+
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "project.json",
+        .data = "{\"schema_version\":1,\"loop\":{\"model\":null," ++
+            "\"context_mode\":\"fresh\",\"compact_threshold_pct\":null}}",
+    });
+    var partial = try resolve(
+        a,
+        std.testing.io,
+        .{ .backend = .codex, .prompt = "task" },
+        user,
+        project,
+        &diagnostic.writer,
+    );
+    defer partial.deinit();
+    try std.testing.expectEqualDeep(
+        ProjectOverrides{ .model = true, .context_mode = true, .compact_threshold_pct = true },
+        partial.project_overrides,
+    );
+    try std.testing.expect(partial.run.model == null);
+    try std.testing.expect(partial.run.compact_threshold_pct == null);
+    try std.testing.expect(partial.run.yolo);
+
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "project.json",
+        .data = "{\"schema_version\":1,\"loop\":{\"yolo\":true}}",
+    });
+    var yolo_only = try resolve(
+        a,
+        std.testing.io,
+        .{ .backend = .codex, .prompt = "task" },
+        user,
+        project,
+        &diagnostic.writer,
+    );
+    defer yolo_only.deinit();
+    try std.testing.expectEqualDeep(ProjectOverrides{ .yolo = true }, yolo_only.project_overrides);
+
+    var absent = try resolve(
+        a,
+        std.testing.io,
+        .{ .backend = .codex, .prompt = "task" },
+        user,
+        missing_project,
+        &diagnostic.writer,
+    );
+    defer absent.deinit();
+    try std.testing.expectEqualDeep(ProjectOverrides{}, absent.project_overrides);
+
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "project.json",
+        .data = "{\"schema_version\":1,\"loop\":{}}",
+    });
+    var empty_project = try resolve(
+        a,
+        std.testing.io,
+        .{ .backend = .codex, .prompt = "task" },
+        user,
+        project,
+        &diagnostic.writer,
+    );
+    defer empty_project.deinit();
+    try std.testing.expectEqualDeep(ProjectOverrides{}, empty_project.project_overrides);
+    try std.testing.expectEqual(options.ContextMode.fresh, empty_project.run.context_mode);
+    try std.testing.expectEqual(@as(?u64, 100_000), empty_project.run.context_window);
 }

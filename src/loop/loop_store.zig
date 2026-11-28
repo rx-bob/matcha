@@ -40,6 +40,14 @@ pub const LoopState = struct {
     max_turns: ?u32 = null,
     token_budget: ?u64 = null,
     timeout_seconds: ?u64 = null,
+    context_mode: options.ContextMode = .@"continue",
+    compact_threshold_pct: ?u8 = null,
+    context_window: ?u64 = null,
+    turn_timeout_seconds: ?u64 = null,
+    consecutive_turn_timeouts: u8 = 0,
+    last_turn_input_tokens: u64 = 0,
+    pending_handoff: ?[]const u8 = null,
+    last_turn_timed_out: bool = false,
     started_at_ms: u64,
     updated_at_ms: u64,
     blocked_strikes: u8 = 0,
@@ -51,13 +59,14 @@ pub const LoopState = struct {
     extra_args: []const []const u8 = &.{},
 };
 
-pub const TurnRole = enum { worker, verifier };
+pub const TurnRole = enum { worker, verifier, handoff };
 pub const TurnOutcome = enum {
     continued,
     complete,
     blocked,
     verifier_pass,
     verifier_fail,
+    timed_out,
     @"error",
 };
 
