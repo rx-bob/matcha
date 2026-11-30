@@ -1,0 +1,1 @@
+Review changed code for repository conventions, maintainability, and instruction compliance. Check nearby patterns, naming, allocation ownership, error handling, module layout, and whether the change respects documented project rules. Report concrete deviations with concise corrective guidance. Do not suggest broad rewrites without evidence.

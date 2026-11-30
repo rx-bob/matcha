@@ -116,6 +116,7 @@ test "root help aliases print help" {
             std.mem.indexOf(u8, output, "Print a matcha plan as TOON to stdout") != null,
         );
         try std.testing.expect(std.mem.indexOf(u8, output, "help, --help, -h") != null);
+        try std.testing.expect(std.mem.indexOf(u8, output, "matcha review --help") != null);
         try std.testing.expectEqual(@as(usize, 0), stderr.end);
     }
 }
@@ -1340,6 +1341,19 @@ test "root help mentions serve command" {
         ) != null,
     );
     try std.testing.expect(std.mem.indexOf(u8, output, "matcha serve --help") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "matcha review --help") != null);
+}
+
+test "review help dispatch prints usage without resolving a repository" {
+    var stdout_buffer: [1024]u8 = undefined;
+    var stderr_buffer: [256]u8 = undefined;
+    var stdout: std.Io.Writer = .fixed(&stdout_buffer);
+    var stderr: std.Io.Writer = .fixed(&stderr_buffer);
+    const code = try runArgs(std.testing.allocator, &.{ "review", "--help" }, std.testing.io, &stdout, &stderr);
+    const output = stdout_buffer[0..stdout.end];
+    try std.testing.expectEqual(ExitCode.ok, code);
+    try std.testing.expect(std.mem.indexOf(u8, output, "Usage: matcha review <start-commit|pr-url>") != null);
+    try std.testing.expectEqual(@as(usize, 0), stderr.end);
 }
 
 test "existing plan and map behavior unchanged by serve addition" {

@@ -52,6 +52,12 @@ test "classify detects map marker" {
     ).?);
 }
 
+test "classify detects review marker" {
+    try std.testing.expectEqual(ArtifactKind.review, classify(
+        \\<html><script type="application/json" id="review-data">{"schemaVersion":1}</script></html>
+    ).?);
+}
+
 test "classify detects plan marker when id attribute comes first" {
     try std.testing.expectEqual(ArtifactKind.plan, classify(
         \\<html><script id="plan-data" type='application/json'>{"title":"x"}</script></html>
@@ -133,6 +139,47 @@ test "scan classifies nested plan and map html regardless of filename" {
     try std.testing.expect(saw_map);
 }
 
+test "review scan caches validated checkout and primary language privately" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try tmpRoot(allocator, &tmp);
+    defer allocator.free(root);
+    const raw_patch = try allocator.alloc(u8, metadata_max_bytes + 1024);
+    defer allocator.free(raw_patch);
+    @memset(raw_patch, 'x');
+    const json = try std.fmt.allocPrint(
+        allocator,
+        "{{\"title\":\"Review\",\"project\":\"billing-service\",\"generatedAt\":\"2026-11-30T00:00:00Z\",\"source\":{{\"checkoutRoot\":\"{s}\",\"prNumber\":42}},\"diff\":{{\"rawPatch\":\"{s}\",\"files\":[{{\"newPath\":\"src/Order.java\"}},{{\"newPath\":\"src/Controller.java\"}},{{\"newPath\":\"scripts/check.rb\"}}]}},\"reviews\":[{{\"findings\":[{{}},{{}}]}}]}}",
+        .{ root, raw_patch },
+    );
+    defer allocator.free(json);
+    const html = try std.fmt.allocPrint(allocator, "<script type=\"application/json\" id=\"review-data\">{s}</script>", .{json});
+    defer allocator.free(html);
+    try writeFile(&tmp, "review.html", html);
+
+    const result = try scanTmp(allocator, &tmp);
+    try std.testing.expectEqual(@as(usize, 1), result.entries.len);
+    const entry = result.entries[0];
+    try std.testing.expectEqual(ArtifactKind.review, entry.kind);
+    try std.testing.expectEqualStrings(root, entry.metadata.checkout_root.?);
+    try std.testing.expectEqualStrings("java", entry.metadata.review_language.?);
+    try std.testing.expectEqualStrings("src/Order.java", entry.metadata.review_language_path.?);
+    try std.testing.expectEqual(@as(?u32, 42), entry.metadata.pr_number);
+    try std.testing.expectEqual(@as(?u32, 2), entry.metadata.finding_count);
+    try std.testing.expectEqualStrings("2026-11-30T00:00:00Z", entry.metadata.generated_at.?);
+
+    const catalog = try buildCatalog(allocator, result);
+    defer catalog.deinit(allocator);
+    const catalog_json = try catalogJsonAlloc(allocator, catalog);
+    defer allocator.free(catalog_json);
+    try std.testing.expect(std.mem.indexOf(u8, catalog_json, root) == null);
+    try std.testing.expect(std.mem.indexOf(u8, catalog_json, "\"kind\":\"review\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, catalog_json, "\"prNumber\":42") != null);
+    try std.testing.expect(std.mem.indexOf(u8, catalog_json, "\"findingCount\":2") != null);
+}
+
 test "scan omits unrelated html and non-html files" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -151,6 +198,19 @@ test "scan omits unrelated html and non-html files" {
     try std.testing.expectEqual(@as(usize, 1), entries.len);
     try std.testing.expectEqualStrings("plan.html", entries[0].rel_path);
     try std.testing.expectEqual(ArtifactKind.plan, entries[0].kind);
+}
+
+test "malformed review JSON adds a scan warning and preserves classification" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try writeFile(&tmp, "review.html", "<script type=\"application/json\" id=\"review-data\">{broken}</script>");
+    const result = try scanTmp(allocator, &tmp);
+    defer freeScanResult(allocator, result);
+    try std.testing.expectEqual(@as(usize, 1), result.entries.len);
+    try std.testing.expectEqual(@as(usize, 1), result.warnings.len);
+    try std.testing.expectEqualStrings("malformed json metadata", result.warnings[0].reason);
 }
 
 test "scan rejects marker-like text outside the embedded script element" {
@@ -1482,4 +1542,23 @@ pub const DiagCapture = struct {
 
 fn expectContains(haystack: []const u8, needle: []const u8) !void {
     try std.testing.expect(std.mem.indexOf(u8, haystack, needle) != null);
+}
+
+test "review metadata scan stops before the embedded client bundle" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    {
+        const file = try tmp.dir.createFile(io, "large-review.html", .{});
+        defer file.close(io);
+        try file.writeStreamingAll(io, "<script type=\"application/json\" id=\"review-data\">{\"title\":\"Large review\",\"project\":\"billing\"}</script>");
+        try file.setLength(io, subject.artifact_max_bytes + 4096);
+    }
+    const result = try scanTmp(allocator, &tmp);
+    defer freeScanResult(allocator, result);
+    try std.testing.expectEqual(@as(usize, 0), result.warnings.len);
+    try std.testing.expectEqual(@as(usize, 1), result.entries.len);
+    try std.testing.expectEqualStrings("Large review", result.entries[0].metadata.title.?);
+    try std.testing.expectEqualStrings("billing", result.entries[0].metadata.project.?);
 }

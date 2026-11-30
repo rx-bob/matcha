@@ -57,7 +57,7 @@ tasks:
       - zig build run -- serve {{.CLI_ARGS}}
 
   build-client:
-    desc: Build the self-contained plan, map, and serve client bundles
+    desc: Build the self-contained plan, map, serve, and review client bundles
     dir: client
     sources:
       - package.json
@@ -73,6 +73,8 @@ tasks:
       - ../assets/client/map.css
       - ../assets/client/serve.js
       - ../assets/client/serve.css
+      - ../assets/client/review.js
+      - ../assets/client/review.css
     cmds:
       - npm ci
       - npm run build

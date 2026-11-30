@@ -98,6 +98,25 @@ test "normalizes Droid final response, tool activity, session, and usage" {
     try std.testing.expect(capture.count(.tool_call) == 1);
 }
 
+test "Droid ignores echoed user prompts and reports top-level errors and final text" {
+    const input =
+        \\{"type":"message","role":"user","text":"echoed prompt"}
+        \\{"type":"error","message":"No active subscription found"}
+    ;
+    var reader: std.Io.Reader = .fixed(input);
+    var capture = Capture.init(std.testing.allocator);
+    defer capture.deinit();
+    var accumulator: TurnAccumulator = .{};
+    defer accumulator.deinit(std.testing.allocator);
+    try readStream(std.testing.allocator, &reader, .droid, &accumulator, &capture, Capture.handle);
+    try std.testing.expect(accumulator.last_assistant_message == null);
+    try std.testing.expectEqual(@as(usize, 1), capture.count(.error_message));
+
+    reader = .fixed("{\"type\":\"completion\",\"finalText\":\"review complete\"}");
+    try readStream(std.testing.allocator, &reader, .droid, &accumulator, &capture, Capture.handle);
+    try std.testing.expectEqualStrings("review complete", accumulator.last_assistant_message.?);
+}
+
 test "normalizes Antigravity chunked text and cumulative terminal usage" {
     const input =
         "{\"event\":\"init\",\"conversation_id\":\"agy-1\"}\n" ++

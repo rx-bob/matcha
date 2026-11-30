@@ -1,0 +1,124 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://matcha.local/schemas/review.schema.json",
+  "title": "Matcha Review Document",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "id", "title", "project", "generatedAt", "source", "diff", "reviews"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "id": { "type": "string", "minLength": 1 },
+    "title": { "type": "string", "minLength": 1 },
+    "project": { "type": "string", "minLength": 1 },
+    "generatedAt": { "type": "string", "format": "date-time" },
+    "source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "repoRoot", "checkoutRoot", "baseRef", "baseSha", "headRef", "headSha", "commits"],
+      "properties": {
+        "kind": { "enum": ["commit_range", "pr"] },
+        "repoRoot": { "type": "string", "minLength": 1 },
+        "checkoutRoot": { "type": "string", "minLength": 1 },
+        "baseRef": { "type": "string", "minLength": 1 },
+        "baseSha": { "type": "string", "minLength": 1 },
+        "headRef": { "type": "string", "minLength": 1 },
+        "headSha": { "type": "string", "minLength": 1 },
+        "prUrl": { "type": ["string", "null"], "format": "uri" },
+        "prNumber": { "type": ["integer", "null"], "minimum": 1 },
+        "commits": { "type": "array", "maxItems": 10000, "items": { "$ref": "#/$defs/commit" } }
+      }
+    },
+    "diff": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["rawPatch", "files"],
+      "properties": {
+        "rawPatch": { "type": "string", "maxLength": 16777216 },
+        "files": { "type": "array", "maxItems": 10000, "items": { "$ref": "#/$defs/diffFile" } }
+      }
+    },
+    "reviews": { "type": "array", "maxItems": 10000, "items": { "$ref": "#/$defs/review" } }
+  },
+  "$defs": {
+    "commit": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sha", "subject"],
+      "properties": {
+        "sha": { "type": "string", "minLength": 1 },
+        "subject": { "type": "string", "minLength": 1 }
+      }
+    },
+    "diffFile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["oldPath", "newPath", "status", "additions", "deletions"],
+      "properties": {
+        "oldPath": { "type": "string" },
+        "newPath": { "type": "string" },
+        "status": { "enum": ["added", "modified", "deleted", "renamed", "copied", "untracked"] },
+        "additions": { "type": "integer", "minimum": 0 },
+        "deletions": { "type": "integer", "minimum": 0 }
+      },
+      "allOf": [
+        { "if": { "properties": { "status": { "enum": ["added", "untracked"] } } }, "then": { "properties": { "oldPath": { "maxLength": 0 }, "newPath": { "minLength": 1 } } } },
+        { "if": { "properties": { "status": { "const": "deleted" } } }, "then": { "properties": { "oldPath": { "minLength": 1 }, "newPath": { "maxLength": 0 } } } },
+        { "if": { "properties": { "status": { "enum": ["modified", "renamed", "copied"] } } }, "then": { "properties": { "oldPath": { "minLength": 1 }, "newPath": { "minLength": 1 } } } }
+      ]
+    },
+    "review": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["personaId", "personaName", "description", "backend", "model", "status", "durationMs", "summary", "findings"],
+      "properties": {
+        "personaId": { "type": "string", "minLength": 1 },
+        "personaName": { "type": "string", "minLength": 1 },
+        "description": { "type": "string", "minLength": 1 },
+        "backend": { "type": "string", "minLength": 1 },
+        "model": { "type": "string", "minLength": 1 },
+        "status": { "enum": ["ok", "failed", "timed_out", "skipped"] },
+        "errorMessage": { "type": ["string", "null"] },
+        "durationMs": { "type": "integer", "minimum": 0 },
+        "summary": { "type": "string" },
+        "findings": { "type": "array", "maxItems": 10000, "items": { "$ref": "#/$defs/finding" } }
+      }
+    },
+    "finding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "severity", "title", "reason", "anchor", "relatedLocations"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "severity": { "enum": ["critical", "warning", "suggestion", "nit"] },
+        "title": { "type": "string", "minLength": 1 },
+        "reason": { "type": "string", "minLength": 1 },
+        "anchor": { "oneOf": [{ "$ref": "#/$defs/anchor" }, { "type": "null" }] },
+        "suggestedFix": { "type": ["string", "null"] },
+        "relatedLocations": { "type": "array", "maxItems": 10000, "items": { "$ref": "#/$defs/relatedLocation" } }
+      }
+    },
+    "anchor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["file", "side", "startLine", "endLine"],
+      "properties": {
+        "file": { "type": "string", "minLength": 1 },
+        "side": { "enum": ["new", "old", "file"] },
+        "startLine": { "type": "integer", "minimum": 0 },
+        "endLine": { "type": "integer", "minimum": 0 }
+      },
+      "allOf": [{ "if": { "properties": { "side": { "enum": ["new", "old"] } } }, "then": { "properties": { "startLine": { "minimum": 1 }, "endLine": { "minimum": 1 } } } }]
+    },
+    "relatedLocation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["file", "startLine", "endLine", "label"],
+      "properties": {
+        "file": { "type": "string", "minLength": 1 },
+        "startLine": { "type": "integer", "minimum": 1 },
+        "endLine": { "type": "integer", "minimum": 1 },
+        "label": { "type": "string", "minLength": 1 }
+      }
+    }
+  }
+}

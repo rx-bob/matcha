@@ -16,6 +16,7 @@ const loop_tui = @import("loop/tui/render.zig");
 pub const loop_store = @import("loop/loop_store.zig");
 const loop_runtime = @import("loop/loop.zig");
 pub const loop_backend = @import("loop/loop_backend.zig");
+const review_command = @import("review/review.zig");
 pub const etiquette = @import("etiquette/etiquette.zig");
 const etiquette_agy = @import("etiquette/etiquette_agy.zig");
 const etiquette_codex = @import("etiquette/etiquette_codex.zig");
@@ -219,6 +220,11 @@ fn dispatchCommand(
 
     if (std.mem.eql(u8, command, "serve")) {
         return try runServeCommand(allocator, io, args[1..], stdout, stderr);
+    }
+
+    if (std.mem.eql(u8, command, "review")) {
+        const result = try review_command.run(allocator, io, args[1..], stdout, stderr, parent_environment, runner_override);
+        return @fromBackingInt(@intCast(@backingInt(result)));
     }
 
     if (std.mem.eql(u8, command, "loop")) {
@@ -2259,6 +2265,7 @@ pub fn writeHelp(writer: *std.Io.Writer) std.Io.Writer.Error!void {
         \\  plan             Render a plan based on the given input
         \\  map              Render a map based on the given input
         \\  serve            Serve generated Matcha HTML artifacts on the local network
+        \\  review           Review a local commit range or GitHub pull request
         \\  loop             Run or inspect a persistent autonomous loop
         \\  etiquette        Install native hooks and read hook events
         \\
@@ -2274,6 +2281,9 @@ pub fn writeHelp(writer: *std.Io.Writer) std.Io.Writer.Error!void {
         \\
         \\Loop commands:
         \\  matcha loop --help              Show loop commands and options
+        \\
+        \\Review commands:
+        \\  matcha review --help            Review a commit range or GitHub pull request
         \\
         \\Options:
         \\  -i, --input <path>    JSON file to render

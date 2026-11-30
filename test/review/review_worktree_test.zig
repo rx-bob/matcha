@@ -1,0 +1,78 @@
+const std = @import("std");
+const worktree = @import("../../src/review/review_worktree.zig");
+
+test "review cache manifest round trips bounded worktree entries" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = "/cache/matcha";
+    const repo = "/workspace/repository";
+    const sha = "0123456789abcdef0123456789abcdef01234567";
+    const path = try worktree.cachePathAlloc(allocator, root, repo, 23, sha);
+    defer allocator.free(path);
+    try std.testing.expect(std.mem.endsWith(u8, path, "/pr-23-0123456789ab"));
+    try worktree.saveManifest(allocator, io, tmp.dir, &.{.{
+        .path = path,
+        .repo_root = repo,
+        .pr_number = 23,
+        .head_sha = sha,
+        .last_used_epoch = 42,
+    }});
+    const manifest = try worktree.loadManifest(allocator, io, tmp.dir, root);
+    defer manifest.deinit();
+    try std.testing.expectEqual(@as(usize, 1), manifest.value.len);
+    try std.testing.expectEqualStrings(path, manifest.value[0].path);
+    try std.testing.expectEqual(@as(i64, 42), manifest.value[0].last_used_epoch);
+    try std.testing.expectError(error.InvalidCacheEntry, worktree.loadManifest(allocator, io, tmp.dir, "/wrong"));
+}
+
+test "worktree acquisition reuses the checkout and evicts the least recently used idle entry" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cwd_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = cwd_buffer[0..try tmp.dir.realPath(io, &cwd_buffer)];
+    const cache = try std.fs.path.join(allocator, &.{ root, "cache" });
+    defer allocator.free(cache);
+    const mock = try std.fs.path.join(allocator, &.{ root, "fake-git" });
+    defer allocator.free(mock);
+    const script =
+        \\#!/bin/sh
+        \\set -eu
+        \\if [ "$1" = "-c" ]; then shift 2; fi
+        \\case "$1 $2" in
+        \\  "worktree add") mkdir "$5"; printf '%s\n' "$6" > "$5/head";;
+        \\  "worktree remove") rm "$5/head"; rmdir "$5";;
+        \\  "worktree prune") ;;
+        \\  "rev-parse --verify") cat head;;
+        \\  "rev-parse --show-toplevel") pwd -P;;
+        \\  *) exit 2;;
+        \\esac
+    ;
+    {
+        const file = try tmp.dir.createFile(io, "fake-git", .{ .permissions = .fromMode(0o700) });
+        defer file.close(io);
+        try file.writeStreamingAll(io, script);
+    }
+    const sha = "0123456789abcdef0123456789abcdef01234567";
+    for (1..6) |index| {
+        const checkout = try worktree.acquire(allocator, io, mock, cache, root, @intCast(index), sha);
+        defer checkout.deinit(allocator, io);
+    }
+    {
+        const reused = try worktree.acquire(allocator, io, mock, cache, root, 1, sha);
+        defer reused.deinit(allocator, io);
+        const next = try worktree.acquire(allocator, io, mock, cache, root, 6, sha);
+        defer next.deinit(allocator, io);
+        const evicted = try worktree.cachePathAlloc(allocator, cache, root, 2, sha);
+        defer allocator.free(evicted);
+        try std.testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(io, evicted, .{}));
+        try std.Io.Dir.accessAbsolute(io, reused.path, .{});
+        try std.testing.expectEqual(@as(usize, 3), try worktree.cleanWorktrees(allocator, io, mock, cache, root));
+        try std.Io.Dir.accessAbsolute(io, next.path, .{});
+    }
+    try std.testing.expectEqual(@as(usize, 2), try worktree.cleanWorktrees(allocator, io, mock, cache, null));
+    try std.testing.expectEqual(@as(usize, 0), try worktree.cleanWorktrees(allocator, io, mock, cache, null));
+}

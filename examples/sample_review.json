@@ -1,0 +1,115 @@
+{
+  "schemaVersion": 1,
+  "id": "pr-42-order-validation",
+  "title": "Validate order totals before payment capture",
+  "project": "billing-service",
+  "generatedAt": "2026-11-30T00:00:00Z",
+  "source": {
+    "kind": "commit_range",
+    "repoRoot": "/work/billing-service",
+    "checkoutRoot": "/work/billing-service",
+    "baseRef": "main",
+    "baseSha": "a1b2c3d",
+    "headRef": "HEAD",
+    "headSha": "e4f5a6b",
+    "prUrl": null,
+    "prNumber": null,
+    "commits": [
+      { "sha": "e4f5a6b", "subject": "Validate order total before capture" }
+    ]
+  },
+  "diff": {
+    "rawPatch": "diff --git a/src/OrderService.java b/src/OrderService.java\nindex 1a2b3c4..5d6e7f8 100644\n--- a/src/OrderService.java\n+++ b/src/OrderService.java\n@@ -39,2 +39,5 @@ public Receipt capture(Order order) {\n+    if (!discountPolicy.isAllowed(order)) {\n+        throw new InvalidDiscountException();\n+    }\n     return gateway.capture(order.total());\n",
+    "files": [
+      { "oldPath": "src/OrderService.java", "newPath": "src/OrderService.java", "status": "modified", "additions": 3, "deletions": 0 },
+      { "oldPath": "src/DiscountPolicy.java", "newPath": "src/DiscountPolicy.java", "status": "modified", "additions": 8, "deletions": 2 },
+      { "oldPath": "src/OrderController.java", "newPath": "src/OrderController.java", "status": "modified", "additions": 4, "deletions": 1 },
+      { "oldPath": "", "newPath": "src/DiscountRule.java", "status": "added", "additions": 8, "deletions": 0 },
+      { "oldPath": "src/LegacyDiscount.java", "newPath": "", "status": "deleted", "additions": 0, "deletions": 12 }
+    ]
+  },
+  "reviews": [
+    {
+      "personaId": "security",
+      "personaName": "Security",
+      "description": "Auth, injection, secrets, and trust boundaries",
+      "backend": "codex",
+      "model": "gpt-5.4",
+      "status": "ok",
+      "errorMessage": null,
+      "durationMs": 18240,
+      "summary": "The new validation needs to bind the order to the authenticated tenant.",
+      "findings": [
+        {
+          "id": "sec-1",
+          "severity": "critical",
+          "title": "Order ownership is not checked",
+          "reason": "A caller may submit an order identifier owned by another tenant unless ownership is checked before applying the discount.",
+          "anchor": { "file": "src/OrderService.java", "side": "new", "startLine": 42, "endLine": 44 },
+          "suggestedFix": "Verify `order.tenantId().equals(actor.tenantId())` before evaluating the discount.",
+          "relatedLocations": [
+            { "file": "src/OrderController.java", "startLine": 118, "endLine": 122, "label": "Unmodified caller" }
+          ]
+        }
+      ]
+    },
+    {
+      "personaId": "etiquette",
+      "personaName": "Etiquette",
+      "description": "Repository conventions and maintainability",
+      "backend": "droid",
+      "model": "default",
+      "status": "ok",
+      "errorMessage": null,
+      "durationMs": 9400,
+      "summary": "The naming follows current service conventions; retain a focused exception message.",
+      "findings": [
+        {
+          "id": "eti-1",
+          "severity": "suggestion",
+          "title": "Include order identifier in validation error",
+          "reason": "The current exception is hard to correlate with a failed capture in application logs.",
+          "anchor": { "file": "src/OrderService.java", "side": "file", "startLine": 1, "endLine": 1 },
+          "suggestedFix": "Add the order ID to the exception context without including payment data.",
+          "relatedLocations": []
+        }
+      ]
+    },
+    {
+      "personaId": "correctness",
+      "personaName": "Correctness",
+      "description": "Behavioral correctness and edge cases",
+      "backend": "codex",
+      "model": "gpt-5.4",
+      "status": "ok",
+      "errorMessage": null,
+      "durationMs": 15120,
+      "summary": "Validation runs before capture, but the policy can still overflow when totals are aggregated.",
+      "findings": [
+        {
+          "id": "cor-1",
+          "severity": "warning",
+          "title": "Guard total arithmetic against overflow",
+          "reason": "A large item total and discount can overflow before the policy compares the final amount.",
+          "anchor": null,
+          "suggestedFix": null,
+          "relatedLocations": [
+            { "file": "src/DiscountPolicy.java", "startLine": 67, "endLine": 74, "label": "Total calculation" }
+          ]
+        }
+      ]
+    },
+    {
+      "personaId": "architecture",
+      "personaName": "Architecture",
+      "description": "Boundaries, coupling, and system design",
+      "backend": "agy",
+      "model": "default",
+      "status": "failed",
+      "errorMessage": "Reviewer process exited before returning a result.",
+      "durationMs": 1200,
+      "summary": "",
+      "findings": []
+    }
+  ]
+}

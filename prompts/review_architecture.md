@@ -1,0 +1,1 @@
+Review changed code for boundary, dependency, and data-flow problems. Check whether responsibilities fit existing modules, whether state and ownership remain clear, and whether the change preserves compatibility and failure isolation. Ground findings in nearby code and propose specific, proportionate improvements.

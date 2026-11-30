@@ -3,13 +3,16 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "npm run build:plan && npm run build:map && npm run build:serve",
+    "build": "npm run build:plan && npm run build:map && npm run build:serve && npm run build:review",
     "build:plan": "vite build --mode plan && mkdir -p ../assets/client && cp dist/plan.js ../assets/client/plan.js && cp dist/plan.css ../assets/client/plan-components.css",
     "build:map": "vite build --mode map && mkdir -p ../assets/client && cp dist/map.js ../assets/client/map.js && cp dist/map.css ../assets/client/map.css",
     "build:serve": "vite build --mode serve && mkdir -p ../assets/client && cp dist/serve.js ../assets/client/serve.js && cp dist/serve.css ../assets/client/serve.css",
+    "build:review": "vite build --mode review && mkdir -p ../assets/client && cp dist/review.js ../assets/client/review.js && cp dist/review.css ../assets/client/review.css",
     "test": "vitest run",
     "test:watch": "vitest",
-    "test:browser": "node scripts/browser-acceptance.cjs"
+    "test:browser": "node scripts/browser-acceptance.cjs",
+    "test:review-browser": "npm run build:review && node scripts/review-browser-smoke.cjs",
+    "test:review-live": "npm run build:review && node scripts/review-live-smoke.cjs"
   },
   "devDependencies": {
     "@sveltejs/vite-plugin-svelte": "^6.2.1",
@@ -22,6 +25,7 @@
   },
   "dependencies": {
     "@lucide/svelte": "^1.17.0",
+    "@pierre/diffs": "^1.7.2",
     "marked": "^18.0.9"
   }
 }

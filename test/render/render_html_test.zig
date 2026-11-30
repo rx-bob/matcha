@@ -6,6 +6,7 @@ const defaultOutput = subject.defaultOutput;
 const writeMapHtml = subject.writeMapHtml;
 const writeMapHtmlWithAssets = subject.writeMapHtmlWithAssets;
 const writePlanHtml = subject.writePlanHtml;
+const writeReviewHtml = subject.writeReviewHtml;
 
 test "html renderer defaults match current CLI" {
     try std.testing.expectEqualStrings("examples/sample_plan.json", defaultInput(.plan));
@@ -230,6 +231,61 @@ test "map renderer supports optional map assets" {
     try expectMissing(without_fixture, "window.__MATCHA_MAP_FIXTURE__ = true;");
     try expectMissing(without_fixture, ".map-viewport.svelte-o9f9lq");
     try std.testing.expect(std.mem.indexOf(u8, without_fixture, "window.__svelte") == null);
+}
+
+test "review HTML render embeds review JSON and client bundle" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const output_path = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/review.html", .{tmp.sub_path});
+    defer allocator.free(output_path);
+
+    try writeReviewHtml(std.testing.io, output_path, "Review Fixture", "{\"schemaVersion\":1,\"title\":\"Review Fixture\"}");
+    const html = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, output_path, allocator, .limited(32 * 1024 * 1024));
+    defer allocator.free(html);
+
+    try expectContains(html, "<title>Review Fixture</title>");
+    try expectContains(html, "id=\"review-data\"");
+    try expectContains(html, "id=\"review-root\"");
+    try expectContains(html, "window.REVIEW_DATA");
+    try expectContains(html, "matcha-review-theme");
+    try expectContains(html, "review-app");
+    const marker_pos = std.mem.indexOf(u8, html, "type=\"application/json\" id=\"review-data\"").?;
+    try std.testing.expect(marker_pos < 64 * 1024);
+}
+
+test "review HTML renders sample review payload with early marker and safe patch text" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const output_path = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/sample-review.html", .{tmp.sub_path});
+    defer allocator.free(output_path);
+
+    try writeReviewHtml(std.testing.io, output_path, "Order review", @embedFile("../../examples/sample_review.json"));
+    const html = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, output_path, allocator, .limited(32 * 1024 * 1024));
+    defer allocator.free(html);
+    const marker_pos = std.mem.indexOf(u8, html, "type=\"application/json\" id=\"review-data\"").?;
+    try std.testing.expect(marker_pos < 64 * 1024);
+    try expectContains(html, "window.REVIEW_DATA = JSON.parse");
+    try expectContains(html, "review-app");
+    try expectMissing(html, "<script>alert(1)</script>");
+}
+
+test "review HTML renderer escapes script-like JSON" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const output_path = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/review.html", .{tmp.sub_path});
+    defer allocator.free(output_path);
+
+    try writeReviewHtml(std.testing.io, output_path, "Review", "{\"title\":\"</script><script>alert(1)</script>\"}");
+    const html = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, output_path, allocator, .limited(32 * 1024 * 1024));
+    defer allocator.free(html);
+
+    try expectContains(html, "\\u003c/script>\\u003cscript>alert(1)\\u003c/script>");
+    try expectMissing(html, "<script>alert(1)</script>");
 }
 
 fn expectContains(haystack: []const u8, needle: []const u8) !void {

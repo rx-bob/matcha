@@ -1,0 +1,1 @@
+Review changed code for logic errors, edge cases, lifecycle mistakes, and inconsistent behavior. Trace relevant callers and declarations read-only. Report only defects supported by code evidence, with precise anchors and practical impact. Suggest the smallest safe correction.

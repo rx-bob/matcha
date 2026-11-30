@@ -1830,14 +1830,24 @@ fn processDroid(
     }
     if (std.mem.eql(u8, kind, "assistant") or std.mem.eql(u8, kind, "message")) {
         const message = field(root, "message") orelse root;
+        if (stringField(message, "role") orelse stringField(root, "role")) |role| {
+            if (!std.mem.eql(u8, role, "assistant")) return;
+        }
         try emitMessageContent(allocator, message, accumulator, context, handler, emitted, false);
+        return;
+    }
+    if (std.mem.eql(u8, kind, "error")) {
+        const message = stringField(root, "message") orelse "Droid turn failed";
+        accumulator.had_error = true;
+        handler(context, .{ .error_message = message });
+        emitted.* = true;
         return;
     }
     if (std.mem.eql(u8, kind, "completion") or std.mem.eql(u8, kind, "result")) {
         const result = field(root, "result") orelse root;
         if (stringValue(result)) |text| {
             try emitAssistant(allocator, accumulator, text, false, context, handler, emitted);
-        } else if (stringField(result, "response")) |text| {
+        } else if (stringField(result, "response") orelse stringField(result, "finalText")) |text| {
             try emitAssistant(allocator, accumulator, text, false, context, handler, emitted);
         }
         if (field(root, "usage") orelse field(result, "usage")) |usage_value| {

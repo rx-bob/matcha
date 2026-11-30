@@ -16,6 +16,13 @@ pub const serve_options = @import("serve/serve_options.zig");
 pub const serve_catalog = @import("serve/serve_catalog.zig");
 pub const serve_routes = @import("serve/serve_routes.zig");
 pub const serve = @import("serve/serve.zig");
+pub const review_schema = @import("review/review_schema.zig");
+pub const review_personas = @import("review/review_personas.zig");
+pub const review_git = @import("review/review_git.zig");
+pub const review_runner = @import("review/review_runner.zig");
+pub const review_options = @import("review/review_options.zig");
+pub const review_progress = @import("review/review_progress.zig");
+pub const review = @import("review/review.zig");
 pub const loop = @import("loop/loop.zig");
 pub const loop_backend = @import("loop/loop_backend.zig");
 pub const loop_options = @import("loop/loop_options.zig");
@@ -35,3 +42,15 @@ comptime {
     @import("std").debug.assert(assets.required_assets.len > 0);
     @import("std").debug.assert(assets.themes.len > 0);
 }
+
+pub const review_pr = @import("review/review_pr.zig");
+
+pub const review_worktree = @import("review/review_worktree.zig");
+
+pub const serve_review_api = @import("serve/serve_review_api.zig");
+
+pub const lsp_protocol = @import("lsp/lsp_protocol.zig");
+pub const lsp_registry = @import("lsp/lsp_registry.zig");
+pub const lsp_client = @import("lsp/lsp_client.zig");
+
+pub const lsp_manager = @import("lsp/lsp_manager.zig");

@@ -377,6 +377,33 @@ test "native resume command uses backend attach syntax" {
     }
 }
 
+test "file prompt delivery writes the prompt file and closes stdin without copying it" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const loop_dir = path_buffer[0..try tmp.dir.realPath(io, &path_buffer)];
+    var environment = std.process.Environ.Map.init(allocator);
+    defer environment.deinit();
+    var result = try executeTurn(.{
+        .allocator = allocator,
+        .io = io,
+        .backend = .droid,
+        .argv = &.{ "/bin/sh", "-c", "read input && exit 9; [ -s current_prompt.md ] || exit 8; printf '%s\\n' '{\"type\":\"completion\",\"finalText\":\"reviewed\"}'" },
+        .environ_map = &environment,
+        .loop_id = "file-delivery",
+        .loop_dir = loop_dir,
+        .cwd = .{ .path = loop_dir },
+        .prompt = "Read the fixture",
+        .prompt_on_stdin = false,
+        .timeout_ms = 5000,
+    });
+    defer result.deinit();
+    try std.testing.expectEqual(@as(i32, 0), result.exit_code);
+    try std.testing.expectEqualStrings("reviewed", result.last_assistant_text.?);
+}
+
 test "real runner streams events, captures early session, stdin, stderr, and exit status" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

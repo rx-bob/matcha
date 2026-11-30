@@ -24,10 +24,31 @@ test {
     _ = @import("root_test.zig");
     _ = @import("render/render_html_test.zig");
     _ = @import("render/render_toon_test.zig");
+    _ = @import("review/review_schema_test.zig");
+    _ = @import("review/review_personas_test.zig");
+    _ = @import("review/review_git_test.zig");
+    _ = @import("review/review_runner_test.zig");
+    _ = @import("review/review_options_test.zig");
+    _ = @import("review/review_progress_test.zig");
+    _ = @import("review/review_test.zig");
     _ = @import("serve/scan_ownership_test.zig");
     _ = @import("serve/serve_catalog_test.zig");
     _ = @import("serve/serve_integration_test.zig");
     _ = @import("serve/serve_test.zig");
     _ = @import("serve/serve_options_test.zig");
     _ = @import("serve/serve_routes_test.zig");
+    _ = @import("serve/serve_review_api_test.zig");
+}
+
+test {
+    _ = @import("review/review_pr_test.zig");
+    _ = @import("review/review_worktree_test.zig");
+}
+
+test {
+    _ = @import("lsp/lsp_protocol_test.zig");
+    _ = @import("lsp/lsp_registry_test.zig");
+    _ = @import("lsp/lsp_archive_test.zig");
+    _ = @import("lsp/lsp_client_test.zig");
+    _ = @import("lsp/lsp_manager_test.zig");
 }

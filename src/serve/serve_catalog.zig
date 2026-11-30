@@ -7,13 +7,16 @@ pub const classify_prefix_bytes: usize = 64 * 1024;
 
 pub const metadata_max_bytes: usize = 1024 * 1024;
 pub const artifact_max_bytes: usize = 32 * 1024 * 1024;
+pub const review_metadata_max_bytes: usize = artifact_max_bytes;
 
 pub const plan_marker: []const u8 = "type=\"application/json\" id=\"plan-data\"";
 pub const map_marker: []const u8 = "type=\"application/json\" id=\"map-data\"";
+pub const review_marker: []const u8 = "type=\"application/json\" id=\"review-data\"";
 
 pub const ArtifactKind = enum {
     plan,
     map,
+    review,
 };
 
 pub const ArtifactMetadata = struct {
@@ -22,6 +25,12 @@ pub const ArtifactMetadata = struct {
     status: ?[]const u8 = null,
     generated_at: ?[]const u8 = null,
     diagram_kind: ?[]const u8 = null,
+    checkout_root: ?[]const u8 = null,
+    review_head_sha: ?[]const u8 = null,
+    review_language: ?[]const u8 = null,
+    review_language_path: ?[]const u8 = null,
+    pr_number: ?u32 = null,
+    finding_count: ?u32 = null,
 };
 
 pub const CatalogEntry = struct {
@@ -203,6 +212,7 @@ fn scanFileEntry(
         allocator,
         dir,
         basename,
+        prefix,
         kind,
         &entry,
         warnings,
@@ -253,6 +263,7 @@ fn extractMetadata(
     allocator: std.mem.Allocator,
     dir: std.Io.Dir,
     basename: []const u8,
+    prefix: []const u8,
     kind: ArtifactKind,
     entry: *CatalogEntry,
     warnings: *std.ArrayList(ScanWarning),
@@ -261,13 +272,16 @@ fn extractMetadata(
     std.debug.assert(basename.len > 0);
     std.debug.assert(rel_path.len > 0);
     std.debug.assert(basename.len <= std.math.maxInt(u32));
-    const file_bytes = dir.readFileAlloc(
-        io,
-        basename,
-        allocator,
-        .limited(artifact_max_bytes),
-    ) catch |err| switch (err) {
+    const read = if (kind == .review)
+        readReviewPrefixAlloc(allocator, io, dir, basename, prefix)
+    else
+        dir.readFileAlloc(io, basename, allocator, .limited(artifact_max_bytes));
+    const file_bytes = read catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
+        error.ReviewMetadataTooLarge => {
+            try appendWarning(allocator, warnings, rel_path, "oversized embedded metadata");
+            return;
+        },
         else => {
             try appendWarning(allocator, warnings, rel_path, "cannot read artifact for metadata");
             return;
@@ -296,15 +310,14 @@ fn extractMetadata(
         return;
     }
 
-    if (json_raw.len > metadata_max_bytes) {
+    const metadata_limit = if (kind == .review) review_metadata_max_bytes else metadata_max_bytes;
+    if (json_raw.len > metadata_limit) {
         try appendWarning(allocator, warnings, rel_path, "oversized embedded metadata");
         return;
     }
 
-    const json_decoded = decodeScriptSafeJson(allocator, json_raw) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-    };
-    defer allocator.free(json_decoded);
+    const json_decoded = if (kind == .review) json_raw else try decodeScriptSafeJson(allocator, json_raw);
+    defer if (kind != .review) allocator.free(json_decoded);
 
     parseMetadata(
         allocator,
@@ -317,6 +330,117 @@ fn extractMetadata(
         error.OutOfMemory => return error.OutOfMemory,
         else => return,
     };
+    if (kind == .review) {
+        try parseReviewInternals(allocator, json_decoded, entry);
+    }
+}
+
+fn readReviewPrefixAlloc(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, basename: []const u8, prefix: []const u8) ![]u8 {
+    const marker = findArtifactScriptTag(prefix, .review) orelse return allocator.dupe(u8, prefix);
+    const json_start = marker.tag_close + 1;
+    const script_end = "</script>";
+    if (std.mem.indexOfPos(u8, prefix, json_start, script_end)) |end|
+        return allocator.dupe(u8, prefix[0 .. end + script_end.len]);
+
+    const file = try dir.openFile(io, basename, .{ .allow_directory = false, .follow_symlinks = false });
+    defer file.close(io);
+    var contents: std.ArrayList(u8) = .empty;
+    defer contents.deinit(allocator);
+    try contents.appendSlice(allocator, prefix);
+
+    var buffer: [32 * 1024]u8 = undefined;
+    const max_prefix_bytes = json_start + review_metadata_max_bytes + script_end.len;
+    while (contents.items.len < max_prefix_bytes) {
+        const offset = contents.items.len;
+        const search_from = @max(json_start, offset -| (script_end.len - 1));
+        const read_size = @min(buffer.len, max_prefix_bytes - offset);
+        const length = try file.readPositionalAll(io, buffer[0..read_size], offset);
+        if (length == 0) return contents.toOwnedSlice(allocator);
+        try contents.appendSlice(allocator, buffer[0..length]);
+        if (std.mem.indexOfPos(u8, contents.items, search_from, script_end)) |end| {
+            contents.shrinkRetainingCapacity(end + script_end.len);
+            return contents.toOwnedSlice(allocator);
+        }
+    }
+    return error.ReviewMetadataTooLarge;
+}
+
+fn parseReviewInternals(
+    allocator: std.mem.Allocator,
+    json: []const u8,
+    entry: *CatalogEntry,
+) !void {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const Probe = struct {
+        source: ?struct {
+            checkoutRoot: ?[]const u8 = null,
+            headSha: ?[]const u8 = null,
+            prNumber: ?u32 = null,
+        } = null,
+        diff: ?struct {
+            files: ?[]struct {
+                newPath: ?[]const u8 = null,
+                oldPath: ?[]const u8 = null,
+            } = null,
+        } = null,
+        reviews: ?[]struct {
+            findings: ?[]struct {
+                id: ?[]const u8 = null,
+            } = null,
+        } = null,
+    };
+    const probe = std.json.parseFromSliceLeaky(Probe, arena.allocator(), json, .{
+        .allocate = .alloc_if_needed,
+        .ignore_unknown_fields = true,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return,
+    };
+    if (probe.source) |source| {
+        if (source.checkoutRoot) |root| {
+            if (std.fs.path.isAbsolute(root) and std.mem.indexOfScalar(u8, root, 0) == null and !hasParentComponent(root)) {
+                entry.metadata.checkout_root = try allocator.dupe(u8, root);
+            }
+        }
+        if (source.headSha) |sha| entry.metadata.review_head_sha = try allocator.dupe(u8, sha);
+        entry.metadata.pr_number = source.prNumber;
+    }
+    const files = if (probe.diff) |diff| diff.files orelse &.{} else &.{};
+    var counts = [_]usize{ 0, 0, 0 };
+    var paths = [_]?[]const u8{ null, null, null };
+    for (files) |file| {
+        const path_value = if (file.newPath) |new| if (new.len > 0) new else file.oldPath orelse continue else file.oldPath orelse continue;
+        serve_routes.validateRelativePath(path_value) catch continue;
+        if (!std.unicode.utf8ValidateSlice(path_value)) continue;
+        const index: ?usize = if (std.ascii.endsWithIgnoreCase(path_value, ".java")) 0 else if (std.ascii.endsWithIgnoreCase(path_value, ".rb")) 1 else if (std.ascii.endsWithIgnoreCase(path_value, ".zig")) 2 else null;
+        if (index) |i| {
+            counts[i] += 1;
+            if (paths[i] == null) paths[i] = path_value;
+        }
+    }
+    var best: ?usize = null;
+    for (counts, 0..) |count, i| {
+        if (count > 0 and (best == null or count > counts[best.?])) best = i;
+    }
+    if (best) |i| {
+        const languages = [_][]const u8{ "java", "ruby", "zig" };
+        const language = languages[i];
+        entry.metadata.review_language = try allocator.dupe(u8, language);
+        entry.metadata.review_language_path = try allocator.dupe(u8, paths[i].?);
+    }
+    var total_findings: u32 = 0;
+    if (probe.reviews) |reviews| for (reviews) |review| {
+        const amount = if (review.findings) |findings| findings.len else 0;
+        total_findings = std.math.add(u32, total_findings, @intCast(amount)) catch return;
+    };
+    entry.metadata.finding_count = total_findings;
+}
+
+fn hasParentComponent(path: []const u8) bool {
+    var components = std.mem.splitScalar(u8, path, std.fs.path.sep);
+    while (components.next()) |component| if (std.mem.eql(u8, component, "..")) return true;
+    return false;
 }
 
 pub fn decodeScriptSafeJson(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
@@ -670,6 +794,7 @@ fn parseScriptAttributes(input: []const u8, start: usize, tag_end: usize) ?Scrip
             if (value) |id_value| {
                 if (std.ascii.eqlIgnoreCase(id_value, "plan-data")) kind = .plan;
                 if (std.ascii.eqlIgnoreCase(id_value, "map-data")) kind = .map;
+                if (std.ascii.eqlIgnoreCase(id_value, "review-data")) kind = .review;
             }
         } else if (std.ascii.eqlIgnoreCase(name, "type")) {
             type_seen = true;
@@ -755,6 +880,10 @@ pub fn freeEntryMetadata(allocator: std.mem.Allocator, entry: CatalogEntry) void
     if (entry.metadata.status) |s| allocator.free(s);
     if (entry.metadata.generated_at) |s| allocator.free(s);
     if (entry.metadata.diagram_kind) |s| allocator.free(s);
+    if (entry.metadata.checkout_root) |s| allocator.free(s);
+    if (entry.metadata.review_head_sha) |s| allocator.free(s);
+    if (entry.metadata.review_language) |s| allocator.free(s);
+    if (entry.metadata.review_language_path) |s| allocator.free(s);
 }
 
 pub const Catalog = struct {
@@ -924,6 +1053,7 @@ fn writeArtifactJson(
     try appendJsonStringJson(writer, switch (entry.kind) {
         .plan => "plan",
         .map => "map",
+        .review => "review",
     });
     try writer.writeAll(",\"group\":");
     try appendJsonStringJson(writer, group_name);
@@ -958,6 +1088,14 @@ fn writeEntryMetadataJson(
     if (metadata.diagram_kind) |s| {
         try writer.writeAll(",\"diagramKind\":");
         try appendJsonStringJson(writer, s);
+    }
+    if (metadata.pr_number) |number| {
+        try writer.writeAll(",\"prNumber\":");
+        try writer.printInt(number, 10, .lower, .{});
+    }
+    if (metadata.finding_count) |count| {
+        try writer.writeAll(",\"findingCount\":");
+        try writer.printInt(count, 10, .lower, .{});
     }
 }
 

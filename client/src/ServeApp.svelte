@@ -155,6 +155,12 @@
             aria-pressed={typeFilter === "map"}
             on:click={() => (typeFilter = "map")}
           >Maps</button>
+          <button
+            class="serve-filter-btn"
+            class:active={typeFilter === "review"}
+            aria-pressed={typeFilter === "review"}
+            on:click={() => (typeFilter = "review")}
+          >Reviews</button>
         </div>
       </div>
       <p class="serve-summary">
@@ -175,7 +181,7 @@
   {#if state === "loading"}
     <p class="serve-loading" aria-live="polite">Loading catalog&hellip;</p>
   {:else if showEmpty}
-    <EmptyState message="No Matcha-generated HTML was found. Place generated plan or map HTML files in the served directory." />
+    <EmptyState message="No Matcha-generated HTML was found. Place generated plan, map, or review HTML files in the served directory." />
   {:else if state === "error"}
     <p class="serve-error" role="alert">
       Could not load the catalog: {errorMessage}
@@ -337,6 +343,9 @@
   :global(.artifact-card-map) {
     background: #f4f6fb;
   }
+  :global(.artifact-card-review) {
+    background: #f6f3fb;
+  }
   :global(.artifact-card-header) {
     display: flex;
     flex-wrap: wrap;
@@ -352,6 +361,9 @@
   }
   :global(.artifact-kind-map) {
     color: #8839ef;
+  }
+  :global(.artifact-kind-review) {
+    color: #6f42a6;
   }
   :global(.artifact-status),
   :global(.artifact-diagram-kind) {

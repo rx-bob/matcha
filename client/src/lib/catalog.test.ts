@@ -232,6 +232,17 @@ describe("parseCatalog", () => {
               title: "Map",
               diagramKind: "class",
             },
+            {
+              relPath: "matcha/review.html",
+              url: "/artifacts/matcha/review.html",
+              kind: "review",
+              group: "matcha",
+              size: 300,
+              mtime: 1_753_440_000_000_000_000,
+              title: "Review",
+              prNumber: 42,
+              findingCount: 3,
+            },
           ],
         },
       ],
@@ -239,9 +250,12 @@ describe("parseCatalog", () => {
     }
     const catalog = parseCatalog(json)
     expect(catalog.projects).toHaveLength(1)
-    expect(catalog.projects[0].artifacts).toHaveLength(2)
+    expect(catalog.projects[0].artifacts).toHaveLength(3)
     expect(catalog.projects[0].artifacts[0].kind).toBe("plan")
     expect(catalog.projects[0].artifacts[1].kind).toBe("map")
+    expect(catalog.projects[0].artifacts[2].kind).toBe("review")
+    expect(catalog.projects[0].artifacts[2].prNumber).toBe(42)
+    expect(catalog.projects[0].artifacts[2].findingCount).toBe(3)
     expect(catalog.projects[0].artifacts[1].diagramKind).toBe("class")
     expect(catalog.warnings).toHaveLength(1)
   })
@@ -358,9 +372,11 @@ describe("artifactMatchesSearch", () => {
 describe("artifactMatchesFilter", () => {
   const plan = toArtifactDisplay(artifact({ kind: "plan" }))
   const map = toArtifactDisplay(artifact({ kind: "map" }))
+  const review = toArtifactDisplay(artifact({ kind: "review" }))
   it("all passes every kind", () => {
     expect(artifactMatchesFilter(plan, "all")).toBe(true)
     expect(artifactMatchesFilter(map, "all")).toBe(true)
+    expect(artifactMatchesFilter(review, "all")).toBe(true)
   })
   it("plan passes only plans", () => {
     expect(artifactMatchesFilter(plan, "plan")).toBe(true)
@@ -369,6 +385,11 @@ describe("artifactMatchesFilter", () => {
   it("map passes only maps", () => {
     expect(artifactMatchesFilter(plan, "map")).toBe(false)
     expect(artifactMatchesFilter(map, "map")).toBe(true)
+  })
+  it("review passes only reviews", () => {
+    expect(artifactMatchesFilter(review, "review")).toBe(true)
+    expect(artifactMatchesFilter(plan, "review")).toBe(false)
+    expect(artifactMatchesFilter(map, "review")).toBe(false)
   })
 })
 

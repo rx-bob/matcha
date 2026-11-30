@@ -148,3 +148,30 @@ pub fn artifactUrl(
     std.debug.assert(out.items.len >= route_prefix.len);
     return out.toOwnedSlice(allocator);
 }
+
+pub fn openRelativeRegularFile(allocator: std.mem.Allocator, io: std.Io, root: []const u8, path: []const u8) !std.Io.File {
+    try validateRelativePath(path);
+    if (!std.unicode.utf8ValidateSlice(path)) return error.MalformedEncoding;
+    if (!std.fs.path.isAbsolute(root)) return error.InvalidCheckoutRoot;
+    if (std.mem.indexOfScalar(u8, root, 0) != null) return error.NulByte;
+    var parent = try std.Io.Dir.openDirAbsolute(io, root, .{ .follow_symlinks = false });
+    defer parent.close(io);
+    var components = std.mem.splitScalar(u8, path, '/');
+    var leaf = components.next().?;
+    while (components.next()) |component| {
+        const next = try parent.openDir(io, leaf, .{ .follow_symlinks = false });
+        parent.close(io);
+        parent = next;
+        leaf = component;
+    }
+    const name = try allocator.dupeSentinel(u8, leaf, 0);
+    defer allocator.free(name);
+    const fd = std.c.openat(parent.handle, name, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true, .NOCTTY = true });
+    if (fd < 0) return error.FileNotFound;
+    const file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
+    errdefer file.close(io);
+    const stat = try file.stat(io);
+    if (stat.kind != .file) return error.FileNotFound;
+
+    return file;
+}

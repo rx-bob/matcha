@@ -7,18 +7,25 @@
 <a
   class="artifact-card"
   class:artifact-card-map={artifact.kind === "map"}
+  class:artifact-card-review={artifact.kind === "review"}
   href={artifact.url}
-  aria-label={`${artifact.kind === "map" ? "Map" : "Plan"}: ${artifact.title}`}
+  aria-label={`${artifact.kind === "review" ? "Review" : artifact.kind === "map" ? "Map" : "Plan"}: ${artifact.title}`}
 >
   <div class="artifact-card-header">
-    <span class="artifact-kind" class:artifact-kind-map={artifact.kind === "map"}>
-      {artifact.kind === "map" ? "Map" : "Plan"}
+    <span class="artifact-kind" class:artifact-kind-map={artifact.kind === "map"} class:artifact-kind-review={artifact.kind === "review"}>
+      {artifact.kind === "review" ? "Review" : artifact.kind === "map" ? "Map" : "Plan"}
     </span>
     {#if artifact.status}
       <span class="artifact-status">{artifact.status}</span>
     {/if}
     {#if artifact.diagramKind}
       <span class="artifact-diagram-kind">{artifact.diagramKind}</span>
+    {/if}
+    {#if artifact.prNumber}
+      <span class="artifact-status">PR #{artifact.prNumber}</span>
+    {/if}
+    {#if artifact.findingCount !== undefined}
+      <span class="artifact-status">{artifact.findingCount} findings</span>
     {/if}
   </div>
   <h3 class="artifact-title">{artifact.title}</h3>

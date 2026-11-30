@@ -17,6 +17,7 @@ pub const TurnRequest = struct {
     loop_id: []const u8,
     loop_dir: []const u8,
     prompt: []const u8,
+    prompt_on_stdin: bool = true,
     cwd: std.process.Child.Cwd = .inherit,
     event_context: ?*anyopaque = null,
     event_handler: ?stream.EventHandler = null,
@@ -344,7 +345,7 @@ pub fn executeTurn(request: TurnRequest) anyerror!TurnExecutionResult {
         child_id,
     );
     var stderr_thread = try std.Thread.spawn(.{}, StderrDrain.run, .{&stderr_drain});
-    var stdin_write = StdinWrite.init(request.io, stdin_file, request.prompt);
+    var stdin_write = StdinWrite.init(request.io, stdin_file, if (request.prompt_on_stdin) request.prompt else "");
     var stdin_thread = std.Thread.spawn(.{}, StdinWrite.run, .{&stdin_write}) catch |err| {
         child.kill(request.io);
         stderr_thread.join();
@@ -565,12 +566,10 @@ const StdinWrite = struct {
     write_error: bool = false,
 
     fn init(io: std.Io, file: std.Io.File, prompt: []const u8) StdinWrite {
-        std.debug.assert(prompt.len > 0);
         return .{ .io = io, .file = file, .prompt = prompt };
     }
 
     fn run(self: *StdinWrite) void {
-        std.debug.assert(self.prompt.len > 0);
         self.file.writeStreamingAll(self.io, self.prompt) catch {
             self.write_error = true;
         };

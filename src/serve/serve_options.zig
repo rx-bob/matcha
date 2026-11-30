@@ -19,6 +19,8 @@ pub const ServeOptions = struct {
     host: []const u8 = default_host,
     port: u16 = default_port,
     interval_seconds: u32 = default_interval_seconds,
+    on_listening_context: ?*anyopaque = null,
+    on_listening: ?*const fn (?*anyopaque, u16) anyerror!void = null,
 };
 
 pub const ServeOptionsResult = union(enum) {

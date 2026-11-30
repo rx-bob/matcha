@@ -46,6 +46,41 @@ pub const serve_css: TextAsset = .{
     .contents = @embedFile("../../assets/client/serve.css"),
 };
 
+pub const review_js: TextAsset = .{
+    .name = "review.js",
+    .contents = @embedFile("../../assets/client/review.js"),
+};
+
+pub const review_css: TextAsset = .{
+    .name = "review.css",
+    .contents = @embedFile("../../assets/client/review.css"),
+};
+
+pub const review_output_contract: TextAsset = .{
+    .name = "review_output_contract.md",
+    .contents = @embedFile("../../prompts/review_output_contract.md"),
+};
+
+pub const review_security: TextAsset = .{
+    .name = "review_security.md",
+    .contents = @embedFile("../../prompts/review_security.md"),
+};
+
+pub const review_etiquette: TextAsset = .{
+    .name = "review_etiquette.md",
+    .contents = @embedFile("../../prompts/review_etiquette.md"),
+};
+
+pub const review_correctness: TextAsset = .{
+    .name = "review_correctness.md",
+    .contents = @embedFile("../../prompts/review_correctness.md"),
+};
+
+pub const review_architecture: TextAsset = .{
+    .name = "review_architecture.md",
+    .contents = @embedFile("../../prompts/review_architecture.md"),
+};
+
 pub const llm_output_format: TextAsset = .{
     .name = "llm_output_format.txt",
     .contents = @embedFile("../../schemas/llm_output_format.txt"),
@@ -99,6 +134,13 @@ pub const required_assets = [_]TextAsset{
     map_css,
     serve_js,
     serve_css,
+    review_js,
+    review_css,
+    review_output_contract,
+    review_security,
+    review_etiquette,
+    review_correctness,
+    review_architecture,
     llm_output_format,
     llm_uml_output_format,
     loop_initial,
@@ -193,6 +235,20 @@ pub fn optionalServeCss() ?*const TextAsset {
     }
 
     return &serve_css;
+}
+
+pub fn optionalReviewJs() ?*const TextAsset {
+    std.debug.assert(review_js.name.len > 0);
+    std.debug.assert(review_js.contents.len <= std.math.maxInt(u32));
+    if (review_js.contents.len == 0) return null;
+    return &review_js;
+}
+
+pub fn optionalReviewCss() ?*const TextAsset {
+    std.debug.assert(review_css.name.len > 0);
+    std.debug.assert(review_css.contents.len <= std.math.maxInt(u32));
+    if (review_css.contents.len == 0) return null;
+    return &review_css;
 }
 
 pub fn writeThemeCss(writer: *std.Io.Writer) std.Io.Writer.Error!void {

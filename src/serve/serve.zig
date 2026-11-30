@@ -3,35 +3,17 @@ const std = @import("std");
 pub const assets = @import("../render/assets.zig");
 pub const serve_options = @import("serve_options.zig");
 pub const serve_catalog = @import("serve_catalog.zig");
+const lsp = @import("../lsp/lsp_manager.zig");
+const serve_review_api = @import("serve_review_api.zig");
 const serve_routes = @import("serve_routes.zig");
 
 pub const net = std.Io.net;
 
-var listen_fd: std.atomic.Value(std.posix.fd_t) = .init(-1);
-
-extern "c" fn close(fd: std.posix.fd_t) c_int;
+var shutdown_requested: std.atomic.Value(bool) = .init(false);
 
 fn signalHandler(sig: std.posix.SIG) callconv(.c) void {
     _ = sig;
-    const fd = listen_fd.load(.acquire);
-    std.debug.assert(fd >= -1);
-    if (fd != -1) {
-        _ = close(fd);
-        listen_fd.store(-1, .release);
-    }
-}
-
-fn setListenFd(fd: std.posix.fd_t) void {
-    std.debug.assert(fd >= -1);
-    listen_fd.store(fd, .release);
-}
-
-fn resetListenFd() void {
-    const fd = listen_fd.swap(-1, .acq_rel);
-    std.debug.assert(listen_fd.load(.acquire) == -1);
-    if (fd != -1) {
-        _ = close(fd);
-    }
+    shutdown_requested.store(true, .release);
 }
 
 fn installShutdownHandler() void {
@@ -85,29 +67,57 @@ pub fn run(
 
     try scanner.start(allocator);
 
-    setListenFd(server.socket.handle);
+    var sessions = lsp.Manager.init(allocator, io);
+    defer sessions.deinit();
+
+    shutdown_requested.store(false, .release);
     installShutdownHandler();
 
     const bound_port = server.socket.address.getPort();
     std.debug.assert(options.port == 0 or bound_port == options.port);
+    if (options.on_listening) |callback| try callback(options.on_listening_context, bound_port);
     try writeStartupReport(stdout, options, bound_port, &scanner);
     try stdout.flush();
 
-    while (true) {
+    var connections: std.Io.Group = .init;
+    defer connections.cancel(io);
+    var active_connections: std.atomic.Value(u32) = .init(0);
+    const max_connections = 16;
+    while (!shutdown_requested.load(.acquire)) {
+        var ready: std.c.pollfd = .{ .fd = server.socket.handle, .events = std.c.POLL.IN, .revents = 0 };
+        const result = std.c.poll((&ready)[0..1], 1, 250);
+        if (result == 0 or (result < 0 and std.posix.errno(result) == .INTR)) continue;
+        if (result < 0) return error.ListenPollFailed;
+        if (ready.revents & std.c.POLL.IN == 0) return error.ListenSocketClosed;
         const stream = server.accept(io) catch |err| switch (err) {
-            error.SocketNotListening => {
-                resetListenFd();
-                return .ok;
-            },
+            error.SocketNotListening => return .ok,
             error.ConnectionAborted => continue,
-            else => {
-                if (listen_fd.load(.acquire) == -1) return .ok;
-                return err;
-            },
+            else => return err,
         };
-        handleConnection(allocator, io, stream, &scanner) catch {};
-        stream.close(io);
+        if (active_connections.load(.acquire) >= max_connections) {
+            stream.close(io);
+            continue;
+        }
+        _ = active_connections.fetchAdd(1, .acq_rel);
+        connections.concurrent(io, handleAcceptedConnection, .{ allocator, io, stream, &scanner, &sessions, &active_connections }) catch {
+            _ = active_connections.fetchSub(1, .acq_rel);
+            stream.close(io);
+        };
     }
+    return .ok;
+}
+
+fn handleAcceptedConnection(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    stream: net.Stream,
+    scanner: *serve_catalog.Scanner,
+    sessions: *lsp.Manager,
+    active_connections: *std.atomic.Value(u32),
+) void {
+    defer _ = active_connections.fetchSub(1, .acq_rel);
+    defer stream.close(io);
+    handleConnectionWithReviews(allocator, io, stream, scanner, sessions) catch {};
 }
 
 pub fn resolveAddress(host: []const u8, port: u16) !net.IpAddress {
@@ -173,6 +183,16 @@ pub fn handleConnection(
     stream: net.Stream,
     scanner: *serve_catalog.Scanner,
 ) !void {
+    return handleConnectionWithReviews(allocator, io, stream, scanner, null);
+}
+
+fn handleConnectionWithReviews(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    stream: net.Stream,
+    scanner: *serve_catalog.Scanner,
+    manager: ?*lsp.Manager,
+) !void {
     std.debug.assert(scanner.root.len > 0);
     var read_buffer: [4096]u8 = undefined;
     var write_buffer: [8192]u8 = undefined;
@@ -181,7 +201,10 @@ pub fn handleConnection(
     const reader: *std.Io.Reader = &stream_reader.interface;
     const writer: *std.Io.Writer = &stream_writer.interface;
 
-    const request_line = try readRequestLine(reader, writer) orelse return;
+    const buffered_line = try readRequestLine(reader, writer) orelse return;
+    var line_storage: [4096]u8 = undefined;
+    const request_line = line_storage[0..buffered_line.len];
+    @memcpy(request_line, buffered_line);
     const trimmed = std.mem.trim(u8, request_line, " \t\r");
     const method_end = std.mem.indexOfScalar(u8, trimmed, ' ') orelse {
         try writeStatus(
@@ -199,9 +222,14 @@ pub fn handleConnection(
     std.debug.assert(method_end + 1 <= trimmed.len);
     const path_end = std.mem.indexOfScalar(u8, rest, ' ') orelse rest.len;
     const path = rest[0..path_end];
+    if (method.len == 0 or path.len == 0) {
+        try writeStatus(writer, .bad_request, "text/plain; charset=utf-8", "malformed request line");
+        try writer.flush();
+        return;
+    }
 
-    try drainRequestHeaders(reader, writer);
-    try dispatchRequest(allocator, io, writer, scanner, method, path);
+    if (!try drainRequestHeaders(reader, writer)) return;
+    try dispatchRequest(allocator, io, writer, scanner, manager, method, path);
     try writer.flush();
 }
 
@@ -223,8 +251,8 @@ fn readRequestLine(reader: *std.Io.Reader, writer: *std.Io.Writer) !?[]const u8 
     return line;
 }
 
-fn drainRequestHeaders(reader: *std.Io.Reader, writer: *std.Io.Writer) !void {
-    while (true) {
+fn drainRequestHeaders(reader: *std.Io.Reader, writer: *std.Io.Writer) !bool {
+    for (0..128) |_| {
         const header = reader.takeDelimiter('\n') catch |err| switch (err) {
             error.StreamTooLong => {
                 try writeStatus(
@@ -234,14 +262,17 @@ fn drainRequestHeaders(reader: *std.Io.Reader, writer: *std.Io.Writer) !void {
                     "headers too large",
                 );
                 try writer.flush();
-                return;
+                return false;
             },
             else => return err,
-        } orelse return;
+        } orelse return true;
         const header_trimmed = std.mem.trim(u8, header, " \t\r");
         std.debug.assert(header_trimmed.len <= header.len);
-        if (header_trimmed.len == 0) return;
+        if (header_trimmed.len == 0) return true;
     }
+    try writeStatus(writer, .bad_request, "text/plain; charset=utf-8", "too many request headers");
+    try writer.flush();
+    return false;
 }
 
 fn dispatchRequest(
@@ -249,6 +280,7 @@ fn dispatchRequest(
     io: std.Io,
     writer: *std.Io.Writer,
     scanner: *serve_catalog.Scanner,
+    manager: ?*lsp.Manager,
     method: []const u8,
     path: []const u8,
 ) !void {
@@ -261,6 +293,12 @@ fn dispatchRequest(
             "text/plain; charset=utf-8",
             "method not allowed",
         );
+        return;
+    }
+    if (std.mem.startsWith(u8, path, serve_review_api.prefix)) {
+        const response = try serve_review_api.handle(allocator, io, scanner, manager, path);
+        defer response.deinit(allocator);
+        try serve_review_api.writeResponse(writer, response, std.mem.eql(u8, method, "HEAD"));
         return;
     }
     if (std.mem.eql(u8, path, "/api/catalog")) {

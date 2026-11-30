@@ -205,6 +205,44 @@ pub fn writeMapHtmlWithAssets(
     try file.writeStreamingAll(io, "</html>\n");
 }
 
+pub fn writeReviewHtml(
+    io: std.Io,
+    output_path: []const u8,
+    title: []const u8,
+    payload: []const u8,
+) !void {
+    std.debug.assert(output_path.len > 0);
+    std.debug.assert(title.len <= std.math.maxInt(u32));
+    std.debug.assert(payload.len <= std.math.maxInt(u32));
+    const file = try std.Io.Dir.cwd().createFile(io, output_path, .{ .truncate = true });
+    defer file.close(io);
+
+    try file.writeStreamingAll(io, "<!DOCTYPE html>\n<html lang=\"en\" data-theme=\"catppuccin-latte\">\n<head>\n");
+    try file.writeStreamingAll(io, "  <meta charset=\"UTF-8\">\n");
+    try file.writeStreamingAll(io, "  <script type=\"application/json\" id=\"review-data\">\n");
+    try writeEmbeddedJson(io, file, payload);
+    try file.writeStreamingAll(io, "\n  </script>\n  <script>window.REVIEW_DATA = JSON.parse(document.getElementById(\"review-data\").textContent);</script>\n");
+    try file.writeStreamingAll(io, "  <title>");
+    try writeEscapedHtmlText(io, file, title);
+    try file.writeStreamingAll(io, "</title>\n");
+    try file.writeStreamingAll(io, "  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n");
+    try writeThemeBootScript(io, file, "matcha-review-theme");
+    try file.writeStreamingAll(io, "\n  <style>");
+    for (assets.themes) |theme_asset| {
+        try file.writeStreamingAll(io, theme_asset.css);
+        try file.writeStreamingAll(io, "\n");
+    }
+    try file.writeStreamingAll(io, "</style>\n");
+    if (assets.optionalReviewCss()) |css| {
+        try file.writeStreamingAll(io, "  <style>");
+        try writeStyle(io, file, css);
+        try file.writeStreamingAll(io, "</style>\n");
+    }
+    try file.writeStreamingAll(io, "</head>\n<body>\n  <div id=\"review-root\"></div>\n  <script>\n");
+    if (assets.optionalReviewJs()) |js| try file.writeStreamingAll(io, js.contents);
+    try file.writeStreamingAll(io, "\n  </script>\n</body>\n</html>\n");
+}
+
 fn writeEscapedHtmlText(io: std.Io, file: std.Io.File, text: []const u8) !void {
     std.debug.assert(text.len <= std.math.maxInt(u32));
     for (text) |byte| switch (byte) {

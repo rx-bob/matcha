@@ -1,6 +1,6 @@
 import type { JsonValue } from "../../../src/plan.ts"
 
-export type ArtifactKind = "plan" | "map"
+export type ArtifactKind = "plan" | "map" | "review"
 
 export interface CatalogArtifact {
   relPath: string
@@ -14,6 +14,8 @@ export interface CatalogArtifact {
   status?: string
   generatedAt?: string
   diagramKind?: string
+  prNumber?: number
+  findingCount?: number
 }
 
 export interface CatalogWarning {
@@ -81,6 +83,8 @@ export interface ArtifactDisplay {
   filename: string
   mtime: string
   size: number
+  prNumber?: number
+  findingCount?: number
 }
 
 export interface ProjectDisplay {
@@ -113,6 +117,8 @@ export function toArtifactDisplay(artifact: CatalogArtifact): ArtifactDisplay {
     filename: basename(artifact.relPath),
     mtime: formatMtime(artifact.mtime),
     size: artifact.size,
+    ...(artifact.prNumber === undefined ? {} : { prNumber: artifact.prNumber }),
+    ...(artifact.findingCount === undefined ? {} : { findingCount: artifact.findingCount }),
   }
 }
 
@@ -163,7 +169,7 @@ function parseArtifact(value: unknown): CatalogArtifact | null {
   if (!isObject(value)) return null
   const relPath = typeof value.relPath === "string" ? value.relPath : ""
   const url = typeof value.url === "string" ? value.url : ""
-  const kind: ArtifactKind = value.kind === "map" ? "map" : "plan"
+  const kind: ArtifactKind = value.kind === "map" || value.kind === "review" ? value.kind : "plan"
   const group = typeof value.group === "string" ? value.group : ""
   const size = typeof value.size === "number" && Number.isFinite(value.size) ? value.size : 0
   const mtime = typeof value.mtime === "number" && Number.isFinite(value.mtime) ? value.mtime : 0
@@ -180,6 +186,8 @@ function parseArtifact(value: unknown): CatalogArtifact | null {
   if (typeof value.status === "string") artifact.status = value.status
   if (typeof value.generatedAt === "string") artifact.generatedAt = value.generatedAt
   if (typeof value.diagramKind === "string") artifact.diagramKind = value.diagramKind
+  if (typeof value.prNumber === "number" && Number.isInteger(value.prNumber) && value.prNumber > 0) artifact.prNumber = value.prNumber
+  if (typeof value.findingCount === "number" && Number.isInteger(value.findingCount) && value.findingCount >= 0) artifact.findingCount = value.findingCount
   return artifact
 }
 
@@ -194,7 +202,7 @@ export function isCatalog(value: unknown): value is Catalog {
   return isObject(value) && Array.isArray(value.projects) && Array.isArray(value.warnings)
 }
 
-export type TypeFilter = "all" | "plan" | "map"
+export type TypeFilter = "all" | "plan" | "map" | "review"
 
 export function normalizeSearch(query: string): string {
   if (!query) return ""
@@ -272,7 +280,9 @@ function artifactsEqual(a: CatalogArtifact, b: CatalogArtifact): boolean {
     a.project === b.project &&
     a.status === b.status &&
     a.generatedAt === b.generatedAt &&
-    a.diagramKind === b.diagramKind
+    a.diagramKind === b.diagramKind &&
+    a.prNumber === b.prNumber &&
+    a.findingCount === b.findingCount
   )
 }
 
