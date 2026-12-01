@@ -20,6 +20,7 @@
   export let expanded = true;
   export let viewed = false;
   export let reveal = 0;
+  export let revealLine = 0;
   export let inspectMode = false;
   export let onRendered: (file: string) => void = () => {};
   export let statuses: Record<string, FindingTriageStatus> = {};
@@ -64,8 +65,22 @@
   let error = "";
   let annotationComponents = new Map<HTMLElement, Record<string, unknown>>();
   let renderedKey = "";
+  let frames = new Set<number>();
   const annotationState = writable({ statuses, threads, catalog, allMode });
   $: annotationState.set({ statuses, threads, catalog, allMode });
+
+  function scheduleFrame(callback: () => void) {
+    const frame = requestAnimationFrame(() => {
+      frames.delete(frame);
+      callback();
+    });
+    frames.add(frame);
+  }
+
+  function cancelFrames() {
+    for (const frame of frames) cancelAnimationFrame(frame);
+    frames.clear();
+  }
 
   $: activeFindings = findings.filter(
     (finding) =>
@@ -163,7 +178,8 @@
     return range.toString().length + 1;
   }
 
-  function highlightFindingLines(node: HTMLElement) {
+  function highlightFindingLines(node: HTMLElement | null | undefined) {
+    if (!node) return;
     const root = node.shadowRoot ?? node;
     for (const row of root.querySelectorAll<HTMLElement>("[data-line]")) {
       const line = Number(row.dataset.line);
@@ -199,6 +215,16 @@
     }
   }
 
+  function scrollToRevealLine() {
+    if (!revealLine || !host) return;
+    const root = host.shadowRoot ?? host;
+    const rows = [...root.querySelectorAll<HTMLElement>("[data-line]")].filter(
+      (row) => row.dataset.lineType !== "change-deletion",
+    );
+    const match = rows.find((row) => Number(row.dataset.line) >= revealLine) ?? rows.at(-1);
+    match?.scrollIntoView({ behavior: "smooth", block: "center" });
+  }
+
   async function mountDiff() {
     if (mounted || !host || !file.parsed) return;
     try {
@@ -206,6 +232,7 @@
         themes: ["github-light", "github-dark"],
         langs: ["java"],
       });
+      if (!host) return;
       instance = new FileDiff<AnnotationMeta>({
         diffStyle,
         disableFileHeader: true,
@@ -231,13 +258,17 @@
         lineAnnotations: annotations,
         fileContainer: host,
       });
-      requestAnimationFrame(() => highlightFindingLines(host));
+      scheduleFrame(() => highlightFindingLines(host));
       renderedKey = JSON.stringify({
         diffStyle,
         annotations,
       });
       mounted = true;
-      requestAnimationFrame(() => onRendered(file.path));
+      scheduleFrame(() => {
+        if (!host) return;
+        scrollToRevealLine();
+        onRendered(file.path);
+      });
     } catch (reason) {
       error =
         reason instanceof Error ? reason.message : "Could not render diff";
@@ -283,7 +314,8 @@
         forceRender: true,
         fileContainer: host,
       });
-      requestAnimationFrame(() => {
+      scheduleFrame(() => {
+        if (!host) return;
         highlightFindingLines(host);
         for (const [container, component] of annotationComponents) {
           if (container.isConnected) continue;
@@ -294,9 +326,13 @@
     }
   }
   $: if (viewed) expanded = false;
-  $: if (reveal > 0) expanded = true;
+  $: if (reveal > 0) {
+    expanded = true;
+    scheduleFrame(scrollToRevealLine);
+  }
 
   onDestroy(() => {
+    cancelFrames();
     observer?.disconnect();
     clearAnnotationComponents();
     instance?.cleanUp();

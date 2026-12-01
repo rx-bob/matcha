@@ -1,6 +1,77 @@
-import { findingsForReviews, type DiffFileSummary, type PersonaReview, type ReviewFinding, type ReviewMode } from "./reviewTypes"
+import { findingsForReviews, type DiffFileSummary, type PersonaReview, type ReviewFinding, type ReviewMode, type ReviewSignalCategory } from "./reviewTypes"
 
 export const severityRank = { critical: 0, warning: 1, suggestion: 2, nit: 3 } as const
+
+export const REVIEW_VIEW_IDS = ["overview", "diff", "signals", "files"] as const
+
+export type ReviewViewId = (typeof REVIEW_VIEW_IDS)[number]
+
+export interface ReviewRoute {
+  view: ReviewViewId
+  file: string
+  line: number
+  category: ReviewSignalCategory | null
+}
+
+const signalCategories = new Set<ReviewSignalCategory>([
+  "complexity",
+  "nesting",
+  "function_length",
+  "api_change",
+  "hotspot",
+  "missing_co_change",
+  "test_gap",
+  "weakened_test",
+  "escape_hatch",
+  "high_risk_path",
+  "blast_radius",
+])
+
+export function isReviewViewId(value: string): value is ReviewViewId {
+  return (REVIEW_VIEW_IDS as readonly string[]).includes(value)
+}
+
+export function defaultReviewView(hasSignals: boolean): ReviewViewId {
+  return hasSignals ? "overview" : "diff"
+}
+
+function decodeHashPart(value: string): string {
+  try {
+    return decodeURIComponent(value)
+  } catch {
+    return value
+  }
+}
+
+export function parseReviewHash(hash: string, emptyFallback: ReviewViewId = "overview"): ReviewRoute {
+  const body = hash.startsWith("#") ? hash.slice(1) : hash
+  if (!body) return { view: emptyFallback, file: "", line: 0, category: null }
+  const slash = body.indexOf("/")
+  const head = decodeHashPart(slash < 0 ? body : body.slice(0, slash))
+  const rest = slash < 0 ? "" : decodeHashPart(body.slice(slash + 1))
+  if (!isReviewViewId(head)) return { view: "overview", file: "", line: 0, category: null }
+  if (head === "diff" && rest) {
+    const match = /^(.*):(\d+)$/.exec(rest)
+    const file = (match ? match[1] : rest).trim()
+    const line = match ? Number(match[2]) : 0
+    return { view: "diff", file, line: Number.isFinite(line) ? line : 0, category: null }
+  }
+  if (head === "signals" && rest) {
+    const category = signalCategories.has(rest as ReviewSignalCategory) ? rest as ReviewSignalCategory : null
+    return { view: "signals", file: "", line: 0, category }
+  }
+  return { view: head, file: "", line: 0, category: null }
+}
+
+export function serializeReviewHash(route: Partial<ReviewRoute>): string {
+  const view = route.view && isReviewViewId(route.view) ? route.view : "overview"
+  if (view === "diff" && route.file) {
+    const line = route.line && route.line > 0 ? `:${route.line}` : ""
+    return `#diff/${encodeURIComponent(route.file)}${line}`
+  }
+  if (view === "signals" && route.category) return `#signals/${route.category}`
+  return `#${view}`
+}
 
 export function activeFindings(reviews: PersonaReview[], mode: ReviewMode): ReviewFinding[] {
   return findingsForReviews(reviews, mode).sort((a, b) => {
