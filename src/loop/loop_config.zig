@@ -342,11 +342,17 @@ fn applyObject(
     if (root != .object) return error.InvalidConfigObject;
     if (root.object.get("schema_version")) |version| {
         if (version != .integer or version.integer != 1) return error.UnsupportedSchemaVersion;
-    } else if (project) return error.MissingSchemaVersion;
-    const value = if (project)
-        root.object.get("loop") orelse return error.MissingLoopSettings
-    else
-        root;
+    } else if (project) {
+        if (root.object.contains("loop") or !root.object.contains("review")) {
+            return error.MissingSchemaVersion;
+        }
+    }
+    if (project) try validateProjectKeys(root);
+    const value = if (project) blk: {
+        if (root.object.get("loop")) |loop_value| break :blk loop_value;
+        if (root.object.contains("review")) return;
+        return error.MissingLoopSettings;
+    } else root;
     if (value != .object) return error.InvalidLoopSettings;
     std.debug.assert(value == .object);
     try applyConfigEnvironment(
@@ -360,7 +366,6 @@ fn applyObject(
         project_overrides,
         explicit_env,
     );
-    if (project) try validateProjectKeys(root);
     if (value.object.contains("sandbox") and value.object.contains("yolo")) {
         try diagnostic.print(
             "Config {s}: sandbox and yolo cannot both be selected in one layer\n",
@@ -372,6 +377,7 @@ fn applyObject(
     while (iter.next()) |entry| {
         const key = entry.key_ptr.*;
         const raw = entry.value_ptr.*;
+        if (!project and std.mem.eql(u8, key, "review")) continue;
         if (try applySpecialConfigKey(
             a,
             settings,
@@ -470,7 +476,8 @@ fn validateProjectKeys(root: std.json.Value) !void {
     while (keys.next()) |entry| {
         const is_loop = std.mem.eql(u8, entry.key_ptr.*, "loop");
         const is_version = std.mem.eql(u8, entry.key_ptr.*, "schema_version");
-        if (!is_loop and !is_version) return error.UnknownField;
+        const is_review = std.mem.eql(u8, entry.key_ptr.*, "review");
+        if (!is_loop and !is_version and !is_review) return error.UnknownField;
     }
 }
 

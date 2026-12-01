@@ -26,6 +26,7 @@ test {
     _ = @import("render/render_toon_test.zig");
     _ = @import("review/review_schema_test.zig");
     _ = @import("review/signals/schema_test.zig");
+    _ = @import("review/signals/config_test.zig");
     _ = @import("review/review_personas_test.zig");
     _ = @import("review/review_git_test.zig");
     _ = @import("review/review_discuss_test.zig");

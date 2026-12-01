@@ -17,12 +17,18 @@ test "review help documents local ranges and PR links" {
     try std.testing.expect(std.mem.indexOf(u8, output.written(), "--read-only") == null);
 }
 
-test "review exit status fails when every persona fails and succeeds after one ok result" {
+test "review exit status treats empty and mixed persona runs as ok and all-failed as failure" {
+    try std.testing.expectEqual(subject.ExitCode.ok, subject.exitCodeForReviews(&.{}));
     const failed = [_]schema.PersonaReview{.{ .personaId = "security", .personaName = "Security", .description = "Review", .backend = "codex", .model = "model", .status = .failed, .errorMessage = "failed", .durationMs = 1, .summary = "", .findings = &.{} }};
     try std.testing.expectEqual(subject.ExitCode.failure, subject.exitCodeForReviews(&failed));
+    var skipped_copy = failed;
+    skipped_copy[0].status = .skipped;
+    try std.testing.expectEqual(subject.ExitCode.failure, subject.exitCodeForReviews(&skipped_copy));
     var partial = failed;
     partial[0].status = .ok;
     try std.testing.expectEqual(subject.ExitCode.ok, subject.exitCodeForReviews(&partial));
+    const mixed = [_]schema.PersonaReview{ failed[0], .{ .personaId = "correctness", .personaName = "Correctness", .description = "Review", .backend = "codex", .model = "model", .status = .ok, .durationMs = 1, .summary = "", .findings = &.{} } };
+    try std.testing.expectEqual(subject.ExitCode.ok, subject.exitCodeForReviews(&mixed));
 }
 
 const backend = @import("../../src/loop/loop_backend.zig");
@@ -116,6 +122,7 @@ test "PR review resolves metadata and uses a cached detached checkout to write a
             .gh_program = gh,
             .cwd = root,
             .cache_root = root,
+            .user_config_path = absent_user_config_path,
         });
         try std.testing.expectEqual(subject.ExitCode.ok, code);
     }
@@ -133,6 +140,8 @@ test "PR review resolves metadata and uses a cached detached checkout to write a
     try std.testing.expectEqualStrings(head, document.source.headSha);
     try std.testing.expectEqualStrings("Order.java", document.diff.files[0].newPath);
 }
+
+const absent_user_config_path = ".zig-cache/absent-review-user-config.json";
 
 fn runGit(allocator: std.mem.Allocator, io: std.Io, cwd: []const u8, argv: []const []const u8) ![]u8 {
     const res = try std.process.run(allocator, io, .{
@@ -357,7 +366,7 @@ test "review embeds dual-side scip nav-data and caches full snapshots for serve"
         &stderr.writer,
         &environment,
         .{ .context = &mock, .runTurnFn = MockReviewer.turn },
-        .{ .cwd = repo_dir },
+        .{ .cwd = repo_dir, .user_config_path = absent_user_config_path },
     );
     try std.testing.expectEqual(subject.ExitCode.ok, code);
 
@@ -440,7 +449,7 @@ test "review --no-index omits nav-data and skips scip caching" {
         &stderr.writer,
         &environment,
         .{ .context = &mock, .runTurnFn = MockReviewer.turn },
-        .{ .cwd = repo_dir, .nav_cache_root = nav_cache },
+        .{ .cwd = repo_dir, .nav_cache_root = nav_cache, .user_config_path = absent_user_config_path },
     );
     try std.testing.expectEqual(subject.ExitCode.ok, code);
 
@@ -511,7 +520,7 @@ test "review soft-degrades with warning on corrupt or missing scip files" {
             &stderr.writer,
             &environment,
             .{ .context = &mock, .runTurnFn = MockReviewer.turn },
-            .{ .cwd = repo_dir, .nav_cache_root = nav_cache },
+            .{ .cwd = repo_dir, .nav_cache_root = nav_cache, .user_config_path = absent_user_config_path },
         );
         try std.testing.expectEqual(subject.ExitCode.ok, code);
         try std.testing.expect(std.mem.indexOf(u8, stderr.written(), "warning:") != null);
@@ -539,7 +548,7 @@ test "review soft-degrades with warning on corrupt or missing scip files" {
             &stderr.writer,
             &environment,
             .{ .context = &mock, .runTurnFn = MockReviewer.turn },
-            .{ .cwd = repo_dir, .nav_cache_root = nav_cache },
+            .{ .cwd = repo_dir, .nav_cache_root = nav_cache, .user_config_path = absent_user_config_path },
         );
         try std.testing.expectEqual(subject.ExitCode.ok, code);
         try std.testing.expect(std.mem.indexOf(u8, stderr.written(), "base SCIP") != null);
@@ -660,6 +669,7 @@ test "review auto-indexes baseSha and headSha, reuses cache, and soft-degrades p
                 .cwd = repo_dir,
                 .cache_root = cache_root,
                 .nav_cache_root = nav_cache,
+                .user_config_path = absent_user_config_path,
                 .scip_process_runner = stub.runner(),
             },
         );
@@ -708,6 +718,7 @@ test "review auto-indexes baseSha and headSha, reuses cache, and soft-degrades p
                 .cwd = repo_dir,
                 .cache_root = cache_root,
                 .nav_cache_root = nav_cache,
+                .user_config_path = absent_user_config_path,
                 .scip_process_runner = stub_cached.runner(),
             },
         );
@@ -742,6 +753,7 @@ test "review auto-indexes baseSha and headSha, reuses cache, and soft-degrades p
                 .cwd = repo_dir,
                 .cache_root = cache_root,
                 .nav_cache_root = nav_cache_partial,
+                .user_config_path = absent_user_config_path,
                 .scip_process_runner = stub_partial.runner(),
             },
         );
@@ -784,6 +796,7 @@ test "review auto-indexes baseSha and headSha, reuses cache, and soft-degrades p
                 .cwd = repo_dir,
                 .cache_root = cache_root,
                 .nav_cache_root = nav_cache_missing,
+                .user_config_path = absent_user_config_path,
                 .scip_process_runner = stub_missing.runner(),
             },
         );
@@ -831,4 +844,384 @@ test "review auto-indexes baseSha and headSha, reuses cache, and soft-degrades p
     const after_clean = try store.status(repo_dir, head_sha, base_sha);
     try std.testing.expect(!after_clean.head.available and !after_clean.base.available);
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(io, base_wt_path, .{}));
+}
+
+const CountingReviewer = struct {
+    checkout: []const u8,
+    calls: std.atomic.Value(usize) = .init(0),
+
+    fn turn(context: *anyopaque, request: backend.TurnRequest) !backend.TurnExecutionResult {
+        const self: *CountingReviewer = @ptrCast(@alignCast(context));
+        try std.testing.expectEqual(.path, std.meta.activeTag(request.cwd));
+        try std.testing.expectEqualStrings(self.checkout, request.cwd.path);
+        _ = self.calls.fetchAdd(1, .monotonic);
+        const response = try request.allocator.dupe(u8, "{\"summary\":\"Reviewed the fixture\",\"findings\":[]}");
+        errdefer request.allocator.free(response);
+        return .{
+            .allocator = request.allocator,
+            .exit_code = 0,
+            .session_id = null,
+            .tokens_used = 0,
+            .last_assistant_text = response,
+            .stderr_tail = &.{},
+            .was_interrupted = false,
+        };
+    }
+};
+
+fn expectDeterministicSignals(document: *const schema.ReviewDocument) !void {
+    try std.testing.expectEqual(@as(u32, 2), document.schemaVersion);
+    const signals = document.signals orelse return error.MissingSignals;
+    try std.testing.expectEqual(@as(u32, 0), signals.summary.highRiskFiles);
+    try std.testing.expectEqual(@as(u32, 0), signals.summary.mediumRiskFiles);
+    try std.testing.expectEqual(@as(u32, 0), signals.summary.lowRiskFiles);
+    try std.testing.expectEqual(@as(u32, 0), signals.summary.noiseFiles);
+    try std.testing.expect(!signals.summary.historyAvailable);
+    try std.testing.expectEqual(@as(u32, 365), signals.summary.historyDays);
+    try std.testing.expectEqual(@as(u32, 2000), signals.summary.historyCommitCap);
+    try std.testing.expectEqual(@as(usize, 0), signals.summary.missingCoChanges.len);
+    try std.testing.expectEqual(@as(usize, 0), signals.files.len);
+    try std.testing.expectEqual(@as(usize, 0), signals.items.len);
+}
+
+fn readReviewDocument(tmp: *std.testing.TmpDir, allocator: std.mem.Allocator, name: []const u8) !schema.ReviewDocument {
+    const html = try tmp.dir.readFileAlloc(std.testing.io, name, allocator, .limited(32 * 1024 * 1024));
+    defer allocator.free(html);
+    const marker = "id=\"review-data\">";
+    const start = std.mem.indexOf(u8, html, marker).? + marker.len;
+    const end = std.mem.indexOfPos(u8, html, start, "</script>").?;
+    return schema.parseAndValidate(allocator, html[start..end]);
+}
+
+fn seedTwoCommitRepo(tmp: *std.testing.TmpDir, allocator: std.mem.Allocator, io: std.Io, repo_dir: []const u8) ![]u8 {
+    try tmp.dir.createDirPath(io, "repo/src");
+    try initGitRepo(allocator, io, repo_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/src/App.java", .data = "class App {}\n" });
+    const base_sha = try commitAll(allocator, io, repo_dir, "base");
+    errdefer allocator.free(base_sha);
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/src/App.java", .data = "class App { int total; }\n" });
+    const head_sha = try commitAll(allocator, io, repo_dir, "head");
+    allocator.free(head_sha);
+    return base_sha;
+}
+
+test "review defaults to deterministic-only with zero backend turns and schemaVersion 2 signals" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(io, &root_buffer)];
+    const repo_dir = try std.fs.path.join(allocator, &.{ root, "repo" });
+    defer allocator.free(repo_dir);
+    const base_sha = try seedTwoCommitRepo(&tmp, allocator, io, repo_dir);
+    defer allocator.free(base_sha);
+    const nav_cache = try std.fs.path.join(allocator, &.{ root, "nav-cache" });
+    defer allocator.free(nav_cache);
+    const output = try std.fs.path.join(allocator, &.{ root, "review-deterministic.html" });
+    defer allocator.free(output);
+
+    var mock: CountingReviewer = .{ .checkout = repo_dir };
+    var environment = std.process.Environ.Map.init(allocator);
+    defer environment.deinit();
+    var stdout: std.Io.Writer.Allocating = .init(allocator);
+    defer stdout.deinit();
+    var stderr: std.Io.Writer.Allocating = .init(allocator);
+    defer stderr.deinit();
+
+    const code = try subject.runWithServices(
+        allocator,
+        io,
+        &.{ base_sha, "--no-index", "-o", output },
+        &stdout.writer,
+        &stderr.writer,
+        &environment,
+        .{ .context = &mock, .runTurnFn = CountingReviewer.turn },
+        .{ .cwd = repo_dir, .nav_cache_root = nav_cache, .user_config_path = absent_user_config_path },
+    );
+
+    try std.testing.expectEqual(subject.ExitCode.ok, code);
+    try std.testing.expectEqual(@as(usize, 0), mock.calls.load(.monotonic));
+    try std.testing.expect(std.mem.indexOf(u8, stdout.written(), "Signals: 0 high, 0 medium, 0 low, 0 noise, 0 promoted") != null);
+    try std.testing.expect(std.mem.indexOf(u8, stdout.written(), "findings") == null);
+
+    var document = try readReviewDocument(&tmp, allocator, "review-deterministic.html");
+    defer document.deinit(allocator);
+    try expectDeterministicSignals(&document);
+    try std.testing.expectEqual(@as(usize, 0), document.reviews.len);
+}
+
+test "project .matcha.json review auto enables personas" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(io, &root_buffer)];
+    const repo_dir = try std.fs.path.join(allocator, &.{ root, "repo" });
+    defer allocator.free(repo_dir);
+    const base_sha = try seedTwoCommitRepo(&tmp, allocator, io, repo_dir);
+    defer allocator.free(base_sha);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo/.matcha.json",
+        .data = "{\"schema_version\":1,\"loop\":{},\"review\":{\"auto\":true,\"history\":{\"days\":90}}}",
+    });
+    const nav_cache = try std.fs.path.join(allocator, &.{ root, "nav-cache" });
+    defer allocator.free(nav_cache);
+    const output = try std.fs.path.join(allocator, &.{ root, "review-auto-ai.html" });
+    defer allocator.free(output);
+
+    var mock: CountingReviewer = .{ .checkout = repo_dir };
+    var environment = std.process.Environ.Map.init(allocator);
+    defer environment.deinit();
+    var stdout: std.Io.Writer.Allocating = .init(allocator);
+    defer stdout.deinit();
+    var stderr: std.Io.Writer.Allocating = .init(allocator);
+    defer stderr.deinit();
+
+    const code = try subject.runWithServices(
+        allocator,
+        io,
+        &.{ base_sha, "--no-index", "--quiet", "-o", output },
+        &stdout.writer,
+        &stderr.writer,
+        &environment,
+        .{ .context = &mock, .runTurnFn = CountingReviewer.turn },
+        .{ .cwd = repo_dir, .nav_cache_root = nav_cache, .user_config_path = absent_user_config_path },
+    );
+
+    try std.testing.expectEqual(subject.ExitCode.ok, code);
+    const turns = mock.calls.load(.monotonic);
+    try std.testing.expect(turns > 0);
+
+    var document = try readReviewDocument(&tmp, allocator, "review-auto-ai.html");
+    defer document.deinit(allocator);
+    try std.testing.expectEqual(@as(u32, 2), document.schemaVersion);
+    try std.testing.expect(document.reviews.len >= turns);
+    for (document.reviews) |review| {
+        try std.testing.expect(review.status == .ok or review.status == .skipped);
+    }
+    try std.testing.expectEqual(@as(u32, 90), document.signals.?.summary.historyDays);
+}
+
+test "review --json emits output signals and reviews" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(io, &root_buffer)];
+    const repo_dir = try std.fs.path.join(allocator, &.{ root, "repo" });
+    defer allocator.free(repo_dir);
+    const base_sha = try seedTwoCommitRepo(&tmp, allocator, io, repo_dir);
+    defer allocator.free(base_sha);
+    const nav_cache = try std.fs.path.join(allocator, &.{ root, "nav-cache" });
+    defer allocator.free(nav_cache);
+    const output = try std.fs.path.join(allocator, &.{ root, "review-json.html" });
+    defer allocator.free(output);
+
+    var mock: CountingReviewer = .{ .checkout = repo_dir };
+    var environment = std.process.Environ.Map.init(allocator);
+    defer environment.deinit();
+    var stdout: std.Io.Writer.Allocating = .init(allocator);
+    defer stdout.deinit();
+    var stderr: std.Io.Writer.Allocating = .init(allocator);
+    defer stderr.deinit();
+
+    const code = try subject.runWithServices(
+        allocator,
+        io,
+        &.{ base_sha, "--no-index", "--json", "-o", output },
+        &stdout.writer,
+        &stderr.writer,
+        &environment,
+        .{ .context = &mock, .runTurnFn = CountingReviewer.turn },
+        .{ .cwd = repo_dir, .nav_cache_root = nav_cache, .user_config_path = absent_user_config_path },
+    );
+
+    try std.testing.expectEqual(subject.ExitCode.ok, code);
+    try std.testing.expectEqual(@as(usize, 0), mock.calls.load(.monotonic));
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, stdout.written(), .{});
+    defer parsed.deinit();
+    try std.testing.expect(parsed.value == .object);
+    const summary = parsed.value.object;
+    try std.testing.expectEqualStrings(output, summary.get("output").?.string);
+    const reviews = summary.get("reviews").?;
+    try std.testing.expect(reviews == .array);
+    try std.testing.expectEqual(@as(usize, 0), reviews.array.items.len);
+    const signals = summary.get("signals").?;
+    try std.testing.expect(signals == .object);
+    const signal_summary = signals.object.get("summary").?;
+    try std.testing.expectEqual(@as(i64, 365), signal_summary.object.get("historyDays").?.integer);
+    try std.testing.expectEqual(@as(usize, 0), signals.object.get("files").?.array.items.len);
+    try std.testing.expectEqual(@as(usize, 0), signals.object.get("items").?.array.items.len);
+}
+
+test "user config.json review auto enables personas and legacy loop.json still works" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(io, &root_buffer)];
+    const repo_dir = try std.fs.path.join(allocator, &.{ root, "repo" });
+    defer allocator.free(repo_dir);
+    const base_sha = try seedTwoCommitRepo(&tmp, allocator, io, repo_dir);
+    defer allocator.free(base_sha);
+    const nav_cache = try std.fs.path.join(allocator, &.{ root, "nav-cache" });
+    defer allocator.free(nav_cache);
+
+    const config_home = try std.fs.path.join(allocator, &.{ root, "xdg-config" });
+    defer allocator.free(config_home);
+    try tmp.dir.createDirPath(io, "xdg-config/matcha");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "xdg-config/matcha/config.json",
+        .data = "{\"review\":{\"auto\":true,\"history\":{\"days\":30}}}",
+    });
+
+    const legacy_home = try std.fs.path.join(allocator, &.{ root, "xdg-legacy" });
+    defer allocator.free(legacy_home);
+    try tmp.dir.createDirPath(io, "xdg-legacy/matcha");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "xdg-legacy/matcha/loop.json",
+        .data = "{\"review\":{\"auto\":true,\"history\":{\"days\":45}}}",
+    });
+
+    const explicit_home = try std.fs.path.join(allocator, &.{ root, "explicit-config" });
+    defer allocator.free(explicit_home);
+    try tmp.dir.createDirPath(io, "explicit-config/matcha");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "explicit-config/matcha/config.json",
+        .data = "{\"review\":{\"auto\":true,\"history\":{\"days\":15}}}",
+    });
+    const explicit_config_path = try std.fs.path.join(allocator, &.{ explicit_home, "matcha", "config.json" });
+    defer allocator.free(explicit_config_path);
+
+    const output_config = try std.fs.path.join(allocator, &.{ root, "review-user-config.html" });
+    defer allocator.free(output_config);
+    const output_legacy = try std.fs.path.join(allocator, &.{ root, "review-user-legacy.html" });
+    defer allocator.free(output_legacy);
+    const output_explicit = try std.fs.path.join(allocator, &.{ root, "review-user-explicit.html" });
+    defer allocator.free(output_explicit);
+
+    var mock: CountingReviewer = .{ .checkout = repo_dir };
+    var stdout: std.Io.Writer.Allocating = .init(allocator);
+    defer stdout.deinit();
+    var stderr: std.Io.Writer.Allocating = .init(allocator);
+    defer stderr.deinit();
+
+    {
+        var environment = std.process.Environ.Map.init(allocator);
+        defer environment.deinit();
+        try environment.put("XDG_CONFIG_HOME", config_home);
+        const code = try subject.runWithServices(
+            allocator,
+            io,
+            &.{ base_sha, "--no-index", "--quiet", "-o", output_config },
+            &stdout.writer,
+            &stderr.writer,
+            &environment,
+            .{ .context = &mock, .runTurnFn = CountingReviewer.turn },
+            .{ .cwd = repo_dir, .nav_cache_root = nav_cache },
+        );
+        try std.testing.expectEqual(subject.ExitCode.ok, code);
+        try std.testing.expect(mock.calls.load(.monotonic) > 0);
+        var document = try readReviewDocument(&tmp, allocator, "review-user-config.html");
+        defer document.deinit(allocator);
+        try std.testing.expect(document.reviews.len > 0);
+        try std.testing.expectEqual(@as(u32, 30), document.signals.?.summary.historyDays);
+    }
+
+    _ = mock.calls.swap(0, .monotonic);
+    {
+        var environment = std.process.Environ.Map.init(allocator);
+        defer environment.deinit();
+        try environment.put("XDG_CONFIG_HOME", legacy_home);
+        const code = try subject.runWithServices(
+            allocator,
+            io,
+            &.{ base_sha, "--no-index", "--quiet", "-o", output_legacy },
+            &stdout.writer,
+            &stderr.writer,
+            &environment,
+            .{ .context = &mock, .runTurnFn = CountingReviewer.turn },
+            .{ .cwd = repo_dir, .nav_cache_root = nav_cache },
+        );
+        try std.testing.expectEqual(subject.ExitCode.ok, code);
+        try std.testing.expect(mock.calls.load(.monotonic) > 0);
+        var document = try readReviewDocument(&tmp, allocator, "review-user-legacy.html");
+        defer document.deinit(allocator);
+        try std.testing.expect(document.reviews.len > 0);
+        try std.testing.expectEqual(@as(u32, 45), document.signals.?.summary.historyDays);
+    }
+
+    _ = mock.calls.swap(0, .monotonic);
+    {
+        var environment = std.process.Environ.Map.init(allocator);
+        defer environment.deinit();
+        const code = try subject.runWithServices(
+            allocator,
+            io,
+            &.{ base_sha, "--no-index", "--quiet", "-o", output_explicit },
+            &stdout.writer,
+            &stderr.writer,
+            &environment,
+            .{ .context = &mock, .runTurnFn = CountingReviewer.turn },
+            .{ .cwd = repo_dir, .nav_cache_root = nav_cache, .user_config_path = explicit_config_path },
+        );
+        try std.testing.expectEqual(subject.ExitCode.ok, code);
+        try std.testing.expect(mock.calls.load(.monotonic) > 0);
+        var document = try readReviewDocument(&tmp, allocator, "review-user-explicit.html");
+        defer document.deinit(allocator);
+        try std.testing.expect(document.reviews.len > 0);
+        try std.testing.expectEqual(@as(u32, 15), document.signals.?.summary.historyDays);
+    }
+}
+
+test "invalid review config fails with a diagnostic and zero backend turns" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(io, &root_buffer)];
+    const repo_dir = try std.fs.path.join(allocator, &.{ root, "repo" });
+    defer allocator.free(repo_dir);
+    const base_sha = try seedTwoCommitRepo(&tmp, allocator, io, repo_dir);
+    defer allocator.free(base_sha);
+    const nav_cache = try std.fs.path.join(allocator, &.{ root, "nav-cache" });
+    defer allocator.free(nav_cache);
+
+    var mock: CountingReviewer = .{ .checkout = repo_dir };
+    const cases = [_]struct { config: []const u8, field: []const u8 }{
+        .{ .config = "{\"schema_version\":1,\"loop\":{},\"review\":{\"auto\":true,\"history\":{\"days\":0}}}", .field = "review.history.days" },
+        .{ .config = "{\"review\":{\"thresholds\":{\"co_change_min_confidence_pct\":150}}}", .field = "co_change_min_confidence_pct" },
+    };
+    for (cases, 0..) |case, index| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "repo/.matcha.json", .data = case.config });
+        const output = try std.fmt.allocPrint(allocator, "{s}/review-invalid-{d}.html", .{ root, index });
+        defer allocator.free(output);
+        var stdout: std.Io.Writer.Allocating = .init(allocator);
+        defer stdout.deinit();
+        var stderr: std.Io.Writer.Allocating = .init(allocator);
+        defer stderr.deinit();
+        var environment = std.process.Environ.Map.init(allocator);
+        defer environment.deinit();
+        const code = try subject.runWithServices(
+            allocator,
+            io,
+            &.{ base_sha, "--no-index", "--quiet", "-o", output },
+            &stdout.writer,
+            &stderr.writer,
+            &environment,
+            .{ .context = &mock, .runTurnFn = CountingReviewer.turn },
+            .{ .cwd = repo_dir, .nav_cache_root = nav_cache, .user_config_path = absent_user_config_path },
+        );
+        try std.testing.expectEqual(subject.ExitCode.failure, code);
+        try std.testing.expectEqual(@as(usize, 0), mock.calls.load(.monotonic));
+        try std.testing.expect(std.mem.indexOf(u8, stderr.written(), case.field) != null);
+        try std.testing.expect(std.mem.indexOf(u8, stderr.written(), "cannot resolve review config") != null);
+        try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, std.fs.path.basename(output), .{}));
+    }
 }
