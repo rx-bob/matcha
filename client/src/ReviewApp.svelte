@@ -9,7 +9,6 @@
     LayoutGrid,
     ListCollapse,
     ListTree,
-    PanelRight,
     ScanLine,
   } from "@lucide/svelte";
   import mascot from "../../assets/mascot.svg?inline";
@@ -18,6 +17,7 @@
   import type { BackendCatalogEntry, NavSide } from "./lib/reviewNav.ts";
   import type { FindingTriageStatus } from "./lib/reviewTriage.ts";
   import type {
+    FileSignals,
     ReviewDocument,
     ReviewFinding,
     ReviewMode,
@@ -36,7 +36,8 @@
     serializeReviewHash,
   } from "./lib/reviewState.ts";
   import type { ReviewRoute, ReviewViewId } from "./lib/reviewState.ts";
-  import { fileSignalsMap } from "./lib/reviewSignals.ts";
+  import { fileSignalsMap, orderFilesForMode, orderReviewFileDiffs, signalItemsForPath } from "./lib/reviewSignals.ts";
+  import type { ReviewSortMode } from "./lib/reviewSignals.ts";
   import {
     loadTriage,
     saveTriage,
@@ -46,7 +47,6 @@
   import { createReviewApi, reviewArtifactFromPath } from "./lib/reviewNav.ts";
   import CopyDialog from "./components/dialogs/CopyDialog.svelte";
   import PersonaMenu from "./components/review/PersonaMenu.svelte";
-  import FindingsRail from "./components/review/FindingsRail.svelte";
   import ReviewFileTree from "./components/review/ReviewFileTree.svelte";
   import ReviewOverview from "./components/review/ReviewOverview.svelte";
   import PierreDiffView from "./components/review/PierreDiffView.svelte";
@@ -78,7 +78,7 @@
   let drawerOpen = false;
   let drawer: SourceDrawer;
   let filesOpen = false;
-  let inspectorOpen = !window.matchMedia("(max-width: 760px)").matches;
+  let sortMode: ReviewSortMode = data?.signals ? "risk" : "tree";
   let threads: ReviewThreads = Object.create(null);
   if (data) {
     for (const [id, thread] of Object.entries(loadThreads(data.id))) {
@@ -142,15 +142,32 @@
       .sort((a, b) => b.count - a.count || a.category.localeCompare(b.category));
   }
 
+  $: signalCounts = (signals?.items ?? []).reduce<Record<string, number>>((counts, item) => {
+    const path = item.anchor?.file;
+    if (path && triage.findingStatus[item.id] !== "dismissed") counts[path] = (counts[path] ?? 0) + 1;
+    return counts;
+  }, Object.create(null));
+  $: railCounts = Object.entries(signalCounts).reduce<Record<string, number>>((counts, [path, count]) => {
+    counts[path] = (counts[path] ?? 0) + count;
+    return counts;
+  }, { ...activeCounts });
+  $: signalRecords = Object.fromEntries(signalsMap) as Record<string, FileSignals>;
   $: filteredSummaries = filterReviewFiles(data?.diff.files ?? [], activeCounts, { onlyWithFindings, search });
+  $: railFiles = orderFilesForMode(filteredSummaries, signalsMap, sortMode);
   $: visiblePaths = new Set(filteredSummaries.map((summary) => summary.newPath || summary.oldPath));
-  $: visibleFiles = files.filter((file) => visiblePaths.has(file.path));
-  $: diffPaths = new Set(files.flatMap((file) => [file.path, file.summary.oldPath]).filter(Boolean));
+  $: visibleFiles = orderReviewFileDiffs(
+    files.filter((file) => visiblePaths.has(file.path)),
+    signalsMap,
+    sortMode,
+  );
   $: viewedCount = (data?.diff.files ?? []).filter((file) => triage.viewedFiles[file.newPath || file.oldPath] ?? triage.viewedFiles[file.oldPath]).length;
   $: findingsByFile = findings.reduce<Record<string, ReviewFinding[]>>((groups, finding) => {
     if (finding.anchor) (groups[finding.anchor.file] ??= []).push(finding);
     return groups;
   }, Object.create(null));
+  $: visibleSignalItems = (signals?.items ?? []).filter(
+    (item) => showDismissed || triage.findingStatus[item.id] !== "dismissed",
+  );
   $: api = createReviewApi(
     typeof window === "undefined"
       ? null
@@ -229,6 +246,11 @@
     selectedLine = line;
     filesOpen = false;
     revealSequence += 1;
+    const hash = serializeReviewHash({ view: "diff", file: path, line, category: null });
+    if (typeof location !== "undefined" && location.hash !== hash) {
+      history.pushState(null, "", hash);
+      lastAppliedHash = hash;
+    }
     document
       .getElementById(`diff-${encodeURIComponent(path)}`)
       ?.scrollIntoView({ behavior: "smooth", block: "start" });
@@ -302,18 +324,11 @@
       ?.scrollIntoView({ behavior: "smooth", block: "center" });
   }
 
-  async function jumpToFinding(finding: ReviewFinding, closeInspector = false) {
+  async function jumpToFinding(finding: ReviewFinding) {
     currentFindingId = finding.id;
     const path = finding.anchor?.file;
     const file = path ? files.find((item) => item.path === path || item.summary.oldPath === path) : undefined;
-    if (!file) {
-      inspectorOpen = true;
-      await tick();
-      document.querySelector(`#review-inspector [data-finding-id="${CSS.escape(finding.id)}"]`)
-        ?.scrollIntoView({ behavior: "smooth", block: "nearest" });
-      return;
-    }
-    if (closeInspector && window.matchMedia("(max-width: 760px)").matches) inspectorOpen = false;
+    if (!file) return;
     if (!visiblePaths.has(file.path)) {
       search = "";
       onlyWithFindings = false;
@@ -481,9 +496,11 @@
           />
         {/if}
         <ReviewFileTree
-          files={filteredSummaries}
-          counts={activeCounts}
+          files={railFiles}
+          counts={railCounts}
           viewedFiles={triage.viewedFiles}
+          fileSignals={signalRecords}
+          {sortMode}
           {selectedPath}
           {onlyWithFindings}
           {search}
@@ -493,6 +510,7 @@
           onViewedChange={setViewed}
           onOnlyWithFindingsChange={(value) => (onlyWithFindings = value)}
           onSearchChange={(value) => (search = value)}
+          onSortModeChange={(value) => (sortMode = value)}
         />
       {/if}
     </aside>
@@ -537,11 +555,6 @@
                 <ListCollapse size={16} strokeWidth={1.75} /><span class="action-label">{allCollapsed ? "Expand all threads" : "Collapse all threads"}</span>
               </button>
             {/if}
-            {#if hasReviews}
-              <button class="icon-button" type="button" title="Findings inspector" aria-label="Findings inspector" aria-expanded={inspectorOpen} aria-controls="review-inspector" onclick={() => (inspectorOpen = !inspectorOpen)}>
-                <PanelRight size={17} strokeWidth={1.75} />
-              </button>
-            {/if}
           </div>
         {:else}
           <div class="review-heading quiet">
@@ -564,9 +577,18 @@
           <section class="diff-column" aria-label="Changed code">
             {#if !visibleFiles.length}<div class="empty-diff">No changed files match this filter.</div>{/if}
             {#each visibleFiles as file (file.path)}
+              {@const fileSignal = signalsMap.get(file.path) ?? signalsMap.get(file.summary.oldPath) ?? null}
+              {@const fileSignalItems = signalItemsForPath(visibleSignalItems, file.path).concat(
+                file.summary.oldPath && file.summary.oldPath !== file.path
+                  ? signalItemsForPath(visibleSignalItems, file.summary.oldPath)
+                  : [],
+              )}
               <PierreDiffView
                 {file}
                 findings={visibleDiffFindings(file, findingsByFile)}
+                fileSignals={fileSignal}
+                signalItems={fileSignalItems}
+                defaultExpanded={fileSignal?.riskTier !== "noise"}
                 {diffStyle}
                 allMode={mode === "all"}
                 {inspectMode}
@@ -590,37 +612,6 @@
               />
             {/each}
           </section>
-          {#if hasReviews}
-            <aside class="review-inspector" id="review-inspector" aria-label="Findings and reviewer summaries" hidden={!inspectorOpen}>
-              <FindingsRail
-                {mode}
-                reviews={data.reviews}
-                {findings}
-                {diffPaths}
-                {showDismissed}
-                currentId={currentFindingId}
-                statuses={triage.findingStatus}
-                {threads}
-                {api}
-                {catalog}
-                onJump={(finding) => {
-                  if (threads[finding.id]?.collapsed) collapseThread(finding.id);
-                  else openThread(finding.id);
-                  void jumpToFinding(finding, true);
-                }}
-                onDiscuss={(finding) => {
-                  openThread(finding.id);
-                  void jumpToFinding(finding, true);
-                }}
-                onCollapse={(id) => updateThread(id, { collapsed: true })}
-                onExpand={collapseThread}
-                onThreadChange={updateThread}
-                onOpenLocation={openLocation}
-                onStatusChange={setStatus}
-                onShowDismissedChange={(value) => (showDismissed = value)}
-              />
-            </aside>
-          {/if}
           {#if drawerOpen}
             <SourceDrawer
               bind:this={drawer}
@@ -883,16 +874,6 @@
     overflow: auto;
     overscroll-behavior: contain;
   }
-  .review-inspector {
-    flex: 0 0 340px;
-    width: 340px;
-    min-width: 0;
-    overflow: auto;
-    overscroll-behavior: contain;
-    border-left: 1px solid var(--rv-line);
-    border-top: 4px double var(--rv-rule);
-    background: var(--rv-surface);
-  }
   .section-scroll {
     flex: 1;
     min-height: 0;
@@ -1064,13 +1045,6 @@
     }
   }
   @media (max-width: 760px) {
-    .review-inspector {
-      position: absolute;
-      inset: 0 0 0 auto;
-      z-index: 5;
-      width: min(340px, 90vw);
-      box-shadow: var(--rv-shadow);
-    }
     .review-header { gap: 4px; padding-inline: 6px; }
     .header-actions { gap: 2px; }
     .review-heading { display: block; }

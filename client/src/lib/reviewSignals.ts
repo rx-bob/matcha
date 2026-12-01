@@ -5,8 +5,11 @@ import type {
   ReviewRiskTier,
   ReviewSignalCategory,
   ReviewSignals,
+  SignalItem,
   SymbolFanIn,
 } from "./reviewTypes"
+
+export type ReviewSortMode = "risk" | "tree"
 
 export const riskTierRank: Record<ReviewRiskTier, number> = {
   high: 0,
@@ -15,9 +18,34 @@ export const riskTierRank: Record<ReviewRiskTier, number> = {
   noise: 3,
 }
 
+export const riskTierBadge: Record<ReviewRiskTier, string> = {
+  high: "H",
+  medium: "M",
+  low: "L",
+  noise: "N",
+}
+
 export interface StructuralSpike {
   path: string
   fn: FunctionDelta
+}
+
+export interface DiffHunkRange {
+  additionStart: number
+  additionCount: number
+  firstAdditionLine?: number
+}
+
+export interface FunctionMetricAnchor {
+  line: number
+  clamped: boolean
+}
+
+export interface FunctionMetricBar {
+  line: number
+  label: string
+  chips: string[]
+  clamped: boolean
 }
 
 export function diffFilePath(file: DiffFileSummary): string {
@@ -60,6 +88,33 @@ export function partitionNoiseFiles(
     else substantive.push(file)
   }
   return { substantive, noise }
+}
+
+export function orderFilesForMode(
+  files: DiffFileSummary[],
+  signalsMap: Map<string, FileSignals>,
+  sortMode: ReviewSortMode,
+): DiffFileSummary[] {
+  if (sortMode === "risk") return sortFilesByRisk(files, signalsMap)
+  return [...files].sort((a, b) => diffFilePath(a).localeCompare(diffFilePath(b)))
+}
+
+export function orderReviewFileDiffs<T extends { path: string; summary: DiffFileSummary }>(
+  files: T[],
+  signalsMap: Map<string, FileSignals>,
+  sortMode: ReviewSortMode,
+): T[] {
+  if (sortMode === "tree") return [...files].sort((a, b) => a.path.localeCompare(b.path))
+  const ranked = new Map<string, number>()
+  orderFilesForMode(files.map((file) => file.summary), signalsMap, "risk").forEach((summary, index) => {
+    ranked.set(summary.newPath, index)
+    ranked.set(summary.oldPath, index)
+  })
+  return [...files].sort((a, b) => (ranked.get(a.path) ?? 0) - (ranked.get(b.path) ?? 0))
+}
+
+export function signalItemsForPath(items: SignalItem[], path: string): SignalItem[] {
+  return items.filter((item) => item.anchor?.file === path)
 }
 
 export function recommendedStartFile(
@@ -126,6 +181,18 @@ export function formatRiskTooltip(fileSignals: FileSignals | null | undefined): 
   return fileSignals.riskReasons.join(" · ")
 }
 
+const compactReasonNames: Record<string, string> = {
+  "Public API changed": "API change",
+  "No test change": "No test",
+}
+
+export function compactReasonTags(reasons: string[], limit = 2): string[] {
+  return reasons.slice(0, Math.max(limit, 0)).map((reason) => {
+    const base = reason.replace(/\s*\(.*\)$/, "")
+    return compactReasonNames[base] ?? base
+  })
+}
+
 function signed(value: number): string {
   return `${value > 0 ? "+" : "−"}${Math.abs(value)}`
 }
@@ -146,3 +213,67 @@ export function formatFunctionMetricChips(
   if (fnDelta.emptyCatchAdded > 0) chips.push("empty catch")
   return chips
 }
+
+function hunkAdditionsEnd(hunk: DiffHunkRange): number {
+  return hunk.additionStart + hunk.additionCount - 1
+}
+
+export function functionMetricAnchor(
+  fnDelta: FunctionDelta,
+  hunks: readonly DiffHunkRange[],
+): FunctionMetricAnchor | null {
+  let first: DiffHunkRange | null = null
+  for (const hunk of hunks) {
+    if (hunk.additionCount <= 0) continue
+    if (hunk.additionStart > fnDelta.endLine || hunkAdditionsEnd(hunk) < fnDelta.startLine) continue
+    if (!first || hunk.additionStart < first.additionStart) first = hunk
+  }
+  if (!first) return null
+  if (fnDelta.startLine >= first.additionStart && fnDelta.startLine <= hunkAdditionsEnd(first)) {
+    return { line: fnDelta.startLine, clamped: false }
+  }
+  return { line: first.firstAdditionLine ?? first.additionStart, clamped: true }
+}
+
+export function functionMetricBars(
+  functions: readonly FunctionDelta[],
+  hunks: readonly DiffHunkRange[],
+  symbols: readonly SymbolFanIn[] = [],
+): FunctionMetricBar[] {
+  const bars: FunctionMetricBar[] = []
+  const seen = new Set<string>()
+  for (const fnDelta of functions) {
+    const key = `${fnDelta.name}:${fnDelta.startLine}:${fnDelta.endLine}`
+    if (seen.has(key)) continue
+    const anchor = functionMetricAnchor(fnDelta, hunks)
+    if (!anchor) continue
+    seen.add(key)
+    const fanIn = symbols.find(
+      (symbol) => symbol.line >= fnDelta.startLine && symbol.line <= fnDelta.endLine,
+    ) ?? null
+    bars.push({
+      line: anchor.line,
+      label: fnDelta.name,
+      chips: formatFunctionMetricChips(fnDelta, fanIn),
+      clamped: anchor.clamped,
+    })
+  }
+  return bars.sort((a, b) => a.line - b.line)
+}
+
+export function formatSignalMarkdown(signal: SignalItem): string {
+  const anchor = signal.anchor
+  const ref = anchor
+    ? `\`${anchor.file}:${anchor.startLine}${anchor.endLine !== anchor.startLine ? `-${anchor.endLine}` : ""}\``
+    : "Repository-wide"
+  return [
+    `**${signal.severity.toUpperCase()}: ${signal.title}**`,
+    "",
+    ref,
+    "",
+    signal.reason,
+    "",
+    `Signal: ${signal.category.replaceAll("_", " ")}`,
+  ].join("\n")
+}
+

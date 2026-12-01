@@ -33,6 +33,164 @@ for (let index = 0; index < 6; index += 1) {
 const backends = ['codex', 'agy', 'cursor', 'droid', 'opencode'];
 const discussionRequests = [];
 
+const noisePath = 'src/generated/schema.generated.ts';
+const v2Review = structuredClone(smokeReview);
+v2Review.id = 'review-v2-smoke';
+v2Review.schemaVersion = 2;
+v2Review.reviews = [];
+v2Review.diff.files.reverse();
+v2Review.diff.files.push({ oldPath: '', newPath: noisePath, status: 'added', additions: 2, deletions: 0 });
+v2Review.diff.rawPatch += `\ndiff --git a/${noisePath} b/${noisePath}\n--- /dev/null\n+++ b/${noisePath}\n@@ -0,0 +1,2 @@\n+export const schema = {}\n+export const version = 3\n`;
+for (const extraPath of ['src/DiscountPolicy.java', 'src/OrderController.java', 'src/DiscountRule.java', 'src/LegacyDiscount.java']) {
+  const entry = v2Review.diff.files.find((file) => file.newPath === extraPath || file.oldPath === extraPath);
+  entry.oldPath = extraPath;
+  entry.newPath = extraPath;
+  entry.status = 'modified';
+  v2Review.diff.rawPatch += `\ndiff --git a/${extraPath} b/${extraPath}\n--- a/${extraPath}\n+++ b/${extraPath}\n@@ -1,2 +1,2 @@\n-old\n+new\n context\n`;
+}
+v2Review.signals = {
+  summary: {
+    highRiskFiles: 1,
+    mediumRiskFiles: 1,
+    lowRiskFiles: 3,
+    noiseFiles: 1,
+    complexitySpikes: 1,
+    missingCoChanges: [],
+    untestedFiles: 1,
+    weakenedTests: 0,
+    escapeHatches: 1,
+    highRiskPaths: 0,
+    historyAvailable: true,
+    historyDays: 365,
+    historyCommitCap: 2000,
+  },
+  files: [
+    {
+      path: 'src/OrderService.java',
+      riskTier: 'high',
+      riskScore: 92,
+      riskReasons: ['CC +7', 'Public API changed', 'Hotspot (18 touches)', 'No test change', 'Escape hatch (1)', '14 callers'],
+      noiseKind: null,
+      churnTouches: 18,
+      isHotspot: true,
+      highRiskPathCategory: null,
+      hasMatchingTestChange: false,
+      escapeHatchCount: 1,
+      maxFanIn: 14,
+      functions: [
+        {
+          name: 'capture',
+          startLine: 3,
+          endLine: 60,
+          cyclomaticBefore: 4,
+          cyclomaticAfter: 11,
+          cyclomaticDelta: 7,
+          maxNestingBefore: 2,
+          maxNestingAfter: 5,
+          maxNestingDelta: 3,
+          lineCountBefore: 42,
+          lineCountAfter: 66,
+          lineCountDelta: 24,
+          paramCountBefore: 2,
+          paramCountAfter: 3,
+          signatureChanged: true,
+          isPublic: true,
+          emptyCatchAdded: 1,
+        },
+        {
+          name: 'captureTwin',
+          startLine: 3,
+          endLine: 60,
+          cyclomaticBefore: 4,
+          cyclomaticAfter: 6,
+          cyclomaticDelta: 2,
+          maxNestingBefore: 2,
+          maxNestingAfter: 2,
+          maxNestingDelta: 0,
+          lineCountBefore: 42,
+          lineCountAfter: 44,
+          lineCountDelta: 2,
+          paramCountBefore: 2,
+          paramCountAfter: 2,
+          signatureChanged: false,
+          isPublic: false,
+          emptyCatchAdded: 0,
+        },
+        {
+          name: 'settle',
+          startLine: 40,
+          endLine: 44,
+          cyclomaticBefore: 2,
+          cyclomaticAfter: 2,
+          cyclomaticDelta: 0,
+          maxNestingBefore: 1,
+          maxNestingAfter: 1,
+          maxNestingDelta: 0,
+          lineCountBefore: 4,
+          lineCountAfter: 4,
+          lineCountDelta: 0,
+          paramCountBefore: 1,
+          paramCountAfter: 1,
+          signatureChanged: false,
+          isPublic: false,
+          emptyCatchAdded: 0,
+        },
+      ],
+      changedSymbols: [
+        { symbolName: 'Order#capture', file: 'src/OrderService.java', line: 12, callerFiles: 14, totalRefs: 31, signatureOrDefChanged: true },
+      ],
+    },
+    {
+      path: 'src/DiscountPolicy.java',
+      riskTier: 'medium',
+      riskScore: 44,
+      riskReasons: ['Nesting 5'],
+      noiseKind: null,
+      churnTouches: 4,
+      isHotspot: false,
+      highRiskPathCategory: null,
+      hasMatchingTestChange: true,
+      escapeHatchCount: 0,
+      maxFanIn: 2,
+      functions: [],
+      changedSymbols: [],
+    },
+    { path: 'src/OrderController.java', riskTier: 'low', riskScore: 8, riskReasons: [], noiseKind: null, churnTouches: 1, isHotspot: false, highRiskPathCategory: null, hasMatchingTestChange: true, escapeHatchCount: 0, maxFanIn: 0, functions: [], changedSymbols: [] },
+    { path: 'src/DiscountRule.java', riskTier: 'low', riskScore: 4, riskReasons: [], noiseKind: null, churnTouches: 0, isHotspot: false, highRiskPathCategory: null, hasMatchingTestChange: null, escapeHatchCount: 0, maxFanIn: null, functions: [], changedSymbols: [] },
+    { path: 'src/LegacyDiscount.java', riskTier: 'low', riskScore: 2, riskReasons: [], noiseKind: null, churnTouches: 0, isHotspot: false, highRiskPathCategory: null, hasMatchingTestChange: null, escapeHatchCount: 0, maxFanIn: null, functions: [], changedSymbols: [] },
+    { path: noisePath, riskTier: 'noise', riskScore: 0, riskReasons: [], noiseKind: 'generated', churnTouches: 0, isHotspot: false, highRiskPathCategory: null, hasMatchingTestChange: null, escapeHatchCount: 0, maxFanIn: null, functions: [], changedSymbols: [] },
+  ],
+  items: [
+    {
+      id: 'sig:complexity:src/OrderService.java:3',
+      category: 'complexity',
+      severity: 'warning',
+      title: 'Cyclomatic complexity +7 in capture',
+      reason: 'Complexity grew from 4 to 11.',
+      anchor: { file: 'src/OrderService.java', side: 'new', startLine: 39, endLine: 41 },
+      relatedPaths: [],
+    },
+    {
+      id: 'sig:hotspot:src/OrderService.java',
+      category: 'hotspot',
+      severity: 'suggestion',
+      title: 'Hotspot: src/OrderService.java',
+      reason: 'Touched 18 times within 365 days.',
+      anchor: null,
+      relatedPaths: [],
+    },
+    {
+      id: 'sig:test_gap:src/OrderService.java',
+      category: 'test_gap',
+      severity: 'suggestion',
+      title: 'No test change for src/OrderService.java',
+      reason: 'Source changed without a matching test update.',
+      anchor: null,
+      relatedPaths: [],
+    },
+  ],
+};
+
 function json(response, value) {
   response.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
   response.end(JSON.stringify(value));
@@ -60,7 +218,8 @@ function makeServer(firstDiscussion) {
     if (url.pathname.startsWith('/api/review/')) apiRequests.push(url);
     if (url.pathname.startsWith('/artifacts/')) {
       response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
-      response.end(reviewHtml(url.pathname === '/artifacts/large' ? largeReview : smokeReview));
+      const artifact = url.pathname === '/artifacts/large' ? largeReview : url.pathname === '/artifacts/v2' ? v2Review : smokeReview;
+      response.end(reviewHtml(artifact));
       return;
     }
     if (url.pathname === '/review.js' || url.pathname === '/review.css') {
@@ -119,11 +278,12 @@ function makeServer(firstDiscussion) {
 
 async function checkLayout(page, artifacts) {
   await page.goto(`${artifacts}/large`);
+  assert.equal(await page.locator('.review-error').count(), 0, `large artifact loads: ${await page.locator('body').textContent()}`);
   const tree = page.locator('.tree-scroll');
   const diff = page.locator('.diff-column');
   const sidebar = page.locator('.review-sidebar');
   const personas = sidebar.locator('.persona-menu');
-  const inspectorPanel = page.locator('.review-inspector');
+  assert.equal(await page.locator('.review-inspector').count(), 0, 'diff section has no permanent right rail');
   for (const width of [1440, 1024, 390]) {
     await page.setViewportSize({ width, height: 850 });
     if (width <= 1024) {
@@ -141,27 +301,193 @@ async function checkLayout(page, artifacts) {
     const diffTop = await diff.evaluate((element) => element.scrollTop);
     await tree.evaluate((element) => { element.scrollTop = 300; });
     assert.equal(await diff.evaluate((element) => element.scrollTop), diffTop);
-    if (width === 1440) {
-      assert.equal((await inspectorPanel.boundingBox()).width, 340);
-      assert(await inspectorPanel.evaluate((element) => element.scrollHeight > element.clientHeight), 'reviewer summaries scroll inside inspector');
-      await inspectorPanel.evaluate((element) => { element.scrollTop = 250; });
-      assert.equal(await diff.evaluate((element) => element.scrollTop), diffTop);
-    }
+    const diffWidth = (await diff.boundingBox()).width;
+    const workspace = width <= 1024 ? width : width - 256;
+    assert(diffWidth >= workspace - 2, `diff spans the workspace at ${width}px (${diffWidth} of ${workspace})`);
     assert(await page.locator('.diff-placeholder').count() > 0, 'off-screen diffs remain unmounted');
-    assert(await page.evaluate(() => [...document.querySelectorAll('.review-app, .tree-scroll, .diff-column, .review-inspector')].every((element) => element.scrollWidth <= element.clientWidth + 1)), `workspace fits viewport at ${width}px`);
+    assert(await page.evaluate(() => [...document.querySelectorAll('.review-app, .tree-scroll, .diff-column')].every((element) => element.scrollWidth <= element.clientWidth + 1)), `workspace fits viewport at ${width}px`);
     if (width <= 1024) {
       await page.getByRole('button', { name: 'Close changed files' }).click({ position: { x: width - 12, y: 10 } });
       await sidebar.waitFor({ state: 'hidden' });
     }
   }
-  const inspector = page.getByRole('button', { name: 'Findings inspector', exact: true });
-  if ((await inspector.getAttribute('aria-expanded')) === 'true') await inspector.click();
   await page.getByRole('button', { name: 'Open full file', exact: true }).first().click();
   const drawer = page.locator('.source-drawer');
   const bounds = await drawer.boundingBox();
   assert(bounds.x >= 0 && bounds.x + bounds.width <= 390, 'source drawer fits mobile viewport');
   await page.keyboard.press('Escape');
   await drawer.waitFor({ state: 'hidden' });
+}
+
+async function checkV2(page, artifacts) {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto(`${artifacts}/v2`);
+  await page.getByRole('heading', { name: v2Review.title, exact: true }).waitFor();
+  assert.equal(await page.evaluate(() => location.hash), '#overview', 'v2 review lands on overview');
+  assert.equal(await page.locator('.persona-menu').count(), 0, 'no persona menu without AI reviews');
+  assert.equal(await page.getByRole('button', { name: 'Findings inspector', exact: true }).count(), 0);
+  assert.equal(await page.locator('.review-inspector').count(), 0, 'no permanent right rail');
+
+  await page.getByRole('button', { name: /Open .* in Diff/ }).click();
+  await page.waitForFunction(() => location.hash.startsWith('#diff/'));
+  assert.equal(decodeDiffsPath(await page.evaluate(() => location.hash)), 'src/OrderService.java', 'recommended start jumps into diff');
+  await page.goBack();
+  await page.waitForFunction(() => location.hash === '#overview');
+  await page.getByRole('heading', { name: v2Review.title, exact: true }).waitFor();
+  await page.getByRole('button', { name: /capture\(\)/ }).click();
+  await page.waitForFunction(() => location.hash.startsWith('#diff/') && location.hash.endsWith(':3'));
+  assert.equal(decodeDiffsPath(await page.evaluate(() => location.hash)), 'src/OrderService.java', 'structural spike jumps into diff');
+  await page.goBack();
+  await page.waitForFunction(() => location.hash === '#overview');
+
+  await page.getByRole('button', { name: /Open .* in Diff/ }).click();
+  await page.waitForFunction(() => location.hash.startsWith('#diff/'));
+  const sidebar = page.locator('.review-sidebar');
+  assert.equal(await sidebar.evaluate((element) => element.offsetWidth), 256);
+  assert.equal((await page.locator('.review-header').boundingBox()).height, 56);
+  const diffWidth = (await page.locator('.diff-column').boundingBox()).width;
+  assert(diffWidth >= 1440 - 256 - 2, `wide diff beside 256px rail (${diffWidth})`);
+  await page.getByRole('button', { name: 'Split', exact: true }).click();
+  assert.equal(await page.getByRole('button', { name: 'Split', exact: true }).getAttribute('aria-pressed'), 'true');
+
+  const rows = page.locator('.risk-row');
+  await rows.first().waitFor();
+  assert.equal(await rows.count(), 5, 'noise files leave the risk list');
+  const firstRow = rows.first();
+  assert.equal(await firstRow.locator('.risk-pill').textContent(), 'H');
+  assert.equal(await firstRow.locator('.risk-line').count(), 2, 'risk rows are compact two-line rows');
+  assert.match(await firstRow.textContent(), /OrderService\.java/);
+  assert.match(await firstRow.textContent(), /\+\s*3\s*−\s*0/);
+  assert.deepEqual((await firstRow.locator('.reason-tag').allTextContents()).slice(0, 2), ['CC +7', 'API change']);
+  assert.match(await firstRow.getAttribute('title'), /Hotspot \(18 touches\)/, 'full risk reasons ride the hover tooltip');
+  assert.equal(await rows.nth(1).locator('.risk-pill').textContent(), 'M');
+  assert.equal(await page.locator('.risk-entry label.viewed input').count(), 5);
+
+  const railOrder = (await page.locator('.risk-row .file-name').allTextContents()).map((name) => name.trim());
+  assert.deepEqual(railOrder, ['OrderService.java', 'DiscountPolicy.java', 'OrderController.java', 'DiscountRule.java', 'LegacyDiscount.java'], 'rail risk switcher is risk-ordered');
+  const columnOrder = await page.locator('.diff-column .diff-card').evaluateAll((cards) => cards.map((card) => card.dataset.file));
+  assert.deepEqual(columnOrder.slice(0, railOrder.length).map((path) => path.split('/').at(-1)), railOrder, 'rail order matches diff column order');
+  assert.deepEqual(columnOrder.slice(0, railOrder.length), [
+    'src/OrderService.java',
+    'src/DiscountPolicy.java',
+    'src/OrderController.java',
+    'src/DiscountRule.java',
+    'src/LegacyDiscount.java',
+  ]);
+  assert.equal(columnOrder.at(-1), noisePath);
+
+  const previousHash = await page.evaluate(() => location.hash);
+  await page.locator('.risk-row[title^="src/DiscountPolicy.java"]').click();
+  await page.waitForFunction(() => decodeURIComponent(location.hash) === '#diff/src/DiscountPolicy.java');
+  assert.notEqual(await page.evaluate(() => location.hash), previousHash, 'switcher click updates the route hash');
+  await page.goBack();
+  await page.waitForFunction(() => location.hash.startsWith('#diff/src%2FOrderService.java'));
+  assert.equal(decodeDiffsPath(await page.evaluate(() => location.hash)), 'src/OrderService.java', 'Back returns to the previous selected file');
+
+  await page.getByRole('button', { name: 'Tree', exact: true }).click();
+  assert.equal(await page.locator('.risk-row').count(), 0);
+  assert.equal(await page.locator('.tree-scroll .file-row').count(), 5);
+  await page.getByRole('button', { name: 'Risk', exact: true }).click();
+  await rows.first().waitFor();
+
+  const fold = page.locator('.noise-fold');
+  assert.equal((await fold.locator('summary').textContent()).trim(), 'Noise (1)');
+  assert.equal(await fold.getAttribute('open'), null, 'noise fold collapsed by default');
+  const noiseCard = page.locator(`.diff-card[data-file="${noisePath}"]`);
+  assert.equal(await noiseCard.locator('.pierre-host').evaluate((element) => element.hidden), true, 'noise diff collapsed by default');
+  await fold.locator('summary').click();
+  assert.match(await page.locator('.noise-row').textContent(), /schema\.generated\.ts/);
+  assert.match(await page.locator('.noise-row .noise-kind').textContent(), /generated/);
+  await page.locator('.noise-row').click();
+  await page.waitForFunction((cardPath) => {
+    const card = document.querySelector(`.diff-card[data-file="${cardPath}"]`);
+    return card?.querySelector('button.collapse')?.getAttribute('aria-expanded') === 'true'
+      && !card.querySelector('.pierre-host')?.hidden;
+  }, noisePath);
+  assert.equal(await noiseCard.locator('.pierre-host').evaluate((element) => element.hidden), false, 'noise diff expands from the switcher');
+
+  const orderCard = page.locator('.diff-card[data-file="src/OrderService.java"]');
+  await orderCard.locator('.metric-annotation .metric-bar').first().waitFor({ timeout: 10000 });
+  const bars = orderCard.locator('.metric-annotation .metric-bar');
+  assert.equal(await bars.count(), 3, 'every modified function renders its own quiet metric bar');
+  const barTexts = await bars.allTextContents();
+  assert.match(barTexts[0], /capture ·/);
+  assert.match(barTexts[0], /CC 4→11 \(\+7\)/);
+  assert.match(barTexts[0], /Nesting 2→5/);
+  assert.match(barTexts[0], /\+24 lines/);
+  assert.match(barTexts[0], /API changed/);
+  assert.match(barTexts[0], /14 callers/);
+  assert.match(barTexts[0], /empty catch/);
+  assert.match(barTexts[1], /captureTwin ·/);
+  assert.match(barTexts[1], /CC 4→6 \(\+2\)/);
+  assert.match(barTexts[2], /settle/);
+  assert.equal(await orderCard.locator('.metric-annotation button').count(), 0, 'metric bars carry no triage actions');
+  const barStyle = await orderCard.locator('.metric-annotation .metric-bar').first().evaluate((element) => {
+    const style = getComputedStyle(element);
+    return { background: style.backgroundColor, border: style.borderTopWidth, borderColor: style.borderTopColor };
+  });
+  assert.equal(barStyle.background, 'rgb(240, 243, 230)');
+  assert.equal(barStyle.border, '1px');
+  assert.equal(barStyle.borderColor, 'rgb(201, 211, 189)');
+  const geometry = await orderCard.evaluate((card) => {
+    const host = card.querySelector('.pierre-host');
+    const rows = [...host.shadowRoot.querySelectorAll('[data-line]')];
+    const additionTop = (line) => rows.find((row) => row.dataset.line === String(line) && row.dataset.lineType === 'change-addition')?.getBoundingClientRect() ?? null;
+    const annotationTop = (selector) => card.querySelector(selector)?.getBoundingClientRect() ?? null;
+    return {
+      line39: additionTop(39)?.bottom ?? null,
+      line40: additionTop(40)?.bottom ?? null,
+      line41: additionTop(41)?.bottom ?? null,
+      signal: annotationTop('.signal-annotation .signal-card')?.top ?? null,
+      bars: [...card.querySelectorAll('.metric-annotation .metric-bar')].map((bar) => bar.getBoundingClientRect().top),
+    };
+  });
+  assert(Math.abs(geometry.bars[0] - geometry.line39) <= 2, `deep edit metric bar clamps to the first hunk addition line (${JSON.stringify(geometry)})`);
+  assert(geometry.bars[1] > geometry.bars[0] && geometry.bars[1] < geometry.line40, `second function sharing the clamp line keeps its own stacked bar (${JSON.stringify(geometry)})`);
+  assert(Math.abs(geometry.bars[2] - geometry.line40) <= 2, `in-hunk edit metric bar sits on the function start line (${JSON.stringify(geometry)})`);
+  assert(Math.abs(geometry.signal - geometry.line41) <= 2, `signal card anchors to its breach line (${JSON.stringify(geometry)})`);
+
+  const signalCards = orderCard.locator('.signal-annotation .signal-card');
+  assert.equal(await signalCards.count(), 1, 'signal cards render only on anchored breach lines');
+  assert.match(await signalCards.first().textContent(), /Cyclomatic complexity \+7 in capture/);
+  assert.match(await signalCards.first().locator('.leaf-badge').textContent(), /Signal/);
+  assert.equal(await orderCard.locator('.file-signal .signal-card').count(), 0, 'file-scoped breaches stay on header badges, not in the line stream');
+  const signalStyle = await signalCards.first().evaluate((element) => ({
+    background: getComputedStyle(element).backgroundColor,
+    border: getComputedStyle(element).borderTopWidth,
+  }));
+  assert.notEqual(signalStyle.background, barStyle.background);
+  assert.equal(signalStyle.border, '1px');
+
+  const header = orderCard.locator('.file-header');
+  assert.equal(await header.locator('.risk-pill').textContent(), 'H');
+  const headerText = await header.textContent();
+  assert.match(headerText, /Hotspot: 18 touches/);
+  assert.match(headerText, /Max fan-in: 14 callers/);
+  assert.match(headerText, /No test change/);
+
+  await signalCards.first().getByRole('button', { name: 'Flag', exact: true }).click();
+  assert.equal(await signalCards.first().getByRole('button', { name: 'Flag', exact: true }).getAttribute('aria-pressed'), 'true');
+  const v2Triage = JSON.parse(await page.evaluate((key) => localStorage.getItem(key), `matcha-review-triage:v1:${v2Review.id}`));
+  assert.equal(v2Triage.findingStatus['sig:complexity:src/OrderService.java:3'], 'flagged');
+  await signalCards.first().getByRole('button', { name: 'Flag', exact: true }).click();
+
+  const clicked = await orderCard.evaluate((card) => {
+    const host = card.querySelector('.pierre-host');
+    const token = [...host.shadowRoot.querySelectorAll('[data-line="39"] span')].find((span) => span.textContent.includes('discountPolicy'));
+    token?.dispatchEvent(new MouseEvent('click', { bubbles: true, ctrlKey: true }));
+    return Boolean(token);
+  });
+  assert(clicked, 'symbol token renders in the v2 diff');
+  await page.locator('.source-drawer').waitFor();
+  await page.keyboard.press('Escape');
+  await page.locator('.source-drawer').waitFor({ state: 'hidden' });
+  assert.equal(await page.locator('.finding-card').count(), 0, 'zero AI chrome when reviews are empty');
+  assert.equal(await page.locator('.persona-menu').count(), 0);
+}
+
+function decodeDiffsPath(hash) {
+  return decodeURIComponent(hash.slice('#diff/'.length).split(':')[0]);
 }
 
 async function checkOffline(page) {
@@ -219,7 +545,7 @@ async function checkOffline(page) {
       names.every((name) => name.scrollHeight <= Math.ceil(parseFloat(getComputedStyle(name).lineHeight))),
     ), 'common reviewer names fit on one line');
     assert.equal(apiRequests.filter((request) => request.pathname === '/api/review/backends').length, 0);
-    const fileRow = page.locator('.file-row[title="src/DiscountPolicy.java"]');
+    const fileRow = page.locator('.file-row[title^="src/DiscountPolicy.java"]');
     assert.match(await fileRow.textContent(), /\+8\s*−2/);
     const fileSearch = page.getByRole('searchbox', { name: 'Search changed files' });
     await fileSearch.fill('DiscountPolicy');
@@ -307,8 +633,10 @@ async function checkOffline(page) {
     await viewed.check();
     assert.equal(await viewed.isChecked(), true);
     assert.equal(await page.getByRole('progressbar', { name: 'Files viewed' }).getAttribute('value'), '1');
-    const flag = page.locator('.findings-rail').getByRole('button', { name: 'Flag', exact: true }).first();
+    const firstInlineCard = page.locator('.finding-annotation .finding-card').first();
+    const flag = firstInlineCard.getByRole('button', { name: 'Flag', exact: true });
     await flag.click();
+    await firstInlineCard.locator('button[aria-pressed="true"]').first().waitFor();
     const stored = await page.evaluate((key) => localStorage.getItem(key), `matcha-review-triage:v1:${review.id}`);
     assert(stored, 'triage persisted to localStorage');
     const triage = JSON.parse(stored);
@@ -347,15 +675,6 @@ async function checkOffline(page) {
     assert.equal(await drawer.count(), 0);
 
     await page.getByRole('button', { name: /All/ }).click();
-    const inspector = page.locator('.findings-rail');
-    const buckets = inspector.locator('.lifecycle-bucket');
-    assert.equal(await buckets.count(), 4);
-    const labels = await buckets.locator('summary').allTextContents();
-    assert.deepEqual(labels.map((value) => value.trim().replace(/\s*\d+$/, '')), ['In Progress', 'Not Started', 'Resolved', 'Dismissed']);
-    assert.equal(await inspector.locator('.triage-progress span').count(), 4);
-    assert.equal(await inspector.locator('.lifecycle-bucket.resolved').getAttribute('open'), null);
-    assert.equal(await inspector.locator('.lifecycle-bucket.dismissed').getAttribute('open'), null);
-    await inspector.locator('.lifecycle-bucket.in_progress').getByRole('button', { name: 'Flag', exact: true }).click();
     const threadFinding = inlineDiff.locator('.finding-annotation .finding-card').first();
     await threadFinding.getByRole('button', { name: 'Discuss', exact: true }).click();
     const thread = threadFinding.locator('.finding-thread');
@@ -382,7 +701,7 @@ async function checkOffline(page) {
     assert.equal(discussion.model, 'codex-smoke');
     assert.deepEqual(discussion.messages, [{ role: 'user', text: 'How should I address this finding?' }]);
     assert.equal(discussion.anchor.file, 'src/OrderService.java');
-    assert.match(await inspector.locator('.lifecycle-bucket.in_progress .finding-row').textContent(), /Order ownership is not checked/);
+    assert.match(await threadFinding.textContent(), /Order ownership is not checked/);
     const companion = page.locator('.diff-card .finding-card').filter({ hasText: 'Include order identifier in validation error' });
     await companion.getByRole('button', { name: 'Discuss', exact: true }).click();
     await companion.locator('.thread-composer').waitFor();
@@ -397,26 +716,21 @@ async function checkOffline(page) {
     await threadFinding.getByRole('button', { name: 'Resolve', exact: true }).click();
     await summary.waitFor();
     assert.match(await summary.textContent(), /Resolved.*2 msgs/);
-    assert.equal(await inspector.locator('.lifecycle-bucket.resolved').getAttribute('open'), null);
-    assert.match(await inspector.locator('.lifecycle-bucket.resolved summary').textContent(), /Resolved\s*1/);
     await companion.getByRole('button', { name: 'Expand', exact: true }).click();
     await companion.getByRole('button', { name: 'Dismiss', exact: true }).click();
     await companion.waitFor({ state: 'hidden' });
-    const dismissed = inspector.locator('.lifecycle-bucket.dismissed');
-    assert.match(await dismissed.locator('summary').textContent(), /Dismissed\s*1/);
-    await dismissed.locator('summary').click();
-    await companion.waitFor({ state: 'visible' });
     await page.getByRole('heading', { name: review.title }).click();
     await page.keyboard.press('0');
     assert.equal(await page.locator('.finding-card').count(), 0);
 
     await checkLayout(page, artifacts);
+    await checkV2(page, artifacts);
     const apiRequestCount = apiRequests.length;
     await checkOffline(page);
     assert.equal(apiRequests.length, apiRequestCount, 'file artifact makes no live review calls');
     assert.deepEqual(errors, []);
     assert.deepEqual(consoleErrors, []);
-    console.log('PASS review browser smoke: responsive Uji layout, lazy diffs, file filtering, triage lifecycle, agent discussion, LSP navigation and source drawer');
+    console.log('PASS review browser smoke: wide 2-column diff, 2-line risk switcher, noise fold, inline metric bars with hunk clamping, signal cards, responsive Uji layout, lazy diffs, triage lifecycle, agent discussion, LSP navigation and source drawer');
   } finally {
     finishDiscussion();
     await browser.close();

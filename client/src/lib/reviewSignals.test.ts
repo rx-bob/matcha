@@ -1,12 +1,19 @@
 import { describe, expect, it } from "vitest"
 import {
+  compactReasonTags,
   diffFilePath,
   fileSignalsMap,
   filterBySignalCategory,
   formatFunctionMetricChips,
   formatRiskTooltip,
+  formatSignalMarkdown,
+  functionMetricAnchor,
+  functionMetricBars,
+  orderFilesForMode,
+  orderReviewFileDiffs,
   partitionNoiseFiles,
   recommendedStartFile,
+  signalItemsForPath,
   sortFilesByRisk,
   topStructuralSpikes,
 } from "./reviewSignals.ts"
@@ -245,5 +252,137 @@ describe("reviewSignals", () => {
       signatureOrDefChanged: true,
     })).toEqual(["CC 4→11 (+7)", "Nesting 2→5", "+24 lines", "API changed", "14 callers", "empty catch"])
     expect(formatFunctionMetricChips(fn("quiet", 1))).toEqual(["CC 4→4"])
+    expect(formatFunctionMetricChips(fn("shrunk", 1, { lineCountDelta: -6 }))).toEqual(["CC 4→4", "−6 lines"])
+  })
+
+  it("orders diff files by risk or by tree path", () => {
+    const payload = signals([
+      fileSignals("src/z.ts", { riskTier: "medium", riskScore: 40 }),
+      fileSignals("src/a.ts", { riskTier: "low", riskScore: 5 }),
+      fileSignals("docs/lock.json", { riskTier: "noise", riskScore: 0, noiseKind: "lockfile" }),
+    ])
+    const files = [summary("src/a.ts"), summary("docs/lock.json"), summary("src/z.ts")]
+    expect(orderFilesForMode(files, fileSignalsMap(payload), "risk").map(diffFilePath)).toEqual([
+      "src/z.ts",
+      "src/a.ts",
+      "docs/lock.json",
+    ])
+    expect(orderFilesForMode(files, fileSignalsMap(payload), "tree").map(diffFilePath)).toEqual([
+      "docs/lock.json",
+      "src/a.ts",
+      "src/z.ts",
+    ])
+  })
+
+  it("orders rail switcher and diff column identically for reverse-ordered input", () => {
+    const payload = signals([
+      fileSignals("src/low.ts", { riskTier: "low", riskScore: 2 }),
+      fileSignals("src/high.ts", { riskTier: "high", riskScore: 92 }),
+      fileSignals("src/medium.ts", { riskTier: "medium", riskScore: 44 }),
+      fileSignals("pnpm-lock.yaml", { riskTier: "noise", riskScore: 0, noiseKind: "lockfile" }),
+    ])
+    const map = fileSignalsMap(payload)
+    const reversed = [summary("pnpm-lock.yaml"), summary("src/low.ts"), summary("src/medium.ts"), summary("src/high.ts")]
+    const rail = orderFilesForMode(reversed, map, "risk").map(diffFilePath)
+    const column = orderReviewFileDiffs(
+      reversed.map((file) => ({ path: diffFilePath(file), summary: file, patch: "", parsed: undefined })),
+      map,
+      "risk",
+    ).map((file) => file.path)
+    expect(rail).toEqual(["src/high.ts", "src/medium.ts", "src/low.ts", "pnpm-lock.yaml"])
+    expect(column).toEqual(rail)
+    expect(orderFilesForMode(reversed, map, "tree").map(diffFilePath)).toEqual([
+      "pnpm-lock.yaml",
+      "src/high.ts",
+      "src/low.ts",
+      "src/medium.ts",
+    ])
+  })
+
+  it("compacts risk reasons into short switcher tags", () => {
+    expect(compactReasonTags(["CC +7", "Hotspot (18 touches)"])).toEqual(["CC +7", "Hotspot"])
+    expect(compactReasonTags(["Public API changed", "No test change", "Escape hatch (2)"], 3)).toEqual([
+      "API change",
+      "No test",
+      "Escape hatch",
+    ])
+    expect(compactReasonTags(["Missing co-change (src/x.ts)"])).toEqual(["Missing co-change"])
+    expect(compactReasonTags(["CC +7"], 0)).toEqual([])
+  })
+
+  it("anchors function metric bars at startLine or clamps them to the first overlapping hunk", () => {
+    const hunks = [{ additionStart: 39, additionCount: 5, firstAdditionLine: 41 }]
+    expect(functionMetricAnchor(fn("capture", 40, { endLine: 48 }), hunks)).toEqual({ line: 40, clamped: false })
+    expect(functionMetricAnchor(fn("capture", 3, { endLine: 48 }), hunks)).toEqual({ line: 41, clamped: true })
+    expect(functionMetricAnchor(fn("capture", 3, { endLine: 44 }), [{ additionStart: 39, additionCount: 5 }])).toEqual({
+      line: 39,
+      clamped: true,
+    })
+    expect(functionMetricAnchor(fn("capture", 3, { endLine: 20 }), hunks)).toBeNull()
+    expect(functionMetricAnchor(fn("capture", 40, { endLine: 48 }), [{ additionStart: 39, additionCount: 0 }])).toBeNull()
+  })
+
+  it("builds quiet metric bars for every modified function, stacking shared anchor lines", () => {
+    const deep = fn("capture", 3, {
+      endLine: 60,
+      cyclomaticAfter: 11,
+      cyclomaticDelta: 7,
+      maxNestingAfter: 5,
+      maxNestingDelta: 3,
+      lineCountDelta: 24,
+      signatureChanged: true,
+      emptyCatchAdded: 1,
+    })
+    const twin = fn("captureTwin", 3, { endLine: 60, cyclomaticAfter: 6, cyclomaticDelta: 2 })
+    const shallow = fn("settle", 40, { endLine: 44 })
+    const fanIn = [{
+      symbolName: "Order#capture",
+      file: "src/a.ts",
+      line: 12,
+      callerFiles: 14,
+      totalRefs: 31,
+      signatureOrDefChanged: true,
+    }]
+    const bars = functionMetricBars(
+      [deep, twin, shallow],
+      [{ additionStart: 39, additionCount: 6, firstAdditionLine: 40 }],
+      fanIn,
+    )
+    expect(bars).toEqual([
+      {
+        line: 40,
+        label: "capture",
+        chips: ["CC 4→11 (+7)", "Nesting 2→5", "+24 lines", "API changed", "14 callers", "empty catch"],
+        clamped: true,
+      },
+      {
+        line: 40,
+        label: "captureTwin",
+        chips: ["CC 4→6 (+2)", "14 callers"],
+        clamped: true,
+      },
+      {
+        line: 40,
+        label: "settle",
+        chips: ["CC 4→4"],
+        clamped: false,
+      },
+    ])
+    expect(functionMetricBars([deep, { ...deep }], [{ additionStart: 39, additionCount: 6 }], fanIn)).toHaveLength(1)
+    expect(functionMetricBars([], [])).toEqual([])
+  })
+
+  it("groups signals per file and renders signal markdown", () => {
+    const items = [item("sig:1", "complexity", "src/a.ts"), item("sig:2", "hotspot", "src/b.ts")]
+    expect(signalItemsForPath(items, "src/a.ts").map((entry) => entry.id)).toEqual(["sig:1"])
+    expect(signalItemsForPath(items, "src/c.ts")).toEqual([])
+    const markdown = formatSignalMarkdown({
+      ...items[0],
+      anchor: { file: "src/a.ts", side: "new", startLine: 39, endLine: 41 },
+      reason: "Complexity grew from 4 to 11.",
+    })
+    expect(markdown).toContain("**WARNING: sig:1**")
+    expect(markdown).toContain("`src/a.ts:39-41`")
+    expect(markdown).toContain("Signal: complexity")
   })
 })

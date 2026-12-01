@@ -187,18 +187,30 @@
     return range.toString().length + 1;
   }
 
+  function aborted(reason: unknown): boolean {
+    return (reason as DOMException)?.name === "AbortError";
+  }
+
   async function inspectToken(line: number, col: number) {
     if (!api.navAvailable || !current) return;
     const seq = ++navSeq;
     navController?.abort();
     navController = new AbortController();
-    const result = await api.fetchHover(
-      current.path,
-      line,
-      col,
-      current.side,
-      navController.signal,
-    );
+    let result: Awaited<ReturnType<typeof api.fetchHover>>;
+    try {
+      result = await api.fetchHover(
+        current.path,
+        line,
+        col,
+        current.side,
+        navController.signal,
+      );
+    } catch (reason) {
+      if (aborted(reason)) return;
+      navState = "unavailable";
+      navMessage = reason instanceof Error ? reason.message : "Hover request failed";
+      return;
+    }
     if (seq !== navSeq) return;
     navState = result.state;
     navMessage = result.message ?? "";
@@ -283,21 +295,39 @@
     const seq = ++navSeq;
     navController?.abort();
     navController = new AbortController();
-    const result = await api.fetchDefinition(
-      filePath,
-      line,
-      col,
-      side,
-      navController.signal,
-    );
-    if (seq !== navSeq) return;
-    navState = result.state;
-    navMessage = result.message ?? "";
-    const resolvedTargets = result.locations ?? [];
-    if (result.external) {
-      let markdown = result.markdown ?? "";
-      let name = result.symbolName ?? "External symbol";
-      if (!markdown) {
+    try {
+      const result = await api.fetchDefinition(
+        filePath,
+        line,
+        col,
+        side,
+        navController.signal,
+      );
+      if (seq !== navSeq) return;
+      navState = result.state;
+      navMessage = result.message ?? "";
+      const resolvedTargets = result.locations ?? [];
+      if (result.external) {
+        let markdown = result.markdown ?? "";
+        let name = result.symbolName ?? "External symbol";
+        if (!markdown) {
+          const hoverResult = await api.fetchHover(
+            filePath,
+            line,
+            col,
+            side,
+            navController.signal,
+          );
+          if (seq !== navSeq) return;
+          markdown = hoverResult.markdown ?? "";
+          name = hoverResult.symbolName ?? name;
+        }
+        targets = [];
+        hover = "";
+        externalSymbol = { name, markdown };
+        return;
+      }
+      if (resolvedTargets.length === 0 && result.state === "ready") {
         const hoverResult = await api.fetchHover(
           filePath,
           line,
@@ -306,48 +336,37 @@
           navController.signal,
         );
         if (seq !== navSeq) return;
-        markdown = hoverResult.markdown ?? "";
-        name = hoverResult.symbolName ?? name;
+        if (hoverResult.external) {
+          targets = [];
+          hover = "";
+          externalSymbol = {
+            name: hoverResult.symbolName ?? "External symbol",
+            markdown: hoverResult.markdown ?? "",
+          };
+          return;
+        }
+        if (hoverResult.found && hoverResult.markdown) {
+          hover = hoverResult.markdown;
+        }
       }
+      targets = resolvedTargets;
+      if (targets.length === 1) {
+        const single = targets[0];
+        if (!single.external && single.path) {
+          await openEntry(locationEntry(single, side, "Definition"));
+        } else {
+          targets = [];
+          externalSymbol = {
+            name: single.preview ?? "External symbol",
+            markdown: "",
+          };
+        }
+      }
+    } catch (reason) {
+      if (aborted(reason)) return;
       targets = [];
-      hover = "";
-      externalSymbol = { name, markdown };
-      return;
-    }
-    if (resolvedTargets.length === 0 && result.state === "ready") {
-      const hoverResult = await api.fetchHover(
-        filePath,
-        line,
-        col,
-        side,
-        navController.signal,
-      );
-      if (seq !== navSeq) return;
-      if (hoverResult.external) {
-        targets = [];
-        hover = "";
-        externalSymbol = {
-          name: hoverResult.symbolName ?? "External symbol",
-          markdown: hoverResult.markdown ?? "",
-        };
-        return;
-      }
-      if (hoverResult.found && hoverResult.markdown) {
-        hover = hoverResult.markdown;
-      }
-    }
-    targets = resolvedTargets;
-    if (targets.length === 1) {
-      const single = targets[0];
-      if (!single.external && single.path) {
-        await openEntry(locationEntry(single, side, "Definition"));
-      } else {
-        targets = [];
-        externalSymbol = {
-          name: single.preview ?? "External symbol",
-          markdown: "",
-        };
-      }
+      navState = "unavailable";
+      navMessage = reason instanceof Error ? reason.message : "Definition request failed";
     }
   }
 
@@ -366,19 +385,8 @@
     const seq = ++navSeq;
     navController?.abort();
     navController = new AbortController();
-    const result = await api.fetchReferences(
-      current.path,
-      current.line,
-      current.col,
-      current.side,
-      navController.signal,
-    );
-    if (seq !== navSeq) return;
-    navState = result.state;
-    navMessage = result.message ?? "";
-    references = result.locations ?? [];
-    if (result.external && references.length === 0) {
-      const hoverResult = await api.fetchHover(
+    try {
+      const result = await api.fetchReferences(
         current.path,
         current.line,
         current.col,
@@ -386,10 +394,28 @@
         navController.signal,
       );
       if (seq !== navSeq) return;
-      externalSymbol = {
-        name: hoverResult.symbolName ?? result.symbolName ?? "External symbol",
-        markdown: hoverResult.markdown ?? "",
-      };
+      navState = result.state;
+      navMessage = result.message ?? "";
+      references = result.locations ?? [];
+      if (result.external && references.length === 0) {
+        const hoverResult = await api.fetchHover(
+          current.path,
+          current.line,
+          current.col,
+          current.side,
+          navController.signal,
+        );
+        if (seq !== navSeq) return;
+        externalSymbol = {
+          name: hoverResult.symbolName ?? result.symbolName ?? "External symbol",
+          markdown: hoverResult.markdown ?? "",
+        };
+      }
+    } catch (reason) {
+      if (aborted(reason)) return;
+      references = [];
+      navState = "unavailable";
+      navMessage = reason instanceof Error ? reason.message : "References request failed";
     }
   }
 
