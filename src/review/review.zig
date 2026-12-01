@@ -14,6 +14,11 @@ const render_html = @import("../render/render_html.zig");
 const serve = @import("../serve/serve.zig");
 const serve_routes = @import("../serve/serve_routes.zig");
 const serve_options = @import("../serve/serve_options.zig");
+const nav_index = @import("../nav/nav_index.zig");
+const nav_slice = @import("../nav/nav_slice.zig");
+const nav_store = @import("../nav/nav_store.zig");
+const scip_compile = @import("../nav/scip_compile.zig");
+const scip_proto = @import("../nav/scip_proto.zig");
 
 pub const ExitCode = serve_options.ExitCode;
 pub const git_program = "git";
@@ -24,6 +29,7 @@ pub const ReviewServices = struct {
     gh_program: []const u8 = "gh",
     cwd: ?[]const u8 = null,
     cache_root: ?[]const u8 = null,
+    nav_cache_root: ?[]const u8 = null,
 };
 
 pub fn run(
@@ -190,7 +196,19 @@ fn runReview(
             else => return err,
         }
     }
-    try render_html.writeReviewHtml(io, output, document.title, serialized);
+    var nav_payload = try prepareEmbeddedNavAlloc(
+        allocator,
+        io,
+        options,
+        source,
+        repo_range.?.diff.files,
+        stderr,
+        environment,
+        services,
+    );
+    defer if (nav_payload) |*payload| payload.deinit(allocator);
+    const nav_b64: ?[]const u8 = if (nav_payload) |payload| payload.payload_b64 else null;
+    try render_html.writeReviewHtml(io, output, document.title, serialized, nav_b64);
     if (options.json) {
         try writeJsonSummary(allocator, stdout, output, review_run.reviews);
     } else if (options.quiet) {
@@ -429,8 +447,180 @@ pub fn writeHelp(writer: *std.Io.Writer) !void {
             "  --model <name>            Default model\n" ++
             "  --reasoning <level>       Default reasoning effort\n" ++
             "  --timeout <seconds>       Per-persona timeout (default 300)\n" ++
+            "  --scip <path>             SCIP index file for head commit\n" ++
+            "  --base-scip <path>        SCIP index file for base commit\n" ++
+            "  --no-index                Disable SCIP navigation indexing\n" ++
             "  --serve                   Serve artifact directory after review\n" ++
             "  --open                    Serve artifact and open browser\n" ++
             "  --quiet | --json          Select concise output format\n",
     );
+}
+
+fn prepareEmbeddedNavAlloc(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    options: options_mod.ReviewOptions,
+    source: schema.ReviewSource,
+    diff_files: []const git.DiffFileSummary,
+    stderr: *std.Io.Writer,
+    environment: *const std.process.Environ.Map,
+    services: ReviewServices,
+) !?nav_slice.EmbeddedPayload {
+    if (options.no_index) return null;
+    if (options.scip_path == null and options.base_scip_path == null) return null;
+
+    const nav_cache_root: ?[]u8 = resolveNavCacheRootAlloc(allocator, environment, services) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => blk: {
+            try stderr.print("matcha review: warning: unable to resolve SCIP cache directory: {s}\n", .{@errorName(err)});
+            break :blk null;
+        },
+    };
+    defer if (nav_cache_root) |path| allocator.free(path);
+
+    var head_snapshot = if (options.scip_path) |scip_path|
+        try compileAndCacheScipAlloc(
+            allocator,
+            io,
+            scip_path,
+            source.checkoutRoot,
+            source.headSha,
+            nav_cache_root,
+            "head",
+            stderr,
+        )
+    else
+        null;
+    defer if (head_snapshot) |*snap| snap.deinit(allocator);
+
+    var base_snapshot = if (options.base_scip_path) |scip_path|
+        try compileAndCacheScipAlloc(
+            allocator,
+            io,
+            scip_path,
+            source.checkoutRoot,
+            source.baseSha,
+            nav_cache_root,
+            "base",
+            stderr,
+        )
+    else
+        null;
+    defer if (base_snapshot) |*snap| snap.deinit(allocator);
+
+    if (head_snapshot == null and base_snapshot == null) return null;
+
+    const slice_diff_files = try allocator.alloc(nav_slice.DiffFile, diff_files.len);
+    defer allocator.free(slice_diff_files);
+    for (diff_files, 0..) |df, idx| {
+        slice_diff_files[idx] = .{
+            .old_path = df.oldPath,
+            .new_path = df.newPath,
+        };
+    }
+
+    const head_ptr: ?*const nav_index.Snapshot = if (head_snapshot) |*snap| snap else null;
+    const base_ptr: ?*const nav_index.Snapshot = if (base_snapshot) |*snap| snap else null;
+    const head_sha: ?[]const u8 = if (head_ptr != null) source.headSha else null;
+    const base_sha: ?[]const u8 = if (base_ptr != null) source.baseSha else null;
+    const payload = nav_slice.buildEmbeddedPayloadAlloc(
+        allocator,
+        io,
+        source.checkoutRoot,
+        base_sha,
+        head_sha,
+        slice_diff_files,
+        base_ptr,
+        head_ptr,
+        nav_slice.default_budget_bytes,
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            try stderr.print("matcha review: warning: failed to slice SCIP navigation payload: {s}\n", .{@errorName(err)});
+            return null;
+        },
+    };
+    return payload;
+}
+
+fn resolveNavCacheRootAlloc(
+    allocator: std.mem.Allocator,
+    environment: *const std.process.Environ.Map,
+    services: ReviewServices,
+) ![]u8 {
+    if (services.nav_cache_root) |custom| return allocator.dupe(u8, custom);
+    if (services.cache_root) |base| return std.fs.path.join(allocator, &.{ base, "scip" });
+    if (environment.get("XDG_CACHE_HOME")) |xdg| {
+        if (xdg.len > 0 and std.fs.path.isAbsolute(xdg) and std.mem.indexOfScalar(u8, xdg, 0) == null) {
+            return nav_store.cacheRootFromValuesAlloc(allocator, xdg, environment.get("HOME"));
+        }
+    }
+    return nav_store.cacheRootAlloc(allocator);
+}
+
+fn compileAndCacheScipAlloc(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    scip_path: []const u8,
+    repo_root: []const u8,
+    sha: []const u8,
+    nav_cache_root: ?[]const u8,
+    side_label: []const u8,
+    stderr: *std.Io.Writer,
+) !?nav_index.Snapshot {
+    std.debug.assert(side_label.len > 0);
+    if (scip_path.len == 0) {
+        try stderr.print("matcha review: warning: empty {s} SCIP path\n", .{side_label});
+        return null;
+    }
+    const scip_bytes = std.Io.Dir.cwd().readFileAlloc(
+        io,
+        scip_path,
+        allocator,
+        .limited(scip_proto.max_input_bytes + 1),
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            try stderr.print(
+                "matcha review: warning: failed to read {s} SCIP file '{s}': {s}\n",
+                .{ side_label, scip_path, @errorName(err) },
+            );
+            return null;
+        },
+    };
+    defer allocator.free(scip_bytes);
+
+    if (scip_bytes.len > scip_proto.max_input_bytes) {
+        try stderr.print(
+            "matcha review: warning: {s} SCIP file '{s}' exceeds max size\n",
+            .{ side_label, scip_path },
+        );
+        return null;
+    }
+
+    var snapshot = scip_compile.compileScipAlloc(allocator, scip_bytes) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            try stderr.print(
+                "matcha review: warning: failed to compile {s} SCIP file '{s}': {s}\n",
+                .{ side_label, scip_path, @errorName(err) },
+            );
+            return null;
+        },
+    };
+    errdefer snapshot.deinit(allocator);
+
+    if (nav_cache_root) |cache_root| {
+        nav_store.writeSnapshotCache(allocator, io, cache_root, repo_root, sha, &snapshot) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                try stderr.print(
+                    "matcha review: warning: failed to cache {s} SCIP snapshot for {s}: {s}\n",
+                    .{ side_label, sha, @errorName(err) },
+                );
+            },
+        };
+    }
+
+    return snapshot;
 }

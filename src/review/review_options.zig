@@ -13,6 +13,9 @@ pub const ReviewOptions = struct {
     reasoning_effort: ?[]const u8 = null,
     timeout_seconds: u64 = 300,
     timeout_explicit: bool = false,
+    scip_path: ?[]const u8 = null,
+    base_scip_path: ?[]const u8 = null,
+    no_index: bool = false,
     serve: bool = false,
     open: bool = false,
     quiet: bool = false,
@@ -28,6 +31,7 @@ pub const ParseError = error{
     InvalidTimeout,
     InvalidReasoningEffort,
     ConflictingOutputModes,
+    ConflictingIndexOptions,
     DuplicateOption,
     InvalidPersonaId,
 } || std.mem.Allocator.Error;
@@ -47,6 +51,9 @@ pub fn parse(allocator: std.mem.Allocator, args: []const []const u8) ParseResult
     var model_seen = false;
     var effort_seen = false;
     var timeout_seen = false;
+    var scip_seen = false;
+    var base_scip_seen = false;
+    var no_index_seen = false;
     var target_seen = false;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -61,6 +68,18 @@ pub fn parse(allocator: std.mem.Allocator, args: []const []const u8) ParseResult
             result.quiet = true;
         } else if (std.mem.eql(u8, arg, "--json")) {
             result.json = true;
+        } else if (std.mem.eql(u8, arg, "--no-index")) {
+            if (no_index_seen) return .{ .err = error.DuplicateOption };
+            no_index_seen = true;
+            result.no_index = true;
+        } else if (hasValue(arg, "--scip")) {
+            if (scip_seen) return .{ .err = error.DuplicateOption };
+            scip_seen = true;
+            result.scip_path = optionValue(allocator, args, &i, arg, "--scip", "--scip") catch |err| return .{ .err = err };
+        } else if (hasValue(arg, "--base-scip")) {
+            if (base_scip_seen) return .{ .err = error.DuplicateOption };
+            base_scip_seen = true;
+            result.base_scip_path = optionValue(allocator, args, &i, arg, "--base-scip", "--base-scip") catch |err| return .{ .err = err };
         } else if (hasValue(arg, "-o") or hasValue(arg, "--output")) {
             if (output_seen) return .{ .err = error.DuplicateOption };
             output_seen = true;
@@ -104,6 +123,9 @@ pub fn parse(allocator: std.mem.Allocator, args: []const []const u8) ParseResult
     }
     if (!target_seen) return .{ .err = error.MissingTarget };
     if (result.quiet and result.json) return .{ .err = error.ConflictingOutputModes };
+    if (result.no_index and (result.scip_path != null or result.base_scip_path != null)) {
+        return .{ .err = error.ConflictingIndexOptions };
+    }
     success = true;
     return .{ .ok = .{ .review = result } };
 }
