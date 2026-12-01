@@ -4,6 +4,8 @@
   import { ArrowLeft, ArrowRight, ChevronRight, Maximize2, Minimize2, X } from "@lucide/svelte";
   import { renderReviewMarkdown } from "../../lib/reviewMarkdown.ts";
   import type {
+    NavSide,
+    NavState,
     NavigationEntry,
     NavigationLocation,
     NavigationHistory,
@@ -29,9 +31,13 @@
     file: string,
     line: number,
     col: number,
-    kind: "new" | "old",
-    token?: string,
+    side: NavSide,
   ) => void = () => {};
+
+  interface ExternalSymbolCard {
+    name: string;
+    markdown: string;
+  }
 
   let history: NavigationHistory = createNavigationHistory();
   let width = 520;
@@ -40,31 +46,35 @@
   let file: ReviewFileResponse | null = null;
   let loading = false;
   let error = "";
-  let lspState = api.online ? "idle" : "unavailable";
-  let lspMessage = "";
+  let navState: NavState = api.navAvailable ? "idle" : "unavailable";
+  let navMessage = "";
   let targets: NavigationLocation[] = [];
   let references: NavigationLocation[] = [];
   let hover = "";
+  let externalSymbol: ExternalSymbolCard | null = null;
   let codeHost: HTMLElement;
   let code: InstanceType<typeof PierreFile> | undefined;
-  let statusTimer: ReturnType<typeof setTimeout> | undefined;
   let requestController: AbortController | undefined;
-  let lspController: AbortController | undefined;
+  let navController: AbortController | undefined;
   let resizeStart: { x: number; width: number } | null = null;
   let lastLoadedKey = "";
+  let navSeq = 0;
+
   $: current = navigationCurrent(history);
   $: hoverHtml = renderReviewMarkdown(hover);
+  $: externalHoverHtml = externalSymbol?.markdown ? renderReviewMarkdown(externalSymbol.markdown) : "";
   $: maxWidth = Math.round(viewportWidth * 0.88);
   $: minWidth = Math.min(360, maxWidth);
   $: drawerWidth = Math.min(expanded ? 1100 : width, maxWidth);
 
   function locationEntry(
     location: NavigationLocation,
+    side: NavSide,
     label?: string,
   ): NavigationEntry {
     return {
       path: location.path ?? location.preview ?? "External source",
-      token: location.token,
+      side,
       line: location.startLine,
       col: location.startCol ?? 1,
       label: label ?? location.path ?? "Definition",
@@ -73,9 +83,23 @@
     };
   }
 
+  async function refreshStatus(side?: NavSide, path?: string) {
+    if (!api.navAvailable) {
+      navState = "unavailable";
+      return;
+    }
+    try {
+      const result = await api.fetchStatus(side, path);
+      navState = result.nav?.state ?? result.lsp.state;
+      navMessage = result.nav?.message ?? result.lsp.message ?? "";
+    } catch {
+      navState = "unavailable";
+    }
+  }
+
   async function loadCurrent(force = false) {
     if (!current || !open) return;
-    const key = `${current.token ?? current.path}:${current.line}:${current.endLine ?? current.line}`;
+    const key = `${current.side}:${current.path}:${current.line}:${current.endLine ?? current.line}`;
     if (!force && key === lastLoadedKey) return;
     lastLoadedKey = key;
     requestController?.abort();
@@ -85,7 +109,7 @@
     try {
       file = await api.fetchFile(
         current.path,
-        current.token,
+        current.side,
         requestController.signal,
       );
       if (code) {
@@ -94,11 +118,12 @@
       }
       requestAnimationFrame(() => renderCode());
     } catch (reason) {
-      if ((reason as DOMException)?.name !== "AbortError")
+      if ((reason as DOMException)?.name !== "AbortError") {
         error =
           reason instanceof Error
             ? reason.message
             : "Unable to load source file";
+      }
       file = null;
     } finally {
       loading = false;
@@ -125,7 +150,7 @@
       onPostRender: () => requestAnimationFrame(() => scrollToTarget()),
       onTokenEnter: (token, event) => {
         if (!inspectMode && !event.metaKey && !event.ctrlKey) return;
-        void inspectToken(token.lineNumber, tokenColumn(token), current?.token);
+        void inspectToken(token.lineNumber, tokenColumn(token));
       },
       onTokenClick: (token, event) => {
         if (!inspectMode && !event.metaKey && !event.ctrlKey) return;
@@ -134,8 +159,7 @@
           file?.path ?? current?.path ?? "",
           token.lineNumber,
           tokenColumn(token),
-          "new",
-          current?.token,
+          current?.side ?? "head",
         );
       },
     });
@@ -163,19 +187,30 @@
     return range.toString().length + 1;
   }
 
-  async function inspectToken(line: number, col: number, token?: string) {
-    if (!api.online || !current) return;
-    lspController?.abort();
-    lspController = new AbortController();
+  async function inspectToken(line: number, col: number) {
+    if (!api.navAvailable || !current) return;
+    const seq = ++navSeq;
+    navController?.abort();
+    navController = new AbortController();
     const result = await api.fetchHover(
-      token ? null : current.path,
+      current.path,
       line,
       col,
-      lspController.signal,
-      token,
+      current.side,
+      navController.signal,
     );
-    lspState = result.state;
-    lspMessage = result.message ?? "";
+    if (seq !== navSeq) return;
+    navState = result.state;
+    navMessage = result.message ?? "";
+    if (result.external) {
+      externalSymbol = {
+        name: result.symbolName ?? "External symbol",
+        markdown: result.markdown ?? result.message ?? "",
+      };
+      hover = "";
+      return;
+    }
+    externalSymbol = null;
     hover = result.markdown ?? result.message ?? "No hover information.";
   }
 
@@ -184,8 +219,11 @@
     targets = [];
     references = [];
     hover = "";
+    externalSymbol = null;
+    navMessage = "";
     await tick();
     await loadCurrent(true);
+    void refreshStatus(entry.side, entry.path);
   }
 
   export function openLocation(location: {
@@ -193,10 +231,12 @@
     startLine: number;
     endLine: number;
     label: string;
+    side?: NavSide;
   }) {
     open = true;
     void openEntry({
       path: location.file,
+      side: location.side ?? "head",
       line: location.startLine,
       col: 1,
       startLine: location.startLine,
@@ -209,104 +249,176 @@
     filePath: string,
     line: number,
     col: number,
-    kind: "new" | "old" = "new",
-    token?: string,
+    side: NavSide = "head",
   ) {
-    if (kind === "old") return;
     open = true;
-    const entry = {
+    const entry: NavigationEntry = {
       path: filePath,
-      token,
+      side,
       line,
       col,
       startLine: line,
       endLine: line,
       label: filePath,
     };
-    if (current && current.path === filePath && current.token === token) {
+    if (current && current.path === filePath && current.side === side) {
+      targets = [];
+      references = [];
+      hover = "";
+      externalSymbol = null;
       history = updateCurrentNavigation(history, entry);
       void tick().then(() => loadCurrent(true));
     } else {
       void openEntry(entry);
     }
-    void navigateSymbol(filePath, line, col, token);
+    void navigateSymbol(filePath, line, col, side);
+  }
+
+  async function resolveDefinitionResult(
+    filePath: string,
+    line: number,
+    col: number,
+    side: NavSide,
+  ) {
+    const seq = ++navSeq;
+    navController?.abort();
+    navController = new AbortController();
+    const result = await api.fetchDefinition(
+      filePath,
+      line,
+      col,
+      side,
+      navController.signal,
+    );
+    if (seq !== navSeq) return;
+    navState = result.state;
+    navMessage = result.message ?? "";
+    const resolvedTargets = result.locations ?? [];
+    if (result.external) {
+      let markdown = result.markdown ?? "";
+      let name = result.symbolName ?? "External symbol";
+      if (!markdown) {
+        const hoverResult = await api.fetchHover(
+          filePath,
+          line,
+          col,
+          side,
+          navController.signal,
+        );
+        if (seq !== navSeq) return;
+        markdown = hoverResult.markdown ?? "";
+        name = hoverResult.symbolName ?? name;
+      }
+      targets = [];
+      hover = "";
+      externalSymbol = { name, markdown };
+      return;
+    }
+    if (resolvedTargets.length === 0 && result.state === "ready") {
+      const hoverResult = await api.fetchHover(
+        filePath,
+        line,
+        col,
+        side,
+        navController.signal,
+      );
+      if (seq !== navSeq) return;
+      if (hoverResult.external) {
+        targets = [];
+        hover = "";
+        externalSymbol = {
+          name: hoverResult.symbolName ?? "External symbol",
+          markdown: hoverResult.markdown ?? "",
+        };
+        return;
+      }
+      if (hoverResult.found && hoverResult.markdown) {
+        hover = hoverResult.markdown;
+      }
+    }
+    targets = resolvedTargets;
+    if (targets.length === 1) {
+      const single = targets[0];
+      if (!single.external && single.path) {
+        await openEntry(locationEntry(single, side, "Definition"));
+      } else {
+        targets = [];
+        externalSymbol = {
+          name: single.preview ?? "External symbol",
+          markdown: "",
+        };
+      }
+    }
   }
 
   async function findDefinition(
     line = current?.line ?? 1,
     col = current?.col ?? 1,
     path = current?.path ?? "",
+    side = current?.side ?? "head",
   ) {
-    if (!api.online) return;
-    lspController?.abort();
-    lspController = new AbortController();
-    const result = await api.fetchDefinition(
-      current?.token ? null : path,
-      line,
-      col,
-      lspController.signal,
-      current?.token,
-    );
-    lspState = result.state;
-    lspMessage = result.message ?? "";
-    targets = result.locations ?? [];
-    if (targets.length === 1)
-      await openEntry(locationEntry(targets[0], "Definition"));
+    if (!api.navAvailable || !path) return;
+    await resolveDefinitionResult(path, line, col, side);
   }
 
   async function findReferences() {
-    if (!current || !api.online) return;
-    lspController?.abort();
-    lspController = new AbortController();
+    if (!current || !api.navAvailable) return;
+    const seq = ++navSeq;
+    navController?.abort();
+    navController = new AbortController();
     const result = await api.fetchReferences(
-      current.token ? null : current.path,
+      current.path,
       current.line,
       current.col,
-      lspController.signal,
-      current.token,
+      current.side,
+      navController.signal,
     );
-    lspState = result.state;
-    lspMessage = result.message ?? "";
+    if (seq !== navSeq) return;
+    navState = result.state;
+    navMessage = result.message ?? "";
     references = result.locations ?? [];
+    if (result.external && references.length === 0) {
+      const hoverResult = await api.fetchHover(
+        current.path,
+        current.line,
+        current.col,
+        current.side,
+        navController.signal,
+      );
+      if (seq !== navSeq) return;
+      externalSymbol = {
+        name: hoverResult.symbolName ?? result.symbolName ?? "External symbol",
+        markdown: hoverResult.markdown ?? "",
+      };
+    }
   }
 
   async function inspectHover() {
-    if (!current || !api.online) return;
-    lspController?.abort();
-    lspController = new AbortController();
-    const result = await api.fetchHover(
-      current.token ? null : current.path,
-      current.line,
-      current.col,
-      lspController.signal,
-      current.token,
-    );
-    lspState = result.state;
-    lspMessage = result.message ?? "";
-    hover = result.markdown ?? result.message ?? "No hover information.";
+    if (!current || !api.navAvailable) return;
+    await inspectToken(current.line, current.col);
   }
 
   async function navigateSymbol(
     filePath: string,
     line: number,
     col: number,
-    token?: string,
+    side: NavSide,
   ) {
-    if (!api.online) return;
-    lspController?.abort();
-    lspController = new AbortController();
-    const result = await api.fetchDefinition(
-      token ? null : filePath,
-      line,
-      col,
-      lspController.signal,
-      token,
-    );
-    lspState = result.state;
-    lspMessage = result.message ?? "";
-    targets = result.locations ?? [];
-    if (targets.length === 1)
-      await openEntry(locationEntry(targets[0], "Definition"));
+    if (!api.navAvailable) return;
+    await resolveDefinitionResult(filePath, line, col, side);
+  }
+
+  function stepHistory(nextHistory: NavigationHistory) {
+    history = nextHistory;
+    lastLoadedKey = "";
+    targets = [];
+    references = [];
+    hover = "";
+    externalSymbol = null;
+    navMessage = "";
+    void tick().then(() => loadCurrent(true));
+    const entry = navigationCurrent(history);
+    if (entry) void refreshStatus(entry.side, entry.path);
   }
 
   function handleResize(event: PointerEvent) {
@@ -349,42 +461,23 @@
 
   function closeDrawer() {
     stopResize();
-    lspController?.abort();
+    navController?.abort();
     requestController?.abort();
-    if (statusTimer) clearTimeout(statusTimer);
     onClose();
   }
 
   onMount(() => {
     window.addEventListener("keydown", onKeydown);
-    if (api.online) {
-      const poll = async () => {
-        try {
-          lspController?.abort();
-          lspController = new AbortController();
-          const result = await api.fetchStatus(
-            true,
-            current?.token ? undefined : current?.path,
-            lspController.signal,
-          );
-          lspState = result.lsp.state;
-          lspMessage = result.lsp.message ?? "";
-          if (lspState === "warming_up" || lspState === "idle")
-            statusTimer = setTimeout(poll, 700);
-        } catch {
-          lspState = "unavailable";
-        }
-      };
-      void poll();
+    if (api.navAvailable) {
+      void refreshStatus(current?.side, current?.path);
     }
   });
 
   onDestroy(() => {
     window.removeEventListener("keydown", onKeydown);
     stopResize();
-    if (statusTimer) clearTimeout(statusTimer);
     requestController?.abort();
-    lspController?.abort();
+    navController?.abort();
     code?.cleanUp();
   });
 </script>
@@ -411,34 +504,42 @@
     ></div>
     <header class="drawer-header">
       <div class="drawer-title">
-        <small>Source</small><strong title={current?.path}>
+        <div class="drawer-title-row">
+          <small>Source</small>
+          {#if current}
+            <span
+              class="side-badge"
+              class:base={current.side === "base"}
+              class:head={current.side === "head"}
+            >
+              {current.side}
+            </span>
+          {/if}
+        </div>
+        <strong title={current?.path}>
           {current?.path ?? "Choose a location"}
         </strong>
       </div>
       <div
         class="lsp-pill"
-        class:ready={lspState === "ready"}
-        class:warming={lspState === "warming_up"}
-        class:unavailable={lspState === "unavailable"}
+        class:ready={navState === "ready"}
+        class:sliced={navState === "sliced"}
+        class:unavailable={navState === "unavailable"}
       >
-        {lspState === "warming_up"
-          ? "Language server indexing…"
-          : lspState === "ready"
-            ? "Language server ready"
-            : lspState === "unavailable"
-              ? "Live navigation offline"
-              : "Language server idle"}
+        {navState === "ready"
+          ? "Navigation ready"
+          : navState === "sliced"
+            ? "Embedded slice"
+            : navState === "unavailable"
+              ? "Navigation offline"
+              : "Navigation idle"}
       </div>
       <div class="drawer-controls">
         <button
           type="button"
           aria-label="Previous source location"
           disabled={history.index <= 0}
-          onclick={() => {
-            history = backNavigation(history);
-            lastLoadedKey = "";
-            void tick().then(() => loadCurrent(true));
-          }}
+          onclick={() => stepHistory(backNavigation(history))}
         >
           <ArrowLeft size={14} strokeWidth={1.75} aria-hidden="true" />
         </button>
@@ -446,11 +547,7 @@
           type="button"
           aria-label="Next source location"
           disabled={history.index >= history.entries.length - 1}
-          onclick={() => {
-            history = forwardNavigation(history);
-            lastLoadedKey = "";
-            void tick().then(() => loadCurrent(true));
-          }}
+          onclick={() => stepHistory(forwardNavigation(history))}
         >
           <ArrowRight size={14} strokeWidth={1.75} aria-hidden="true" />
         </button>
@@ -480,13 +577,10 @@
           type="button"
           class:current={index === history.index}
           aria-current={index === history.index ? "location" : undefined}
-          title={entry.path}
-          onclick={() => {
-            history = jumpToBreadcrumb(history, index);
-            lastLoadedKey = "";
-            void tick().then(() => loadCurrent(true));
-          }}
+          title={`${entry.path} (${entry.side})`}
+          onclick={() => stepHistory(jumpToBreadcrumb(history, index))}
         >
+          <span class="crumb-side" class:base={entry.side === "base"}>{entry.side}</span>
           {entry.label || entry.path}
         </button>
         {#if index < history.entries.length - 1}
@@ -497,21 +591,21 @@
     <div class="drawer-toolbar">
       <button
         type="button"
-        disabled={!api.online || !current}
+        disabled={!api.navAvailable || !current}
         onclick={() => void findDefinition()}
       >
         Go to definition
       </button>
       <button
         type="button"
-        disabled={!api.online || !current}
+        disabled={!api.navAvailable || !current}
         onclick={() => void findReferences()}
       >
         Find references
       </button>
       <button
         type="button"
-        disabled={!api.online || !current}
+        disabled={!api.navAvailable || !current}
         onclick={() => void inspectHover()}
       >
         Inspect hover
@@ -522,35 +616,50 @@
             : ""}
         </span>{/if}
     </div>
-    {#if !api.online}<div class="offline">
-        Serve with matcha serve for live source &amp; LSP navigation. Diff and
-        review data remain available.
+    {#if !api.navAvailable}<div class="offline">
+        Serve with matcha serve or embed SCIP navigation data for source
+        navigation. Diff and review data remain available.
       </div>{/if}
-    {#if lspMessage}<div class="notice">{lspMessage}</div>{/if}
+    {#if navMessage}<div class="notice">{navMessage}</div>{/if}
+    {#if externalSymbol}
+      <div class="hover-card external-card" role="region" aria-label="External symbol documentation">
+        <div class="external-header">
+          <strong>{externalSymbol.name}</strong>
+          <span class="external-badge">External symbol · hover-only</span>
+        </div>
+        {#if externalHoverHtml}
+          {@html externalHoverHtml}
+        {:else}
+          <p class="external-empty">No external documentation available.</p>
+        {/if}
+      </div>
+    {/if}
     {#if hover}<div class="hover-card">{@html hoverHtml}</div>{/if}
     {#if targets.length > 1}<div class="candidate-list">
-        <strong>Choose a definition</strong>{#each targets as target}<button
-            type="button"
-            onclick={() => void openEntry(locationEntry(target, "Definition"))}
-          >
-            {target.path ??
-              target.preview ??
-              "External source"}:{target.startLine}{#if target.preview}<small>
-                {target.preview}
-              </small>{/if}
-          </button>{/each}
+        <strong>Choose a definition</strong>{#each targets as target}{#if target.external || !target.path}<div class="external-candidate">
+              <span>{target.preview ?? "External symbol"}:{target.startLine}</span>
+              <small>External · hover-only</small>
+            </div>{:else}<button
+              type="button"
+              onclick={() => void openEntry(locationEntry(target, current?.side ?? "head", "Definition"))}
+            >
+              {target.path}:{target.startLine}{#if target.preview}<small>
+                  {target.preview}
+                </small>{/if}
+            </button>{/if}{/each}
       </div>{/if}
     {#if references.length}<div class="candidate-list">
-        <strong>References</strong>{#each references as target}<button
-            type="button"
-            onclick={() => void openEntry(locationEntry(target, "Reference"))}
-          >
-            {target.path ??
-              target.preview ??
-              "External source"}:{target.startLine}<small>
-              {target.preview}
-            </small>
-          </button>{/each}
+        <strong>References</strong>{#each references as target}{#if target.external || !target.path}<div class="external-candidate">
+              <span>{target.preview ?? "External symbol"}:{target.startLine}</span>
+              <small>External · hover-only</small>
+            </div>{:else}<button
+              type="button"
+              onclick={() => void openEntry(locationEntry(target, current?.side ?? "head", "Reference"))}
+            >
+              {target.path}:{target.startLine}{#if target.preview}<small>
+                  {target.preview}
+                </small>{/if}
+            </button>{/if}{/each}
       </div>{/if}
     {#if loading}<p class="loading">Loading source…</p>{:else if error}<p
         class="error"
@@ -619,6 +728,11 @@
     min-width: 0;
     flex: 1;
   }
+  .drawer-title-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
   .drawer-title small {
     color: var(--rv-muted);
     font: 500 17px var(--rv-display);
@@ -628,6 +742,25 @@
     text-overflow: ellipsis;
     white-space: nowrap;
     font: 600 11px var(--rv-mono);
+  }
+  .side-badge,
+  .crumb-side {
+    display: inline-flex;
+    align-items: center;
+    border-radius: 4px;
+    padding: 1px 5px;
+    font: 600 9px var(--rv-mono);
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+    background: var(--rv-surface-soft);
+    color: var(--rv-muted);
+    border: 1px solid var(--rv-line);
+  }
+  .side-badge.base,
+  .crumb-side.base {
+    background: var(--rv-amber-bg);
+    color: var(--rv-amber);
+    border-color: color-mix(in srgb, var(--rv-amber) 35%, transparent);
   }
   .lsp-pill {
     border-radius: 9px 2px;
@@ -641,7 +774,7 @@
     background: var(--rv-accent-soft);
     color: var(--rv-accent);
   }
-  .lsp-pill.warming {
+  .lsp-pill.sliced {
     background: var(--rv-amber-bg);
     color: var(--rv-amber);
   }
@@ -691,6 +824,9 @@
     color: var(--rv-muted);
   }
   .breadcrumbs button {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
     flex-shrink: 0;
     border: 0;
     border-radius: var(--rv-radius);
@@ -738,6 +874,32 @@
     border: 1px solid var(--rv-line);
     border-radius: var(--rv-radius);
   }
+  .external-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 6px;
+  }
+  .external-header strong {
+    font: 600 11px var(--rv-mono);
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .external-badge {
+    flex-shrink: 0;
+    border-radius: 4px;
+    padding: 1px 5px;
+    background: var(--rv-surface);
+    border: 1px solid var(--rv-line);
+    color: var(--rv-muted);
+    font: 600 9px var(--rv-sans);
+  }
+  .external-empty {
+    margin: 0;
+    color: var(--rv-muted);
+    font-size: 11px;
+  }
   .hover-card :global(p) {
     margin: 4px 0;
   }
@@ -760,7 +922,8 @@
   .candidate-list strong {
     font: 500 15px var(--rv-display);
   }
-  .candidate-list button {
+  .candidate-list button,
+  .external-candidate {
     display: flex;
     justify-content: space-between;
     gap: 8px;
@@ -770,9 +933,14 @@
     padding: 6px;
     text-align: left;
     color: inherit;
-    cursor: pointer;
     font: 10px var(--rv-mono);
     overflow-wrap: anywhere;
+  }
+  .candidate-list button {
+    cursor: pointer;
+  }
+  .external-candidate {
+    opacity: 0.85;
   }
   .candidate-list small {
     overflow: hidden;

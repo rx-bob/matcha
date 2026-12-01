@@ -9,7 +9,7 @@
     type FileDiffMetadata,
   } from "@pierre/diffs";
   import FindingCard from "./FindingCard.svelte";
-  import type { BackendCatalogEntry, createReviewApi } from "../../lib/reviewNav.ts";
+  import type { BackendCatalogEntry, NavSide, createReviewApi } from "../../lib/reviewNav.ts";
   import type { FindingThread, ReviewThreads } from "../../lib/reviewThreads.ts";
   import type { FindingTriageStatus } from "../../lib/reviewTriage.ts";
   import type { ReviewFinding, ReviewFileDiff } from "../../lib/reviewTypes.ts";
@@ -38,6 +38,7 @@
     startLine: number;
     endLine: number;
     label: string;
+    side?: NavSide;
   }) => void = () => {};
   export let onSymbolClick: (
     file: string,
@@ -214,11 +215,13 @@
         onTokenClick: (token, event) => {
           if (!event.metaKey && !event.ctrlKey && !inspectMode) return;
           event.preventDefault();
+          const kind = token.side === "additions" ? "new" : "old";
+          const targetPath = kind === "old" ? (file.summary.oldPath || file.path) : (file.summary.newPath || file.path);
           onSymbolClick(
-            file.path,
+            targetPath,
             token.lineNumber,
             tokenColumn(token),
-            token.side === "additions" ? "new" : "old",
+            kind,
           );
         },
       });
@@ -345,10 +348,11 @@
       title="Open full file"
       onclick={() =>
         onOpenLocation({
-          file: file.path,
+          file: file.summary.status === "deleted" ? (file.summary.oldPath || file.path) : file.path,
           startLine: 1,
           endLine: 1,
           label: "Full file",
+          side: file.summary.status === "deleted" ? "base" : "head",
         })}
     >
       <FileText size={14} strokeWidth={1.75} aria-hidden="true" />

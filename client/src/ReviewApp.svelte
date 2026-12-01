@@ -4,7 +4,7 @@
   import mascot from "../../assets/mascot.svg?inline";
   import { createFindingThread, loadAgentPreference, loadThreads, saveThreads } from "./lib/reviewThreads.ts";
   import type { FindingThread, ReviewThreads } from "./lib/reviewThreads.ts";
-  import type { BackendCatalogEntry } from "./lib/reviewNav.ts";
+  import type { BackendCatalogEntry, NavSide } from "./lib/reviewNav.ts";
   import type { FindingTriageStatus } from "./lib/reviewTriage.ts";
   import type {
     ReviewDocument,
@@ -26,7 +26,6 @@
     setFindingStatus,
   } from "./lib/reviewTriage.ts";
   import { createReviewApi, reviewArtifactFromPath } from "./lib/reviewNav.ts";
-  import { showToast } from "./lib/toast.ts";
   import CopyDialog from "./components/dialogs/CopyDialog.svelte";
   import PersonaMenu from "./components/review/PersonaMenu.svelte";
   import FindingsRail from "./components/review/FindingsRail.svelte";
@@ -217,6 +216,7 @@
     startLine: number;
     endLine: number;
     label: string;
+    side?: NavSide;
   }) {
     drawerOpen = true;
     void tick().then(() => drawer?.openLocation(location));
@@ -226,17 +226,10 @@
     path: string,
     line: number,
     col: number,
-    kind: "new" | "old" = "new",
-    token?: string,
+    side: NavSide = "head",
   ) {
-    if (kind === "old") {
-      showToast(
-        "Live navigation is unavailable for removed lines in this checkout",
-      );
-      return;
-    }
     drawerOpen = true;
-    void tick().then(() => drawer?.openSymbol(path, line, col, kind, token));
+    void tick().then(() => drawer?.openSymbol(path, line, col, side));
   }
 
   function stepFinding(direction: "next" | "prev") {
@@ -350,7 +343,15 @@
             <button type="button" aria-pressed={diffStyle === "unified"} onclick={() => (diffStyle = "unified")}>Unified</button>
             <button type="button" aria-pressed={diffStyle === "split"} onclick={() => (diffStyle = "split")}>Split</button>
           </div>
-          <button class="icon-button" type="button" title="Inspect symbols" aria-label="Inspect symbols" aria-pressed={inspectMode} onclick={() => (inspectMode = !inspectMode)}>
+          <button
+            class="icon-button"
+            type="button"
+            title={api.navAvailable ? "Inspect symbols" : "Embed SCIP navigation or run matcha serve to inspect symbols"}
+            aria-label="Inspect symbols"
+            aria-pressed={inspectMode}
+            disabled={!api.navAvailable}
+            onclick={() => (inspectMode = !inspectMode)}
+          >
             <ScanLine size={16} strokeWidth={1.75} /><span class="action-label">Inspect symbols</span>
           </button>
           {#if visibleFindings.length}
@@ -370,7 +371,13 @@
         </div>
       </header>
       {#if !api.online}
-        <div class="offline-banner">Serve with matcha serve for live source, LSP navigation and agent discussion.</div>
+        <div class="offline-banner">
+          {#if api.embedded}
+            Offline review — embedded code navigation is active; run matcha serve for full-repo fallback and agent discussion.
+          {:else}
+            Serve with matcha serve for live source navigation and agent discussion.
+          {/if}
+        </div>
       {/if}
       <div class="review-layout">
         <section class="diff-column" aria-label="Changed code">
@@ -396,7 +403,7 @@
               onThreadChange={(finding, patch) => updateThread(finding.id, patch)}
               onViewedChange={setViewed}
               onOpenLocation={openLocation}
-              onSymbolClick={(path, line, col, kind) => symbolClick(path, line, col, kind)}
+              onSymbolClick={(path, line, col, kind) => symbolClick(path, line, col, kind === "old" ? "base" : "head")}
               onStatusChange={setStatus}
             />
           {/each}
@@ -437,7 +444,7 @@
             {api}
             {inspectMode}
             onClose={() => (drawerOpen = false)}
-            onSymbolClick={(path, line, col, kind, token) => symbolClick(path, line, col, kind, token)}
+            onSymbolClick={(path, line, col, side) => symbolClick(path, line, col, side)}
           />
         {/if}
       </div>
@@ -564,9 +571,13 @@
     white-space: nowrap;
     cursor: pointer;
   }
-  .review-header button:hover, .review-header button[aria-pressed="true"], .review-header button[aria-expanded="true"] {
+  .review-header button:enabled:hover, .review-header button[aria-pressed="true"], .review-header button[aria-expanded="true"] {
     background: var(--rv-accent-soft);
     color: var(--rv-accent);
+  }
+  .review-header button:disabled {
+    opacity: 0.45;
+    cursor: default;
   }
   .segmented button[aria-pressed="true"] {
     border-color: var(--rv-line);
