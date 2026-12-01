@@ -46,3 +46,4 @@ pub const nav_index = root.nav_index;
 pub const scip_proto = root.scip_proto;
 pub const scip_compile = root.scip_compile;
 pub const nav_store = root.nav_store;
+pub const scip_runner = root.scip_runner;
