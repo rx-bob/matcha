@@ -877,7 +877,7 @@ fn expectDeterministicSignals(document: *const schema.ReviewDocument) !void {
     try std.testing.expectEqual(@as(u32, 0), signals.summary.mediumRiskFiles);
     try std.testing.expectEqual(@as(u32, 1), signals.summary.lowRiskFiles);
     try std.testing.expectEqual(@as(u32, 0), signals.summary.noiseFiles);
-    try std.testing.expect(!signals.summary.historyAvailable);
+    try std.testing.expect(signals.summary.historyAvailable);
     try std.testing.expectEqual(@as(u32, 365), signals.summary.historyDays);
     try std.testing.expectEqual(@as(u32, 2000), signals.summary.historyCommitCap);
     try std.testing.expectEqual(@as(usize, 0), signals.summary.missingCoChanges.len);

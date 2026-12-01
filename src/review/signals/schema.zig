@@ -120,6 +120,10 @@ pub const ReviewSignals = struct {
             if (item.relatedPaths.len > 0) allocator.free(item.relatedPaths);
         }
         if (self.items.len > 0) allocator.free(self.items);
+        for (self.summary.missingCoChanges) |co_change| {
+            allocator.free(co_change.changedPath);
+            allocator.free(co_change.expectedPath);
+        }
         if (self.summary.missingCoChanges.len > 0) allocator.free(self.summary.missingCoChanges);
         self.files = &.{};
         self.items = &.{};

@@ -185,6 +185,7 @@ fn runReview(
         .head_sha = source.headSha,
         .diff = repo_range.?.diff,
         .config = review_config,
+        .git_program = services.git_program,
         .head_nav = head_nav,
         .base_nav = base_nav,
     });

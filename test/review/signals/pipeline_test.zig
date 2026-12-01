@@ -13,6 +13,7 @@ fn baseRequest(diff: review_git.DiffDocument) pipeline.Request {
         .head_sha = "2222222222222222222222222222222222222222",
         .diff = diff,
         .config = .{},
+        .history = .{},
     };
 }
 
@@ -21,6 +22,80 @@ fn reasonPresent(reasons: []const []const u8, expected: []const u8) bool {
         if (std.mem.eql(u8, reason, expected)) return true;
     }
     return false;
+}
+
+const PipelineGit = struct {
+    log: []const u8 = "",
+    calls: u32 = 0,
+};
+
+fn pipelineGitRun(
+    context: ?*anyopaque,
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    argv: []const []const u8,
+    cwd: []const u8,
+    limit: usize,
+) anyerror![]u8 {
+    _ = io;
+    _ = limit;
+    std.debug.assert(cwd.len > 0);
+    const fake: *PipelineGit = @ptrCast(@alignCast(context.?));
+    fake.calls +|= 1;
+    if (std.mem.eql(u8, argv[1], "rev-parse")) return allocator.dupe(u8, "false\n");
+    std.debug.assert(std.mem.eql(u8, argv[1], "log"));
+    return allocator.dupe(u8, fake.log);
+}
+
+test "pipeline computes git history churn and missing co-changes when unset" {
+    const allocator = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var files = [_]review_git.DiffFileSummary{.{
+        .oldPath = "src/A.java",
+        .newPath = "src/A.java",
+        .status = .modified,
+        .additions = 5,
+        .deletions = 2,
+    }};
+    const log = "\x1e\nsrc/A.java\nsrc/ATest.java\n" ++
+        "\x1e\nsrc/A.java\nsrc/ATest.java\n" ++
+        "\x1e\nsrc/A.java\nsrc/ATest.java\n" ++
+        "\x1e\nsrc/Other.java\n";
+    var fake: PipelineGit = .{ .log = log };
+    var request = baseRequest(.{ .rawPatch = "", .files = &files });
+    request.history = null;
+    request.config.thresholds.hotspot_touches = 2;
+    request.git_runner = .{ .context = @ptrCast(&fake), .runFn = pipelineGitRun };
+
+    var signals = try pipeline.analyze(a, std.testing.io, request);
+    defer signals.deinit(a);
+    try schema.validateSignals(&signals);
+    try schema.validateUniqueIds(allocator, signals.items);
+
+    try std.testing.expectEqual(@as(u32, 2), fake.calls);
+    try std.testing.expect(signals.summary.historyAvailable);
+    try std.testing.expectEqual(@as(u32, 365), signals.summary.historyDays);
+    try std.testing.expectEqual(@as(u32, 2000), signals.summary.historyCommitCap);
+    try std.testing.expectEqual(@as(usize, 1), signals.summary.missingCoChanges.len);
+    try std.testing.expectEqual(@as(u32, 3), signals.files[0].churnTouches);
+    try std.testing.expect(signals.files[0].isHotspot);
+    try std.testing.expect(reasonPresent(signals.files[0].riskReasons, "Hotspot (3 touches)"));
+    try std.testing.expect(reasonPresent(
+        signals.files[0].riskReasons,
+        "Missing co-change (src/ATest.java)",
+    ));
+
+    var hotspots: usize = 0;
+    var co_change_items: usize = 0;
+    for (signals.items) |item| {
+        if (item.category == .hotspot) hotspots += 1;
+        if (item.category == .missing_co_change) co_change_items += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), hotspots);
+    try std.testing.expectEqual(@as(usize, 1), co_change_items);
 }
 
 test "pipeline scores diff summaries without history or snapshots" {

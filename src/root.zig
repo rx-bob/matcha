@@ -21,6 +21,7 @@ pub const review_signals_schema = @import("review/signals/schema.zig");
 pub const review_signals_config = @import("review/signals/config.zig");
 pub const review_signals_scorer = @import("review/signals/scorer.zig");
 pub const review_signals_diff_heuristics = @import("review/signals/diff_heuristics.zig");
+pub const review_signals_git_history = @import("review/signals/git_history.zig");
 pub const review_signals_pipeline = @import("review/signals/pipeline.zig");
 pub const review_personas = @import("review/review_personas.zig");
 pub const review_git = @import("review/review_git.zig");

@@ -89,6 +89,7 @@ pub fn scoreAndPromote(
         config.thresholds,
     );
     errdefer allocator.free(co_changes);
+    errdefer freeCoChangesAlloc(allocator, co_changes);
 
     var summary: signals_schema.SignalsSummary = .{
         .highRiskFiles = 0,
@@ -174,6 +175,7 @@ fn filterCoChangesAlloc(
     std.debug.assert(missing_co_changes.len <= review_schema.max_records);
     var filtered: std.ArrayList(signals_schema.MissingCoChange) = .empty;
     errdefer filtered.deinit(allocator);
+    errdefer freeCoChangesAlloc(allocator, filtered.items);
     for (missing_co_changes) |co_change| {
         std.debug.assert(co_change.changedPath.len > 0);
         std.debug.assert(co_change.expectedPath.len > 0);
@@ -181,9 +183,30 @@ fn filterCoChangesAlloc(
         if (co_change.coChangeCount < thresholds.co_change_min_commits) continue;
         if (!pathInFiles(files, co_change.changedPath)) continue;
         if (duplicateCoChange(filtered.items, co_change)) continue;
-        try filtered.append(allocator, co_change);
+        const changed_path = try allocator.dupe(u8, co_change.changedPath);
+        errdefer allocator.free(changed_path);
+        const expected_path = try allocator.dupe(u8, co_change.expectedPath);
+        errdefer allocator.free(expected_path);
+        try filtered.append(allocator, .{
+            .changedPath = changed_path,
+            .expectedPath = expected_path,
+            .confidencePct = co_change.confidencePct,
+            .coChangeCount = co_change.coChangeCount,
+            .totalTouches = co_change.totalTouches,
+        });
     }
     return filtered.toOwnedSlice(allocator);
+}
+
+fn freeCoChangesAlloc(
+    allocator: std.mem.Allocator,
+    co_changes: []const signals_schema.MissingCoChange,
+) void {
+    std.debug.assert(co_changes.len <= review_schema.max_records);
+    for (co_changes) |co_change| {
+        allocator.free(co_change.changedPath);
+        allocator.free(co_change.expectedPath);
+    }
 }
 
 fn duplicateCoChange(
