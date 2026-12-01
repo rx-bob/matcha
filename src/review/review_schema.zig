@@ -1,5 +1,7 @@
 const std = @import("std");
 
+const signals_schema = @import("signals/schema.zig");
+
 pub const max_records: usize = 10_000;
 pub const max_string_bytes: usize = 8 * 1024 * 1024;
 pub const max_raw_patch_bytes: usize = 16 * 1024 * 1024;
@@ -88,6 +90,7 @@ pub const ReviewDocument = struct {
     source: ReviewSource,
     diff: DiffDocument,
     reviews: []PersonaReview,
+    signals: ?signals_schema.ReviewSignals = null,
     arena: ?std.heap.ArenaAllocator = null,
 
     pub fn jsonStringify(self: ReviewDocument, writer: anytype) !void {
@@ -100,6 +103,7 @@ pub const ReviewDocument = struct {
             .source = self.source,
             .diff = self.diff,
             .reviews = self.reviews,
+            .signals = self.signals,
         });
     }
 
@@ -119,6 +123,7 @@ const ReviewDocumentWire = struct {
     source: ReviewSource,
     diff: DiffDocument,
     reviews: []PersonaReview,
+    signals: ?signals_schema.ReviewSignals = null,
 };
 
 pub const ReviewError = error{
@@ -151,6 +156,7 @@ pub fn parseAndValidate(allocator: std.mem.Allocator, bytes: []const u8) ReviewE
         .source = wire.source,
         .diff = wire.diff,
         .reviews = wire.reviews,
+        .signals = wire.signals,
     };
     try validate(&document);
     document.arena = arena;
@@ -163,7 +169,7 @@ pub fn serializeAlloc(allocator: std.mem.Allocator, document: ReviewDocument) Re
 }
 
 fn validateConst(document: *const ReviewDocument) ReviewError!void {
-    if (document.schemaVersion != 1) return error.InvalidDocument;
+    if (document.schemaVersion != 1 and document.schemaVersion != 2) return error.InvalidDocument;
     try requireText(document.id);
     try requireText(document.title);
     try requireText(document.project);
@@ -208,6 +214,9 @@ fn validateConst(document: *const ReviewDocument) ReviewError!void {
                 if (location.startLine == 0 or location.endLine < location.startLine) return error.InvalidDocument;
             }
         }
+    }
+    if (document.signals) |signals| {
+        try signals_schema.validateSignals(&signals);
     }
 }
 

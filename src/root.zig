@@ -17,6 +17,7 @@ pub const serve_catalog = @import("serve/serve_catalog.zig");
 pub const serve_routes = @import("serve/serve_routes.zig");
 pub const serve = @import("serve/serve.zig");
 pub const review_schema = @import("review/review_schema.zig");
+pub const review_signals_schema = @import("review/signals/schema.zig");
 pub const review_personas = @import("review/review_personas.zig");
 pub const review_git = @import("review/review_git.zig");
 pub const review_runner = @import("review/review_runner.zig");
