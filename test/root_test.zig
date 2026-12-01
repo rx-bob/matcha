@@ -10,6 +10,7 @@ test "root imports CLI modules without dependency cycles" {
     std.testing.refAllDecls(root.nav_index);
     std.testing.refAllDecls(root.scip_proto);
     std.testing.refAllDecls(root.scip_compile);
+    std.testing.refAllDecls(root.nav_store);
     try std.testing.expectEqualStrings("map.css", root.assets.map_css.name);
     try std.testing.expect(root.path.hasParentDirectory("dist/map.html"));
     try std.testing.expectEqualStrings(
