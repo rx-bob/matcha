@@ -8,8 +8,43 @@ import type {
   SignalItem,
   SymbolFanIn,
 } from "./reviewTypes"
+import type { FindingTriageStatus } from "./reviewTriage"
 
 export type ReviewSortMode = "risk" | "tree"
+
+export const signalCategoryLabels: Record<ReviewSignalCategory, string> = {
+  complexity: "Complexity",
+  nesting: "Nesting",
+  function_length: "Function length",
+  api_change: "API change",
+  hotspot: "Hotspot",
+  missing_co_change: "Co-change",
+  test_gap: "Test gap",
+  weakened_test: "Weakened test",
+  escape_hatch: "Escape hatch",
+  high_risk_path: "High-risk path",
+  blast_radius: "Blast radius",
+}
+
+export interface SignalCategoryCount {
+  category: ReviewSignalCategory
+  label: string
+  count: number
+}
+
+export function signalCategoryCounts(
+  items: readonly SignalItem[],
+  statuses: Readonly<Record<string, FindingTriageStatus>> = {},
+): SignalCategoryCount[] {
+  const counts = new Map<ReviewSignalCategory, number>()
+  for (const item of items) {
+    if (statuses[item.id] === "dismissed") continue
+    counts.set(item.category, (counts.get(item.category) ?? 0) + 1)
+  }
+  return [...counts.entries()]
+    .map(([category, count]) => ({ category, label: signalCategoryLabels[category], count }))
+    .sort((a, b) => b.count - a.count || a.label.localeCompare(b.label))
+}
 
 export const riskTierRank: Record<ReviewRiskTier, number> = {
   high: 0,

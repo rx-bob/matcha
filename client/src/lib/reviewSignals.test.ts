@@ -13,6 +13,8 @@ import {
   orderReviewFileDiffs,
   partitionNoiseFiles,
   recommendedStartFile,
+  signalCategoryCounts,
+  signalCategoryLabels,
   signalItemsForPath,
   sortFilesByRisk,
   topStructuralSpikes,
@@ -384,5 +386,28 @@ describe("reviewSignals", () => {
     expect(markdown).toContain("**WARNING: sig:1**")
     expect(markdown).toContain("`src/a.ts:39-41`")
     expect(markdown).toContain("Signal: complexity")
+  })
+
+  it("counts non-zero signal categories with human labels and drops dismissed items", () => {
+    const items = [
+      item("sig:1", "complexity", "src/a.ts"),
+      item("sig:2", "complexity", "src/b.ts"),
+      item("sig:3", "missing_co_change", "src/c.ts"),
+      item("sig:4", "high_risk_path", "src/d.ts"),
+      item("sig:5", "function_length", "src/e.ts"),
+    ]
+    expect(signalCategoryCounts(items)).toEqual([
+      { category: "complexity", label: "Complexity", count: 2 },
+      { category: "missing_co_change", label: "Co-change", count: 1 },
+      { category: "function_length", label: "Function length", count: 1 },
+      { category: "high_risk_path", label: "High-risk path", count: 1 },
+    ])
+    expect(signalCategoryCounts(items, { "sig:1": "dismissed", "sig:5": "dismissed" })).toEqual([
+      { category: "missing_co_change", label: "Co-change", count: 1 },
+      { category: "complexity", label: "Complexity", count: 1 },
+      { category: "high_risk_path", label: "High-risk path", count: 1 },
+    ])
+    expect(signalCategoryCounts([])).toEqual([])
+    expect(signalCategoryLabels.blast_radius).toBe("Blast radius")
   })
 })

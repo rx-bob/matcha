@@ -1,6 +1,20 @@
-import { findingsForReviews, type DiffFileSummary, type PersonaReview, type ReviewFinding, type ReviewMode, type ReviewSignalCategory } from "./reviewTypes"
+import { findingsForReviews, type DiffFileSummary, type PersonaReview, type ReviewAnchor, type ReviewFinding, type ReviewMode, type ReviewSignalCategory, type ReviewSeverity, type ReviewSignals } from "./reviewTypes"
+import { countLifecycleStates, type FindingTriageStatus } from "./reviewTriage"
 
 export const severityRank = { critical: 0, warning: 1, suggestion: 2, nit: 3 } as const
+
+export type ReviewSourceFilter = "all" | "signals" | "ai"
+
+export interface UnifiedReviewItem {
+  id: string
+  kind: "signal" | "finding"
+  severity: ReviewSeverity
+  category: ReviewSignalCategory | null
+  title: string
+  reason: string
+  anchor: ReviewAnchor | null
+  personaName: string | null
+}
 
 export const REVIEW_VIEW_IDS = ["overview", "diff", "signals", "files"] as const
 
@@ -83,6 +97,91 @@ export function activeFindings(reviews: PersonaReview[], mode: ReviewMode): Revi
   })
 }
 
+export function unifiedReviewItems(signals: ReviewSignals | null | undefined, findings: ReviewFinding[]): UnifiedReviewItem[] {
+  const items: UnifiedReviewItem[] = []
+  for (const signal of signals?.items ?? []) {
+    items.push({
+      id: signal.id,
+      kind: "signal",
+      severity: signal.severity,
+      category: signal.category,
+      title: signal.title,
+      reason: signal.reason,
+      anchor: signal.anchor ?? null,
+      personaName: null,
+    })
+  }
+  for (const finding of findings) {
+    items.push({
+      id: finding.id,
+      kind: "finding",
+      severity: finding.severity,
+      category: null,
+      title: finding.title,
+      reason: finding.reason,
+      anchor: finding.anchor ?? null,
+      personaName: finding.personaName || null,
+    })
+  }
+  return items.sort((a, b) => {
+    const severity = severityRank[a.severity] - severityRank[b.severity]
+    if (severity !== 0) return severity
+    const file = (a.anchor?.file ?? "").localeCompare(b.anchor?.file ?? "")
+    if (file !== 0) return file
+    const line = (a.anchor?.startLine ?? 0) - (b.anchor?.startLine ?? 0)
+    if (line !== 0) return line
+    const kind = a.kind.localeCompare(b.kind)
+    if (kind !== 0) return kind
+    return a.id.localeCompare(b.id)
+  })
+}
+
+export function filterUnifiedItems(
+  items: UnifiedReviewItem[],
+  options: {
+    source?: ReviewSourceFilter
+    category?: ReviewSignalCategory | null
+    statuses?: Readonly<Record<string, FindingTriageStatus>>
+    showDismissed?: boolean
+  } = {},
+): UnifiedReviewItem[] {
+  const source = options.source ?? "all"
+  const category = options.category ?? null
+  const statuses = options.statuses
+  return items.filter((item) => {
+    if (source === "signals" && item.kind !== "signal") return false
+    if (source === "ai" && item.kind !== "finding") return false
+    if (category && item.category !== category) return false
+    if (statuses && !options.showDismissed && statuses[item.id] === "dismissed") return false
+    return true
+  })
+}
+
+export function countUnifiedLifecycle(
+  items: readonly { id: string }[],
+  statuses: Readonly<Record<string, FindingTriageStatus>>,
+  messageCounts: Readonly<Record<string, number>> = {},
+) {
+  return countLifecycleStates(items, statuses, messageCounts)
+}
+
+export function unifiedSteppingPool(
+  signals: ReviewSignals | null | undefined,
+  findings: ReviewFinding[],
+  options: {
+    source?: ReviewSourceFilter
+    category?: ReviewSignalCategory | null
+    statuses?: Readonly<Record<string, FindingTriageStatus>>
+    showDismissed?: boolean
+    anchorPaths?: ReadonlySet<string> | null
+  } = {},
+): UnifiedReviewItem[] {
+  const items = filterUnifiedItems(unifiedReviewItems(signals, findings), options)
+  const anchorPaths = options.anchorPaths
+  if (!anchorPaths) return items
+  return items.filter((item) => Boolean(item.anchor && anchorPaths.has(item.anchor.file)))
+}
+
 export function fileFindingCounts(reviews: PersonaReview[], mode: ReviewMode): Record<string, number> {
   const counts: Record<string, number> = {}
   for (const finding of findingsForReviews(reviews, mode)) {
@@ -100,13 +199,13 @@ export function filterReviewFiles(files: DiffFileSummary[], counts: Record<strin
   })
 }
 
-export function nextFinding(findings: ReviewFinding[], currentId: string | null): ReviewFinding | null {
+export function nextFinding<T extends { id: string }>(findings: T[], currentId: string | null): T | null {
   if (!findings.length) return null
   const index = findings.findIndex((finding) => finding.id === currentId)
   return findings[(index + 1 + findings.length) % findings.length]
 }
 
-export function prevFinding(findings: ReviewFinding[], currentId: string | null): ReviewFinding | null {
+export function prevFinding<T extends { id: string }>(findings: T[], currentId: string | null): T | null {
   if (!findings.length) return null
   const index = findings.findIndex((finding) => finding.id === currentId)
   return findings[(index - 1 + findings.length) % findings.length]

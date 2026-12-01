@@ -4,6 +4,8 @@
     Activity,
     ChevronDown,
     ChevronUp,
+    Eye,
+    EyeOff,
     FileDiff,
     Files,
     LayoutGrid,
@@ -23,19 +25,21 @@
     ReviewMode,
     ReviewFileDiff,
     ReviewSignalCategory,
-    SignalItem,
   } from "./lib/reviewTypes.ts";
   import { parseReviewData, parsePatchReviewFiles } from "./lib/reviewTypes.ts";
   import {
     activeFindings,
     defaultReviewView,
     filterReviewFiles,
+    filterUnifiedItems,
     nextFinding,
     parseReviewHash,
     prevFinding,
     serializeReviewHash,
+    unifiedReviewItems,
+    unifiedSteppingPool,
   } from "./lib/reviewState.ts";
-  import type { ReviewRoute, ReviewViewId } from "./lib/reviewState.ts";
+  import type { ReviewRoute, ReviewSourceFilter, ReviewViewId } from "./lib/reviewState.ts";
   import { fileSignalsMap, orderFilesForMode, orderReviewFileDiffs, signalItemsForPath } from "./lib/reviewSignals.ts";
   import type { ReviewSortMode } from "./lib/reviewSignals.ts";
   import {
@@ -49,6 +53,7 @@
   import PersonaMenu from "./components/review/PersonaMenu.svelte";
   import ReviewFileTree from "./components/review/ReviewFileTree.svelte";
   import ReviewOverview from "./components/review/ReviewOverview.svelte";
+  import ReviewSignalsView from "./components/review/ReviewSignalsView.svelte";
   import PierreDiffView from "./components/review/PierreDiffView.svelte";
   import SourceDrawer from "./components/review/SourceDrawer.svelte";
 
@@ -72,7 +77,7 @@
   let search = "";
   let selectedPath = "";
   let selectedLine = 0;
-  let currentFindingId: string | null = null;
+  let currentItemId: string | null = null;
   let showDismissed = false;
   let inspectMode = false;
   let drawerOpen = false;
@@ -95,12 +100,12 @@
   let route: ReviewRoute = initialRoute;
   let view: ReviewViewId = initialRoute.view;
   let signalCategory: ReviewSignalCategory | null = initialRoute.category;
+  let workbenchSource: ReviewSourceFilter = "all";
   let lastAppliedHash = typeof location === "undefined" ? "" : location.hash;
 
   $: signals = data?.signals ?? null;
   $: signalsMap = fileSignalsMap(signals);
   $: hasReviews = Boolean(data?.reviews.length);
-  $: signalCategories = countSignalCategories(signals?.items ?? []);
   $: activeSignalCount = (signals?.items ?? []).filter(
     (item) => triage.findingStatus[item.id] !== "dismissed",
   ).length;
@@ -118,9 +123,30 @@
     }
   }
   $: findings = data ? activeFindings(data.reviews, mode) : [];
-  $: visibleFindings = findings.filter(
-    (finding) => showDismissed || triage.findingStatus[finding.id] !== "dismissed",
-  );
+  $: unifiedItems = unifiedReviewItems(signals, findings);
+  $: activeItems = filterUnifiedItems(unifiedItems, {
+    statuses: triage.findingStatus,
+    showDismissed,
+  });
+  $: dismissedCount = unifiedItems.filter(
+    (item) => triage.findingStatus[item.id] === "dismissed",
+  ).length;
+  $: if (!hasReviews && workbenchSource !== "all") workbenchSource = "all";
+  $: workbenchFindings = data ? activeFindings(data.reviews, "all") : [];
+  $: workbenchActive = unifiedSteppingPool(signals, workbenchFindings, {
+    source: workbenchSource,
+    category: signalCategory,
+    statuses: triage.findingStatus,
+    showDismissed,
+  });
+  $: navigablePaths = files.length
+    ? new Set(files.flatMap((file) => [file.path, file.summary.oldPath]).filter(Boolean))
+    : new Set((data?.diff.files ?? []).flatMap((file) => [file.newPath, file.oldPath]).filter(Boolean));
+  $: diffStepPool = unifiedSteppingPool(signals, findings, {
+    statuses: triage.findingStatus,
+    showDismissed,
+    anchorPaths: navigablePaths,
+  });
   $: activeCounts = countActiveFiles(findings, triage.findingStatus);
 
   function countActiveFiles(items: ReviewFinding[], statuses: Record<string, FindingTriageStatus>) {
@@ -130,16 +156,6 @@
       if (path && statuses[finding.id] !== "dismissed") counts[path] = (counts[path] ?? 0) + 1;
     }
     return counts;
-  }
-
-  function countSignalCategories(items: SignalItem[]) {
-    const counts = new Map<ReviewSignalCategory, number>();
-    for (const item of items) {
-      counts.set(item.category, (counts.get(item.category) ?? 0) + 1);
-    }
-    return [...counts.entries()]
-      .map(([category, count]) => ({ category, count }))
-      .sort((a, b) => b.count - a.count || a.category.localeCompare(b.category));
   }
 
   $: signalCounts = (signals?.items ?? []).reduce<Record<string, number>>((counts, item) => {
@@ -286,18 +302,29 @@
     applyRoute(full);
   }
 
-  function openFile(path: string, line = 0, category: ReviewSignalCategory | null = null) {
+  function openFile(path: string, line = 0, category: ReviewSignalCategory | null = null): boolean {
     if (files.length && !findFile(path)) {
       navigate({ view: "signals", category });
-      return;
+      return false;
     }
     navigate({ view: "diff", file: path, line });
+    return true;
+  }
+
+  function canonicalizeRoute(next: ReviewRoute) {
+    if (typeof location === "undefined") return;
+    const hash = serializeReviewHash(next);
+    if (location.hash === hash) return;
+    history.replaceState(null, "", hash);
+    lastAppliedHash = hash;
   }
 
   function syncFromLocation() {
     if (typeof location === "undefined" || location.hash === lastAppliedHash) return;
     lastAppliedHash = location.hash;
-    applyRoute(parseReviewHash(location.hash, defaultReviewView(Boolean(signals))));
+    const next = parseReviewHash(location.hash, defaultReviewView(Boolean(signals)));
+    applyRoute(next);
+    canonicalizeRoute(next);
   }
 
   onMount(() => {
@@ -307,6 +334,7 @@
       lastAppliedHash = hash;
     }
     applyRoute(route);
+    canonicalizeRoute(route);
     window.addEventListener("hashchange", syncFromLocation);
     window.addEventListener("popstate", syncFromLocation);
     return () => {
@@ -316,25 +344,26 @@
   });
 
   function diffRendered(path: string) {
-    const finding = findings.find((item) => item.id === currentFindingId);
-    if (!finding || selectedPath !== path) return;
+    if (!currentItemId || selectedPath !== path) return;
     const card = document.getElementById(`diff-${encodeURIComponent(path)}`);
     card
-      ?.querySelector(`[data-finding-id="${CSS.escape(finding.id)}"]`)
+      ?.querySelector(
+        `[data-finding-id="${CSS.escape(currentItemId)}"], [data-signal-id="${CSS.escape(currentItemId)}"]`,
+      )
       ?.scrollIntoView({ behavior: "smooth", block: "center" });
   }
 
-  async function jumpToFinding(finding: ReviewFinding) {
-    currentFindingId = finding.id;
-    const path = finding.anchor?.file;
-    const file = path ? files.find((item) => item.path === path || item.summary.oldPath === path) : undefined;
+  async function jumpToItem(item: { id: string; anchor: { file: string; startLine: number } | null }) {
+    currentItemId = item.id;
+    const path = item.anchor?.file;
+    const file = path ? files.find((entry) => entry.path === path || entry.summary.oldPath === path) : undefined;
     if (!file) return;
     if (!visiblePaths.has(file.path)) {
       search = "";
       onlyWithFindings = false;
       await tick();
     }
-    selectFile(file.path);
+    selectFile(file.path, item.anchor?.startLine ?? 0);
     await tick();
     requestAnimationFrame(() => diffRendered(file.path));
   }
@@ -360,12 +389,18 @@
     void tick().then(() => drawer?.openSymbol(path, line, col, side));
   }
 
-  function stepFinding(direction: "next" | "prev") {
-    const finding =
+  function stepItem(direction: "next" | "prev") {
+    const pool = view === "diff" ? diffStepPool : workbenchActive;
+    const item =
       direction === "next"
-        ? nextFinding(visibleFindings, currentFindingId)
-        : prevFinding(visibleFindings, currentFindingId);
-    if (finding) void jumpToFinding(finding);
+        ? nextFinding(pool, currentItemId)
+        : prevFinding(pool, currentItemId);
+    if (!item) return;
+    if (view === "signals") {
+      currentItemId = item.id;
+      return;
+    }
+    void jumpToItem(item);
   }
 
   function onKeydown(event: KeyboardEvent) {
@@ -375,11 +410,12 @@
       document.querySelector<HTMLButtonElement>(".files-toggle")?.focus();
       return;
     }
-    if (event.defaultPrevented || !data || !target || target.isContentEditable || target.closest("input,textarea,select,button,[contenteditable=true]")) return;
+    if (event.defaultPrevented || !data || !target) return;
+    if (target.isContentEditable || target.closest("input,textarea,select,dialog,[contenteditable=true]")) return;
     if (event.key === "Escape") {
       if (drawerOpen) return;
-      if (currentFindingId && threads[currentFindingId]?.open && !threads[currentFindingId].collapsed) {
-        updateThread(currentFindingId, { collapsed: true });
+      if (currentItemId && threads[currentItemId]?.open && !threads[currentItemId].collapsed) {
+        updateThread(currentItemId, { collapsed: true });
       } else {
         mode = "clean";
       }
@@ -387,12 +423,12 @@
     }
     if (event.key.toLowerCase() === "j") {
       event.preventDefault();
-      stepFinding("next");
+      stepItem("next");
       return;
     }
     if (event.key.toLowerCase() === "k") {
       event.preventDefault();
-      stepFinding("prev");
+      stepItem("prev");
       return;
     }
     if (event.key === "0") {
@@ -491,7 +527,7 @@
             {mode}
             onSelect={(selected) => {
               mode = selected;
-              currentFindingId = null;
+              currentItemId = null;
             }}
           />
         {/if}
@@ -544,10 +580,21 @@
             >
               <ScanLine size={16} strokeWidth={1.75} /><span class="action-label">Inspect symbols</span>
             </button>
-            {#if visibleFindings.length}
+            {#if dismissedCount}
+              <button
+                class="icon-button"
+                type="button"
+                aria-pressed={showDismissed}
+                title={showDismissed ? "Hide dismissed items" : `Show ${dismissedCount} dismissed`}
+                onclick={() => (showDismissed = !showDismissed)}
+              >
+                {#if showDismissed}<EyeOff size={16} strokeWidth={1.75} /><span class="action-label">Hide dismissed</span>{:else}<Eye size={16} strokeWidth={1.75} /><span class="action-label">Show dismissed ({dismissedCount})</span>{/if}
+              </button>
+            {/if}
+            {#if activeItems.length}
               <div class="stepper" role="group" aria-label="Navigate findings">
-                <button class="icon-button" type="button" title="Previous finding (K)" aria-label="Previous finding" onclick={() => stepFinding("prev")}><ChevronUp size={16} strokeWidth={1.75} /></button>
-                <button class="icon-button" type="button" title="Next finding (J)" aria-label="Next finding" onclick={() => stepFinding("next")}><ChevronDown size={16} strokeWidth={1.75} /></button>
+                <button class="icon-button" type="button" title="Previous finding (K)" aria-label="Previous finding" onclick={() => stepItem("prev")}><ChevronUp size={16} strokeWidth={1.75} /></button>
+                <button class="icon-button" type="button" title="Next finding (J)" aria-label="Next finding" onclick={() => stepItem("next")}><ChevronDown size={16} strokeWidth={1.75} /></button>
               </div>
             {/if}
             {#if hasReviews && threadIds.length}
@@ -558,7 +605,7 @@
           </div>
         {:else}
           <div class="review-heading quiet">
-            <h1>{sectionTitle}</h1>
+            <span class="section-label">{sectionTitle}</span>
             <span class="source-ref" title={sourceLabel}>{sourceLabel} · {data.diff.files.length} files</span>
           </div>
         {/if}
@@ -636,29 +683,31 @@
         </div>
       {:else if view === "signals"}
         <div class="section-scroll">
-          <section class="section-placeholder" aria-labelledby="signals-title">
-            <p class="placeholder-eyebrow">{data.project} · {signals?.items.length ?? 0} signals</p>
-            <h1 id="signals-title">Signals</h1>
-            {#if signals}
-              <p class="placeholder-copy">
-                {activeSignalCount} active {activeSignalCount === 1 ? "signal" : "signals"}{signalCategory ? ` · filtered to ${signalCategory.replaceAll("_", " ")}` : ""}.
-              </p>
-              <div class="category-pills">
-                <button type="button" class:active={signalCategory === null} aria-pressed={signalCategory === null} onclick={() => navigate({ view: "signals" })}>All</button>
-                {#each signalCategories as entry (entry.category)}
-                  <button type="button" class:active={signalCategory === entry.category} aria-pressed={signalCategory === entry.category} onclick={() => navigate({ view: "signals", category: entry.category })}>
-                    {entry.category.replaceAll("_", " ")}
-                    <span>{entry.count}</span>
-                  </button>
-                {/each}
-              </div>
-            {:else}
-              <p class="placeholder-copy">Deterministic signals are not embedded in this review.</p>
-            {/if}
-            <div class="placeholder-actions">
-              <button class="primary-link" type="button" onclick={() => navigate({ view: "diff" })}>Open Diff</button>
-            </div>
-          </section>
+          <ReviewSignalsView
+            {data}
+            {signals}
+            findings={workbenchFindings}
+            reviews={data.reviews}
+            statuses={triage.findingStatus}
+            {threads}
+            currentId={currentItemId}
+            category={signalCategory}
+            source={workbenchSource}
+            {showDismissed}
+            {api}
+            {catalog}
+            onCategoryChange={(next) => navigate({ view: "signals", category: next })}
+            onSourceChange={(next) => (workbenchSource = next)}
+            onJump={(path, line) => openFile(path, line, signalCategory)}
+            onStep={stepItem}
+            onStatusChange={setStatus}
+            onShowDismissedChange={(value) => (showDismissed = value)}
+            onDiscuss={(finding) => openThread(finding.id)}
+            onCollapse={(id) => updateThread(id, { collapsed: true })}
+            onExpand={(id) => collapseThread(id)}
+            onThreadChange={(id, patch) => updateThread(id, patch)}
+            onOpenLocation={openLocation}
+          />
         </div>
       {:else}
         <div class="section-scroll">
@@ -791,8 +840,14 @@
     gap: 12px;
     min-width: 0;
   }
-  .review-heading.quiet h1 {
-    font-size: 21px;
+  .review-heading.quiet {
+    gap: 10px;
+  }
+  .section-label {
+    color: var(--rv-muted);
+    font: 600 11px var(--rv-mono);
+    letter-spacing: 0.09em;
+    text-transform: uppercase;
   }
   h1 {
     margin: 0;
@@ -904,43 +959,6 @@
     font-size: 14px;
     line-height: 1.5;
   }
-  .category-pills {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 5px;
-    margin-bottom: 18px;
-  }
-  .category-pills button {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    padding: 3px 9px;
-    border: 1px solid var(--rv-line);
-    border-radius: 9px 2px;
-    background: var(--rv-surface);
-    color: var(--rv-rail-text);
-    font: 600 11px var(--rv-sans);
-    text-transform: capitalize;
-    cursor: pointer;
-  }
-  .category-pills button:hover {
-    background: var(--rv-surface-soft);
-  }
-  .category-pills button.active {
-    border-color: var(--rv-accent);
-    background: var(--rv-accent);
-    color: var(--rv-surface);
-  }
-  .category-pills button span {
-    padding: 0 4px;
-    border-radius: 9px 2px;
-    background: var(--rv-surface-soft);
-    color: var(--rv-accent);
-    font: 600 10px var(--rv-mono);
-  }
-  .category-pills button.active span {
-    background: var(--rv-accent-soft);
-  }
   .placeholder-actions {
     display: flex;
     gap: 8px;
@@ -1049,7 +1067,6 @@
     .header-actions { gap: 2px; }
     .review-heading { display: block; }
     .review-heading h1 { font-size: 18px; }
-    .review-heading.quiet h1 { font-size: 18px; }
     .source-ref { display: block; max-width: 100%; padding: 0; background: transparent; }
     .review-header button { padding-inline: 4px; }
     .stepper { gap: 0; }

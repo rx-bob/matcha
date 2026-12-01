@@ -55,7 +55,9 @@ v2Review.signals = {
     lowRiskFiles: 3,
     noiseFiles: 1,
     complexitySpikes: 1,
-    missingCoChanges: [],
+    missingCoChanges: [
+      { changedPath: 'src/OrderService.java', expectedPath: 'src/OrderServiceTest.java', confidencePct: 82, coChangeCount: 9, totalTouches: 11 },
+    ],
     untestedFiles: 1,
     weakenedTests: 0,
     escapeHatches: 1,
@@ -188,8 +190,60 @@ v2Review.signals = {
       anchor: null,
       relatedPaths: [],
     },
+    {
+      id: 'sig:function_length:src/generated/schema.generated.ts:1',
+      category: 'function_length',
+      severity: 'nit',
+      title: 'Generated block is 2 lines long',
+      reason: 'Generated schema block exceeds the quiet inline budget and is folded as noise.',
+      anchor: { file: noisePath, side: 'new', startLine: 1, endLine: 2 },
+      relatedPaths: [],
+    },
   ],
 };
+
+const cleanReview = structuredClone(v2Review);
+cleanReview.id = 'review-clean-smoke';
+cleanReview.signals.items = [];
+cleanReview.signals.summary = {
+  ...cleanReview.signals.summary,
+  highRiskFiles: 0,
+  mediumRiskFiles: 0,
+  lowRiskFiles: 5,
+  complexitySpikes: 0,
+  missingCoChanges: [],
+  untestedFiles: 0,
+  escapeHatches: 0,
+};
+
+const mixedReview = structuredClone(v2Review);
+mixedReview.id = 'review-mixed-smoke';
+mixedReview.reviews = structuredClone(smokeReview.reviews);
+
+const missingReview = structuredClone(v2Review);
+missingReview.id = 'review-missing-smoke';
+missingReview.signals.items.push({
+  id: 'sig:api_change:src/Missing.java:12',
+  category: 'api_change',
+  severity: 'warning',
+  title: 'Signature changed in Missing',
+  reason: 'Missing.java is referenced by this change but is absent from the parsed diff.',
+  anchor: { file: 'src/Missing.java', side: 'new', startLine: 12, endLine: 12 },
+  relatedPaths: [],
+});
+missingReview.signals.summary.missingCoChanges.push({
+  changedPath: 'src/Missing.java',
+  expectedPath: 'src/MissingTest.java',
+  confidencePct: 70,
+  coChangeCount: 3,
+  totalTouches: 5,
+});
+
+const cleanCoChangeReview = structuredClone(cleanReview);
+cleanCoChangeReview.id = 'review-clean-cochange-smoke';
+cleanCoChangeReview.signals.summary.missingCoChanges = [
+  { changedPath: 'src/OrderService.java', expectedPath: 'src/OrderServiceTest.java', confidencePct: 88, coChangeCount: 10, totalTouches: 12 },
+];
 
 function json(response, value) {
   response.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
@@ -218,7 +272,19 @@ function makeServer(firstDiscussion) {
     if (url.pathname.startsWith('/api/review/')) apiRequests.push(url);
     if (url.pathname.startsWith('/artifacts/')) {
       response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
-      const artifact = url.pathname === '/artifacts/large' ? largeReview : url.pathname === '/artifacts/v2' ? v2Review : smokeReview;
+      const artifact = url.pathname === '/artifacts/large'
+        ? largeReview
+        : url.pathname === '/artifacts/v2'
+          ? v2Review
+          : url.pathname === '/artifacts/clean'
+            ? cleanReview
+            : url.pathname === '/artifacts/mixed'
+              ? mixedReview
+              : url.pathname === '/artifacts/missing'
+                ? missingReview
+                : url.pathname === '/artifacts/clean-cochange'
+                  ? cleanCoChangeReview
+                  : smokeReview;
       response.end(reviewHtml(artifact));
       return;
     }
@@ -490,6 +556,443 @@ function decodeDiffsPath(hash) {
   return decodeURIComponent(hash.slice('#diff/'.length).split(':')[0]);
 }
 
+async function pressKey(page, key) {
+  await page.evaluate((value) => {
+    document.body.dispatchEvent(new KeyboardEvent('keydown', { key: value, bubbles: true, cancelable: true }));
+  }, key);
+}
+
+async function checkSignals(page, artifacts) {
+  const legendText = async () =>
+    (await page.locator('.triage-legend > span').allInnerTexts()).map((text) => text.replace(/\s+/g, ' ').trim());
+  const currentId = async () =>
+    page.evaluate(() => document.querySelector('.item-row.current')?.dataset.unifiedId ?? null);
+  const triageKey = (id) => `matcha-review-triage:v1:${id}`;
+  const seedTriage = async (origin, id, findingStatus) => {
+    await page.goto(`${origin}/v2`);
+    await page.evaluate(({ key, value }) => localStorage.setItem(key, JSON.stringify({ viewedFiles: {}, findingStatus: value })), {
+      key: triageKey(id),
+      value: findingStatus,
+    });
+  };
+  const clearTriage = async (origin, id) => {
+    await page.goto(`${origin}/v2`);
+    await page.evaluate((key) => localStorage.removeItem(key), triageKey(id));
+  };
+  const complexityId = 'sig:complexity:src/OrderService.java:3';
+  const noiseSignalId = `sig:function_length:${noisePath}:1`;
+  const missingSignalId = 'sig:api_change:src/Missing.java:12';
+
+  await page.setViewportSize({ width: 1440, height: 900 });
+
+  await page.goto(`${artifacts}/v2#signals`);
+  await page.getByRole('heading', { name: 'Signals', exact: true }).waitFor();
+  assert.equal(await page.locator('.segmented[aria-label="Signal source"]').count(), 0, 'source toggle hides when reviews are empty');
+  assert.equal(await page.locator('.leaf-badge.persona').count(), 0, 'no persona leaf badges without AI reviews');
+  assert.equal(await page.getByRole('button', { name: 'Discuss', exact: true }).count(), 0, 'no Discuss action without AI reviews');
+  const workbench = await page.locator('.signals-view').boundingBox();
+  const scroll = await page.locator('.section-scroll').boundingBox();
+  assert(workbench.width <= 982, `signals workbench caps at 980px (${workbench.width})`);
+  assert(
+    Math.abs(workbench.x - scroll.x - (scroll.width - workbench.width) / 2) <= 2,
+    'signals workbench centers on the cream ground',
+  );
+  assert.deepEqual(await legendText(), ['Resolved 0', 'In Progress 0', 'Not Started 4', 'Dismissed 0']);
+  assert.equal(await page.locator('.lifecycle-bucket').count(), 4);
+  assert.equal(await page.locator('[data-unified-id]').count(), 4);
+  const pillTexts = (await page.locator('.category-pills button').allInnerTexts()).map((text) => text.replace(/\s+/g, ' ').trim());
+  assert.deepEqual(pillTexts, ['Complexity 1', 'Function length 1', 'Hotspot 1', 'Test gap 1']);
+
+  const coChange = page.locator('.co-change-block .co-change-row');
+  assert.match(await coChange.innerText(), /src\/OrderService\.java/);
+  assert.match(await coChange.innerText(), /expected src\/OrderServiceTest\.java/);
+  assert.match(await coChange.innerText(), /82% · 9\/11 co-changes/);
+  await coChange.click();
+  await page.waitForFunction(() => decodeURIComponent(location.hash) === '#diff/src/OrderService.java');
+  await page.goBack();
+  await page.waitForFunction(() => location.hash === '#signals', null, { timeout: 5000 });
+  await page.getByRole('heading', { name: 'Signals', exact: true }).waitFor();
+
+  await page.locator(`[data-unified-id="${complexityId}"] .jump`).click();
+  await page.waitForFunction(() => decodeURIComponent(decodeURIComponent(location.hash)) === '#diff/src/OrderService.java:39');
+  await page.waitForFunction(() => {
+    const host = document.querySelector('.diff-card[data-file="src/OrderService.java"] .pierre-host');
+    return Boolean(host?.shadowRoot?.querySelector('[data-line="39"]'));
+  }, null, { timeout: 10000 });
+  const orderHost = page.locator('.diff-card[data-file="src/OrderService.java"] .pierre-host');
+  assert.equal(await orderHost.evaluate((element) => element.hidden), false, 'signal jump lands on the anchored file');
+  await page.goBack();
+  await page.waitForFunction(() => location.hash === '#signals', null, { timeout: 5000 });
+
+  await page.locator(`[data-unified-id="${noiseSignalId}"] .jump`).click();
+  await page.waitForFunction((path) => decodeURIComponent(decodeURIComponent(location.hash)) === `#diff/${path}:1`, noisePath);
+  await page.waitForFunction((path) => Boolean(
+    document.querySelector(`.diff-card[data-file="${path}"] .pierre-host`)?.shadowRoot?.querySelector('[data-line]'),
+  ), noisePath, { timeout: 10000 });
+  assert.equal(
+    await page.locator(`.diff-card[data-file="${noisePath}"] .pierre-host`).evaluate((element) => element.hidden),
+    false,
+    'folded noise file expands when a signal jumps to it',
+  );
+  await page.goBack();
+  await page.waitForFunction(() => location.hash === '#signals', null, { timeout: 5000 });
+  await page.getByRole('heading', { name: 'Signals', exact: true }).waitFor();
+
+  await pressKey(page, 'j');
+  await page.waitForFunction(() => Boolean(document.querySelector('.item-row.current')));
+  const firstStepped = await currentId();
+  await pressKey(page, 'j');
+  await page.waitForFunction((id) => document.querySelector('.item-row.current')?.dataset.unifiedId !== id, firstStepped);
+  const secondStepped = await currentId();
+  assert.notEqual(secondStepped, firstStepped, 'J advances across signals');
+  await pressKey(page, 'k');
+  await page.waitForFunction((id) => document.querySelector('.item-row.current')?.dataset.unifiedId === id, firstStepped);
+
+  await page.locator(`[data-unified-id="${complexityId}"]`).getByRole('button', { name: 'Copy Markdown', exact: true }).click();
+  assert.equal(await page.evaluate(() => document.activeElement?.tagName), 'BUTTON', 'workbench button keeps focus after copy');
+  const beforeFocusStep = await currentId();
+  await pressKey(page, 'j');
+  await page.waitForFunction((id) => document.querySelector('.item-row.current')?.dataset.unifiedId !== id, beforeFocusStep);
+  assert.notEqual(await currentId(), beforeFocusStep, 'J still steps while focus sits on a workbench button');
+
+  const rowEvidence = (id) =>
+    page.evaluate((rowId) => {
+      const row = document.querySelector(`[data-unified-id="${CSS.escape(rowId)}"]`);
+      const bucket = row?.closest('.lifecycle-bucket');
+      const scroller = document.querySelector('.section-scroll');
+      const box = scroller?.getBoundingClientRect();
+      const rect = row?.getBoundingClientRect();
+      return {
+        id: rowId,
+        bucket: ['in_progress', 'open', 'resolved', 'dismissed'].find((name) => bucket?.classList.contains(name)) ?? null,
+        bucketOpen: bucket ? bucket.open : null,
+        visible: row ? row.checkVisibility() : false,
+        scrollTop: Math.round(scroller?.scrollTop ?? 0),
+        offsetTop: rect && box ? Math.round(rect.top - box.top) : null,
+        inView: Boolean(rect && box && rect.top >= box.top - 1 && rect.bottom <= box.bottom + 1),
+      };
+    }, id);
+  const settleInView = (id) =>
+    page.waitForFunction((rowId) => {
+      const row = document.querySelector(`[data-unified-id="${CSS.escape(rowId)}"]`);
+      const scroller = document.querySelector('.section-scroll');
+      if (!row || !scroller) return false;
+      const box = scroller.getBoundingClientRect();
+      const rect = row.getBoundingClientRect();
+      return rect.top >= box.top - 1 && rect.bottom <= box.bottom + 1;
+    }, id, { timeout: 4000 }).catch(() => {});
+  const landOn = async (key, id, limit) => {
+    const landings = [];
+    for (let step = 0; step < limit; step += 1) {
+      await pressKey(page, key);
+      await page.waitForTimeout(200);
+      const landed = await currentId();
+      landings.push(await rowEvidence(landed));
+      if (landed === id) {
+        await settleInView(id);
+        return { reached: true, ...(await rowEvidence(id)), landings };
+      }
+    }
+    return { reached: false, landings };
+  };
+  const collapseBucket = async (bucket) => {
+    const open = await page.evaluate(
+      (name) => document.querySelector(`.lifecycle-bucket.${name}`)?.open ?? null,
+      bucket,
+    );
+    if (open !== true) return;
+    await page.locator(`.lifecycle-bucket.${bucket} > summary`).click();
+    await page.waitForTimeout(250);
+    await page.waitForFunction(
+      (name) => document.querySelector(`.lifecycle-bucket.${name}`)?.open === false,
+      bucket,
+      { timeout: 3000 },
+    );
+    await page.waitForTimeout(150);
+    assert.equal(
+      await page.locator(`.lifecycle-bucket.${bucket}`).getAttribute('open'),
+      null,
+      `${bucket} bucket stays collapsed after the summary click`,
+    );
+  };
+  const bucketSteps = [];
+
+  await clearTriage(artifacts, v2Review.id);
+  await page.setViewportSize({ width: 1440, height: 620 });
+  await page.goto(`${artifacts}/v2#signals`);
+  await page.reload();
+  await page.getByRole('heading', { name: 'Signals', exact: true }).waitFor();
+  await page.locator(`[data-unified-id="sig:hotspot:src/OrderService.java"]`).getByRole('button', { name: 'Flag', exact: true }).click();
+  await page.locator(`[data-unified-id="${complexityId}"]`).getByRole('button', { name: 'Resolve', exact: true }).click();
+  await page.locator(`[data-unified-id="sig:test_gap:src/OrderService.java"]`).getByRole('button', { name: 'Dismiss', exact: true }).click();
+  await page.waitForFunction(() => document.querySelector('.lifecycle-bucket.resolved')?.open === false);
+  assert.deepEqual(await legendText(), ['Resolved 1', 'In Progress 1', 'Not Started 1', 'Dismissed 1']);
+
+  for (const bucket of ['open', 'in_progress', 'resolved', 'dismissed']) {
+    const targetId = bucket === 'open'
+      ? noiseSignalId
+      : bucket === 'in_progress'
+        ? 'sig:hotspot:src/OrderService.java'
+        : bucket === 'resolved'
+          ? complexityId
+          : 'sig:test_gap:src/OrderService.java';
+    if (bucket === 'dismissed') {
+      assert.equal(await page.locator('.lifecycle-bucket.dismissed').getAttribute('open'), null, 'dismissed bucket is closed by default');
+      assert.equal(await page.locator(`[data-unified-id="${targetId}"]`).count(), 0, 'dismissed rows stay out of the DOM while the toggle is off');
+      const hiddenCurrents = [];
+      for (let step = 0; step < 4; step += 1) {
+        await pressKey(page, 'j');
+        await page.waitForTimeout(200);
+        hiddenCurrents.push(await currentId());
+      }
+      assert(
+        hiddenCurrents.every((id) => id !== targetId),
+        `J never parks on a hidden dismissed row (${hiddenCurrents.join(' -> ')})`,
+      );
+      bucketSteps.push({ bucket, toggleOff: hiddenCurrents });
+      await page.locator('.dismissed-toggle').click();
+      await page.waitForFunction(() => document.querySelector('.lifecycle-bucket.dismissed')?.open === true);
+    } else {
+      await collapseBucket(bucket);
+      assert.equal(
+        await page.locator(`.lifecycle-bucket.${bucket}`).getAttribute('open'),
+        null,
+        `${bucket} bucket collapsed before stepping`,
+      );
+    }
+    const result = await landOn('j', targetId, 4);
+    assert(result.reached, `J reaches the item inside the ${bucket} bucket`);
+    assert.equal(result.bucket, bucket, `the ${bucket} bucket owns the landed row`);
+    assert.equal(result.bucketOpen, true, `the collapsed ${bucket} bucket auto-opens for J`);
+    assert.equal(result.visible, true, `the ${bucket} row passes checkVisibility after J`);
+    assert.equal(result.inView, true, `the ${bucket} row scrolls fully inside the viewport (offsetTop ${result.offsetTop}, scrollTop ${result.scrollTop})`);
+    assert(result.landings.every((entry) => entry.visible), `every landed row stays visible while stepping through ${bucket}`);
+    bucketSteps.push({
+      bucket,
+      target: targetId,
+      bucketOpen: result.bucketOpen,
+      visible: result.visible,
+      inView: result.inView,
+      offsetTop: result.offsetTop,
+      scrollTop: result.scrollTop,
+      landings: result.landings.map((entry) => entry.id),
+    });
+  }
+
+  await collapseBucket('open');
+  const keyResult = await landOn('k', noiseSignalId, 4);
+  assert(keyResult.reached, 'K reaches the item inside a collapsed Not Started bucket');
+  assert.equal(keyResult.bucketOpen, true, 'the collapsed Not Started bucket auto-opens for K');
+  assert.equal(keyResult.visible, true, 'the K-stepped row passes checkVisibility');
+  assert.equal(keyResult.inView, true, 'the K-stepped row scrolls fully inside the viewport');
+  bucketSteps.push({
+    bucket: 'open',
+    key: 'k',
+    bucketOpen: keyResult.bucketOpen,
+    visible: keyResult.visible,
+    inView: keyResult.inView,
+    offsetTop: keyResult.offsetTop,
+    scrollTop: keyResult.scrollTop,
+    landings: keyResult.landings.map((entry) => entry.id),
+  });
+  console.log(`signals bucket stepping ${JSON.stringify(bucketSteps)}`);
+
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await clearTriage(artifacts, v2Review.id);
+  await seedTriage(artifacts, v2Review.id, {
+    [complexityId]: 'dismissed',
+    'sig:hotspot:src/OrderService.java': 'dismissed',
+    'sig:test_gap:src/OrderService.java': 'dismissed',
+    [noiseSignalId]: 'dismissed',
+  });
+  await page.goto(`${artifacts}/v2#signals`);
+  await page.reload();
+  await page.getByRole('heading', { name: 'Signals', exact: true }).waitFor();
+  assert.deepEqual(await legendText(), ['Resolved 0', 'In Progress 0', 'Not Started 0', 'Dismissed 4']);
+  assert.equal(await page.locator('.lifecycle-bucket').count(), 4, 'an all-dismissed PR still renders its buckets');
+  assert.equal(await page.locator('.empty-state').count(), 0, 'an all-dismissed PR is not an empty state');
+  assert.equal(await page.locator('[data-unified-id]').count(), 0, 'dismissed rows stay hidden until requested');
+  const showDismissedControl = page.locator('.dismissed-toggle');
+  assert.equal(await showDismissedControl.count(), 1, 'all-dismissed PR exposes a show-dismissed control');
+  assert.match(await showDismissedControl.innerText(), /Show dismissed \(4\)/);
+  await showDismissedControl.click();
+  assert.equal(await page.locator('[data-unified-id]').count(), 4, 'show-dismissed reveals every dismissed row');
+  assert.equal(await page.locator('.lifecycle-bucket.dismissed').evaluate((element) => element.open), true);
+  await page.locator(`[data-unified-id="${complexityId}"]`).getByRole('button', { name: 'Dismiss', exact: true }).click();
+  assert.deepEqual(await legendText(), ['Resolved 0', 'In Progress 0', 'Not Started 1', 'Dismissed 3'], 'un-dismissing recovers the row');
+  assert.equal(await page.locator(`[data-unified-id="${complexityId}"]`).count(), 1);
+
+  await seedTriage(artifacts, v2Review.id, { [complexityId]: 'dismissed' });
+  await page.goto(`${artifacts}/v2#diff`);
+  await page.reload();
+  await page.locator('.diff-card[data-file="src/OrderService.java"] .pierre-host').waitFor();
+  assert.equal(await page.locator('.signal-annotation .signal-card').count(), 0, 'dismissed signal cards hide in diff');
+  const diffDismissedToggle = page.getByRole('button', { name: /Show dismissed \(1\)/ });
+  assert.equal(await diffDismissedToggle.count(), 1, 'diff exposes a show-dismissed control');
+  await diffDismissedToggle.click();
+  assert.equal(await page.locator('.signal-annotation .signal-card').count(), 1, 'diff show-dismissed reveals the anchored card');
+
+  await page.goto(`${artifacts}/missing#signals`);
+  await page.getByRole('heading', { name: 'Signals', exact: true }).waitFor();
+  await page.locator(`[data-unified-id="${missingSignalId}"] .jump`).click();
+  const notice = page.locator('.jump-notice');
+  await notice.waitFor();
+  assert.match(await notice.innerText(), /src\/Missing\.java is not part of this diff/);
+  assert.equal(await page.evaluate(() => location.hash), '#signals', 'missing-file signal keeps the signals hash');
+  const missingCoChange = page.locator('.co-change-block .co-change-row').filter({ hasText: 'src/Missing.java' });
+  await missingCoChange.click();
+  assert.match(await page.locator('.jump-notice').innerText(), /src\/Missing\.java is not part of this diff/);
+  assert.equal(await page.evaluate(() => location.hash), '#signals');
+  await page.locator('.jump-notice').getByRole('button', { name: 'Dismiss notice' }).click();
+  assert.equal(await page.locator('.jump-notice').count(), 0);
+  await page.locator('.co-change-block .co-change-row').first().click();
+  await page.waitForFunction(() => decodeURIComponent(location.hash) === '#diff/src/OrderService.java');
+
+  await page.goto(`${artifacts}/missing#diff`);
+  await page.reload();
+  await page.locator('.diff-card').first().waitFor();
+  const diffHashes = [];
+  for (let step = 0; step < 5; step += 1) {
+    await pressKey(page, 'j');
+    await page.waitForTimeout(150);
+    diffHashes.push(await page.evaluate(() => location.hash));
+  }
+  for (let index = 1; index < diffHashes.length; index += 1) {
+    assert.notEqual(diffHashes[index], diffHashes[index - 1], `diff J press ${index} navigates (${diffHashes.join(' -> ')})`);
+  }
+  assert(diffHashes.every((hash) => !hash.includes('Missing.java')), 'missing-file anchors are skipped in diff stepping');
+
+  await page.goto(`${artifacts}/mixed#signals`);
+  await page.getByRole('heading', { name: 'Signals & Findings', exact: true }).waitFor();
+  const sourceToggle = page.locator('.segmented[aria-label="Signal source"]');
+  assert.equal(await sourceToggle.count(), 1, 'source toggle appears when reviews exist');
+  assert.deepEqual(
+    (await sourceToggle.locator('button').allInnerTexts()).map((text) => text.trim()),
+    ['All', 'Signals', 'AI'],
+  );
+  assert.equal(await page.locator('.leaf-badge:not(.persona)').count(), 4);
+  assert.equal(await page.locator('.leaf-badge.persona').count(), 3);
+  await sourceToggle.getByRole('button', { name: 'AI', exact: true }).click();
+  assert.equal(await page.locator('.leaf-badge:not(.persona)').count(), 0, 'AI filter drops deterministic signals');
+  assert.equal(await page.locator('.leaf-badge.persona').count(), 3);
+  await sourceToggle.getByRole('button', { name: 'Signals', exact: true }).click();
+  assert.equal(await page.locator('.leaf-badge.persona').count(), 0, 'Signals filter drops AI findings');
+  assert.equal(await page.locator('.leaf-badge:not(.persona)').count(), 4);
+  const signalOnlySteps = new Set();
+  let signalStep = null;
+  for (let step = 0; step < 4; step += 1) {
+    await pressKey(page, 'j');
+    if (signalStep) {
+      await page.waitForFunction((id) => document.querySelector('.item-row.current')?.dataset.unifiedId !== id, signalStep);
+    } else {
+      await page.waitForFunction(() => Boolean(document.querySelector('.item-row.current')));
+    }
+    signalStep = await currentId();
+    signalOnlySteps.add(signalStep);
+  }
+  assert.equal(signalOnlySteps.size, 4, 'filtered J walks only the four rendered signals');
+  assert([...signalOnlySteps].every((id) => id.startsWith('sig:')), 'filtered J never lands on filtered-out AI findings');
+  await sourceToggle.getByRole('button', { name: 'All', exact: true }).click();
+  const stepped = new Set();
+  let previous = null;
+  for (let step = 0; step < 7; step += 1) {
+    await pressKey(page, 'j');
+    if (previous) {
+      await page.waitForFunction((id) => document.querySelector('.item-row.current')?.dataset.unifiedId !== id, previous);
+    } else {
+      await page.waitForFunction(() => Boolean(document.querySelector('.item-row.current')));
+    }
+    previous = await currentId();
+    stepped.add(previous);
+  }
+  assert.equal(stepped.size, 7, 'J walks every item of the mixed list exactly once');
+  assert([...stepped].some((id) => id.startsWith('sig:')), 'mixed stepping includes signals');
+  assert([...stepped].some((id) => !id.startsWith('sig:')), 'mixed stepping includes AI findings');
+
+  await page.goto(`${artifacts}/mixed#signals/complexity`);
+  await page.getByRole('heading', { name: 'Signals & Findings', exact: true }).waitFor();
+  assert.equal(await page.evaluate(() => location.hash), '#signals/complexity');
+  const activePill = page.locator('.category-pills button.active');
+  assert.match(await activePill.innerText(), /^Complexity/);
+  assert.equal(await page.locator('[data-unified-id]').count(), 1, 'category deep link pre-applies the filter');
+  assert.equal(await page.locator('.leaf-badge.persona').count(), 0);
+  for (let step = 0; step < 3; step += 1) {
+    await pressKey(page, 'j');
+    await page.waitForTimeout(120);
+    assert.equal(await currentId(), complexityId, 'category-filtered J stays inside the one rendered signal');
+  }
+  await activePill.click();
+  await page.waitForFunction(() => location.hash === '#signals');
+  assert.equal(await page.locator('[data-unified-id]').count(), 7, 'clicking the active pill clears the category filter');
+
+  await page.goto(`${artifacts}/smoke`);
+  await page.evaluate((key) => localStorage.removeItem(key), triageKey(smokeReview.id));
+  await page.goto(`${artifacts}/smoke#signals`);
+  await page.reload();
+  await page.getByRole('heading', { name: 'Signals & Findings', exact: true }).waitFor();
+  assert.equal(await page.locator('#signals-unavailable').count(), 0, 'v1 artifacts with AI reviews do not show the unavailable card');
+  assert.equal(await page.locator('.segmented[aria-label="Signal source"]').count(), 1, 'v1 artifacts get the source toggle');
+  assert.equal(await page.locator('.leaf-badge.persona').count(), 3, 'v1 AI findings render as triage rows');
+  assert.equal(await page.locator('[data-unified-id]').count(), 3);
+  assert.match(await page.locator('.signals-view .lede').innerText(), /AI findings are triaged here/);
+  await page.locator('[data-unified-id="sec-1"]').getByRole('button', { name: 'Flag', exact: true }).click();
+  assert.deepEqual(await legendText(), ['Resolved 0', 'In Progress 1', 'Not Started 2', 'Dismissed 0'], 'v1 AI findings triage');
+
+  await page.goto(`${artifacts}/clean-cochange#signals`);
+  await page.getByRole('heading', { name: 'Signals', exact: true }).waitFor();
+  assert.equal(await page.locator('.all-clear').count(), 0, 'all-clear is suppressed when missing co-changes exist');
+  assert.equal(await page.locator('.co-change-block .co-change-row').count(), 1);
+  assert.match(await page.locator('.empty-state').innerText(), /missing co-changes above are the only action items/);
+
+  await page.goto(`${artifacts}/clean#signals`);
+  await page.getByRole('heading', { name: 'Signals', exact: true }).waitFor();
+  const allClear = page.locator('.signals-view .all-clear');
+  assert.equal(await allClear.count(), 1, 'clean PR renders the all-clear card');
+  assert.match(await allClear.innerText(), /All clear · 0 promoted signals/);
+  assert.match(await allClear.innerText(), /AI review is off for this run/);
+  assert.equal(await page.locator('.lifecycle-bucket').count(), 0, 'clean PR skips four empty lifecycle buckets');
+  assert.equal(await page.locator('.segmented[aria-label="Signal source"]').count(), 0);
+  assert.equal(await page.locator('.leaf-badge').count(), 0);
+  assert.equal(await page.locator('.finding-card').count(), 0);
+
+  await clearTriage(artifacts, v2Review.id);
+  await page.goto(`${artifacts}/v2#signals`);
+  await page.reload();
+  await page.getByRole('heading', { name: 'Signals', exact: true }).waitFor();
+  await page.locator(`[data-unified-id="${complexityId}"]`).getByRole('button', { name: 'Flag', exact: true }).click();
+  assert.equal(await page.locator(`[data-unified-id="${complexityId}"]`).getByRole('button', { name: 'Flag', exact: true }).getAttribute('aria-pressed'), 'true');
+  assert.equal((await legendText())[1], 'In Progress 1', 'Flag moves the item in progress');
+  assert.equal(await page.locator('.triage-progress .in_progress').evaluate((element) => getComputedStyle(element).flexGrow), '1');
+  let stored = JSON.parse(await page.evaluate((key) => localStorage.getItem(key), triageKey(v2Review.id)));
+  assert.equal(stored.findingStatus[complexityId], 'flagged');
+
+  await page.locator(`[data-unified-id="${complexityId}"]`).getByRole('button', { name: 'Resolve', exact: true }).click();
+  assert.equal((await legendText())[0], 'Resolved 1', 'Resolve moves the item into the resolved state');
+  assert.equal((await legendText())[1], 'In Progress 0');
+  await page.locator('.lifecycle-bucket.resolved summary').click();
+  await page.locator(`[data-unified-id="${complexityId}"]`).getByRole('button', { name: 'Dismiss', exact: true }).click();
+  assert.equal((await legendText())[3], 'Dismissed 1', 'Dismiss moves the item into the dismissed state');
+  assert.equal((await legendText())[2], 'Not Started 3');
+  assert.equal(await page.locator('.triage-progress .dismissed').evaluate((element) => getComputedStyle(element).flexGrow), '1');
+  await page.locator('.lifecycle-bucket.dismissed summary').click();
+  await page.locator(`[data-unified-id="${complexityId}"]`).waitFor();
+  await page.reload();
+  await page.getByRole('heading', { name: 'Signals', exact: true }).waitFor();
+  assert.deepEqual(await legendText(), ['Resolved 0', 'In Progress 0', 'Not Started 3', 'Dismissed 1'], 'triage survives reload');
+  stored = JSON.parse(await page.evaluate((key) => localStorage.getItem(key), triageKey(v2Review.id)));
+  assert.equal(stored.findingStatus[complexityId], 'dismissed');
+
+  await page.goto(`${artifacts}/v2#signals/not_a_category`);
+  await page.getByRole('heading', { name: 'Signals', exact: true }).waitFor();
+  await page.waitForFunction(() => location.hash === '#signals');
+  assert.equal(await page.locator('.category-pills button.active').count(), 0);
+  await page.goto(`${artifacts}/v2#bogus`);
+  await page.waitForFunction(() => location.hash === '#overview');
+  await page.locator('.overview').waitFor();
+  await page.goto(`${artifacts}/v2#diff/`);
+  await page.waitForFunction(() => location.hash === '#diff');
+}
+
 async function checkOffline(page) {
   const directory = await fs.mkdtemp(path.join(tmpdir(), 'matcha-review-browser-'));
   const file = path.join(directory, 'review.html');
@@ -725,12 +1228,13 @@ async function checkOffline(page) {
 
     await checkLayout(page, artifacts);
     await checkV2(page, artifacts);
+    await checkSignals(page, artifacts);
     const apiRequestCount = apiRequests.length;
     await checkOffline(page);
     assert.equal(apiRequests.length, apiRequestCount, 'file artifact makes no live review calls');
     assert.deepEqual(errors, []);
     assert.deepEqual(consoleErrors, []);
-    console.log('PASS review browser smoke: wide 2-column diff, 2-line risk switcher, noise fold, inline metric bars with hunk clamping, signal cards, responsive Uji layout, lazy diffs, triage lifecycle, agent discussion, LSP navigation and source drawer');
+    console.log('PASS review browser smoke: wide 2-column diff, 2-line risk switcher, noise fold, inline metric bars with hunk clamping, signal cards, full-width signals triage workbench with source and category filters, all-dismissed recovery and diff show-dismissed, filtered and collapsed-bucket J/K stepping, button-focus keys, missing-file jump notices, v1 AI triage, co-change all-clear suppression, canonical hash fallback, triage persistence, responsive Uji layout, lazy diffs, triage lifecycle, agent discussion, LSP navigation and source drawer');
   } finally {
     finishDiscussion();
     await browser.close();
