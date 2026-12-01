@@ -12,6 +12,7 @@
     ListCollapse,
     ListTree,
     ScanLine,
+    X,
   } from "@lucide/svelte";
   import mascot from "../../assets/mascot.svg?inline";
   import { createFindingThread, loadAgentPreference, loadThreads, saveThreads } from "./lib/reviewThreads.ts";
@@ -54,6 +55,7 @@
   import ReviewFileTree from "./components/review/ReviewFileTree.svelte";
   import ReviewOverview from "./components/review/ReviewOverview.svelte";
   import ReviewSignalsView from "./components/review/ReviewSignalsView.svelte";
+  import ReviewFilesView from "./components/review/ReviewFilesView.svelte";
   import PierreDiffView from "./components/review/PierreDiffView.svelte";
   import SourceDrawer from "./components/review/SourceDrawer.svelte";
 
@@ -83,7 +85,8 @@
   let drawerOpen = false;
   let drawer: SourceDrawer;
   let filesOpen = false;
-  let sortMode: ReviewSortMode = data?.signals ? "risk" : "tree";
+  let sortMode: ReviewSortMode = data?.signals?.files.length ? "risk" : "tree";
+  let routeNotice = "";
   let threads: ReviewThreads = Object.create(null);
   if (data) {
     for (const [id, thread] of Object.entries(loadThreads(data.id))) {
@@ -142,6 +145,9 @@
   $: navigablePaths = files.length
     ? new Set(files.flatMap((file) => [file.path, file.summary.oldPath]).filter(Boolean))
     : new Set((data?.diff.files ?? []).flatMap((file) => [file.newPath, file.oldPath]).filter(Boolean));
+  $: inlineDiffPaths = new Set(
+    files.flatMap((file) => [file.path, file.summary.oldPath]).filter(Boolean),
+  );
   $: diffStepPool = unifiedSteppingPool(signals, findings, {
     statuses: triage.findingStatus,
     showDismissed,
@@ -252,6 +258,8 @@
   }
 
   let revealSequence = 0;
+  let pendingFocus = "";
+  const settleDelays = [0, 60, 140, 260, 450, 750, 1100, 1600, 2200];
 
   function findFile(path: string) {
     return files.find((item) => item.path === path || item.summary.oldPath === path);
@@ -267,9 +275,27 @@
       history.pushState(null, "", hash);
       lastAppliedHash = hash;
     }
-    document
-      .getElementById(`diff-${encodeURIComponent(path)}`)
-      ?.scrollIntoView({ behavior: "smooth", block: "start" });
+    focusCard(path);
+  }
+
+  function focusCard(path: string) {
+    pendingFocus = path;
+    void tick().then(() => settleCard(path, 0));
+  }
+
+  function settleCard(path: string, attempt: number) {
+    if (pendingFocus !== path) return;
+    const card = document.getElementById(`diff-${encodeURIComponent(path)}`);
+    const column = card?.closest(".diff-column");
+    if (!card || !column) return;
+    const box = card.getBoundingClientRect();
+    const columnBox = column.getBoundingClientRect();
+    const atTop = Math.abs(box.top - columnBox.top) <= 4;
+    const fullyVisible = box.top >= columnBox.top - 4 && box.bottom <= columnBox.bottom - 4;
+    if (!atTop && !fullyVisible) card.scrollIntoView({ behavior: "auto", block: "start" });
+    const next = settleDelays[attempt + 1];
+    if (next === undefined) return;
+    setTimeout(() => settleCard(path, attempt + 1), next);
   }
 
   async function revealFile(path: string, line: number) {
@@ -303,7 +329,8 @@
   }
 
   function openFile(path: string, line = 0, category: ReviewSignalCategory | null = null): boolean {
-    if (files.length && !findFile(path)) {
+    if (!findFile(path)) {
+      routeNotice = `${path} has no inline diff in this review; showing its anchored signals instead.`;
       navigate({ view: "signals", category });
       return false;
     }
@@ -327,6 +354,10 @@
     canonicalizeRoute(next);
   }
 
+  function releaseFocus() {
+    pendingFocus = "";
+  }
+
   onMount(() => {
     if (typeof location !== "undefined" && !location.hash) {
       const hash = serializeReviewHash(route);
@@ -337,13 +368,18 @@
     canonicalizeRoute(route);
     window.addEventListener("hashchange", syncFromLocation);
     window.addEventListener("popstate", syncFromLocation);
+    window.addEventListener("wheel", releaseFocus, { passive: true });
+    window.addEventListener("pointerdown", releaseFocus, { passive: true });
     return () => {
       window.removeEventListener("hashchange", syncFromLocation);
       window.removeEventListener("popstate", syncFromLocation);
+      window.removeEventListener("wheel", releaseFocus);
+      window.removeEventListener("pointerdown", releaseFocus);
     };
   });
 
   function diffRendered(path: string) {
+    if (pendingFocus) settleCard(pendingFocus, 0);
     if (!currentItemId || selectedPath !== path) return;
     const card = document.getElementById(`diff-${encodeURIComponent(path)}`);
     card
@@ -610,6 +646,14 @@
           </div>
         {/if}
       </header>
+      {#if routeNotice}
+        <div class="route-notice" role="status">
+          <span>{routeNotice}</span>
+          <button type="button" aria-label="Dismiss notice" onclick={() => (routeNotice = "")}>
+            <X size={14} strokeWidth={1.75} />
+          </button>
+        </div>
+      {/if}
       {#if view === "diff"}
         {#if !api.online}
           <div class="offline-banner">
@@ -711,14 +755,23 @@
         </div>
       {:else}
         <div class="section-scroll">
-          <section class="section-placeholder" aria-labelledby="files-title">
-            <p class="placeholder-eyebrow">{data.project}</p>
-            <h1 id="files-title">Files</h1>
-            <p class="placeholder-copy">{data.diff.files.length} changed {data.diff.files.length === 1 ? "file" : "files"} in this review.</p>
-            <div class="placeholder-actions">
-              <button class="primary-link" type="button" onclick={() => navigate({ view: "diff" })}>Open Diff</button>
-            </div>
-          </section>
+          <ReviewFilesView
+            {data}
+            {signals}
+            files={data.diff.files}
+            {signalsMap}
+            {inlineDiffPaths}
+            viewedFiles={triage.viewedFiles}
+            counts={railCounts}
+            {search}
+            {sortMode}
+            {selectedPath}
+            totalViewed={viewedCount}
+            onSearchChange={(value) => (search = value)}
+            onSortModeChange={(value) => (sortMode = value)}
+            onOpenFile={(path) => openFile(path)}
+            onViewedChange={setViewed}
+          />
         </div>
       {/if}
     </div>
@@ -915,6 +968,34 @@
     color: var(--rv-amber);
     font-size: 12px;
   }
+  .route-notice {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 7px 14px;
+    border-bottom: 1px solid var(--rv-line);
+    background: var(--rv-amber-bg);
+    color: var(--rv-amber);
+    font-size: 12px;
+    line-height: 1.45;
+  }
+  .route-notice span {
+    flex: 1;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .route-notice button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 22px;
+    height: 22px;
+    border: 1px solid var(--rv-line);
+    border-radius: var(--rv-radius);
+    background: var(--rv-surface);
+    color: var(--rv-amber);
+    cursor: pointer;
+  }
   .review-layout {
     position: relative;
     flex: 1;
@@ -935,45 +1016,6 @@
     overflow: auto;
     overscroll-behavior: contain;
     background: var(--rv-bg);
-  }
-  .section-placeholder {
-    max-width: 980px;
-    margin: 0 auto;
-    padding: 52px clamp(16px, 3vw, 32px);
-  }
-  .placeholder-eyebrow {
-    margin: 0 0 8px;
-    color: var(--rv-faint);
-    font: 600 10px var(--rv-mono);
-    letter-spacing: 0.09em;
-    text-transform: uppercase;
-  }
-  .section-placeholder h1 {
-    margin: 0 0 10px;
-    font-size: 34px;
-  }
-  .placeholder-copy {
-    max-width: 62ch;
-    margin: 0 0 16px;
-    color: var(--rv-muted);
-    font-size: 14px;
-    line-height: 1.5;
-  }
-  .placeholder-actions {
-    display: flex;
-    gap: 8px;
-  }
-  .primary-link {
-    padding: 7px 12px;
-    border: 1px solid var(--rv-accent);
-    border-radius: var(--rv-radius);
-    background: var(--rv-accent);
-    color: var(--rv-surface);
-    font: 600 12px var(--rv-sans);
-    cursor: pointer;
-  }
-  .primary-link:hover {
-    background: #1f482d;
   }
   .empty-diff {
     margin: 12vh auto;

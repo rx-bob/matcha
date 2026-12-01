@@ -245,6 +245,93 @@ cleanCoChangeReview.signals.summary.missingCoChanges = [
   { changedPath: 'src/OrderService.java', expectedPath: 'src/OrderServiceTest.java', confidencePct: 88, coChangeCount: 10, totalTouches: 12 },
 ];
 
+const deepNoisePath = 'src/generated/Module99.java';
+const deepReview = structuredClone(largeReview);
+deepReview.id = `${largeReview.id}-deep`;
+deepReview.schemaVersion = 2;
+deepReview.reviews = [];
+deepReview.signals = {
+  summary: {
+    ...v2Review.signals.summary,
+    highRiskFiles: 0,
+    mediumRiskFiles: 0,
+    lowRiskFiles: 104,
+    noiseFiles: 1,
+    complexitySpikes: 0,
+    missingCoChanges: [],
+    untestedFiles: 0,
+    escapeHatches: 0,
+  },
+  files: [
+    {
+      path: 'src/generated/Module50.java',
+      riskTier: 'low',
+      riskScore: 4,
+      riskReasons: ['Nesting 4'],
+      noiseKind: null,
+      churnTouches: 1,
+      isHotspot: false,
+      highRiskPathCategory: null,
+      hasMatchingTestChange: null,
+      escapeHatchCount: 0,
+      maxFanIn: null,
+      functions: [],
+      changedSymbols: [],
+    },
+    {
+      path: deepNoisePath,
+      riskTier: 'noise',
+      riskScore: 0,
+      riskReasons: [],
+      noiseKind: 'generated',
+      churnTouches: 0,
+      isHotspot: false,
+      highRiskPathCategory: null,
+      hasMatchingTestChange: null,
+      escapeHatchCount: 0,
+      maxFanIn: null,
+      functions: [],
+      changedSymbols: [],
+    },
+  ],
+  items: [],
+};
+
+const patchlessPath = 'client/src/lib/missing-patch.ts';
+const patchlessReview = structuredClone(v2Review);
+patchlessReview.id = 'review-patchless-smoke';
+patchlessReview.diff.files.push({
+  oldPath: patchlessPath,
+  newPath: patchlessPath,
+  status: 'modified',
+  additions: 3,
+  deletions: 1,
+});
+
+const emptySignalsReview = structuredClone(v2Review);
+emptySignalsReview.id = 'review-empty-signals-smoke';
+emptySignalsReview.signals.files = [];
+emptySignalsReview.signals.items = [];
+emptySignalsReview.signals.summary = {
+  ...emptySignalsReview.signals.summary,
+  highRiskFiles: 0,
+  mediumRiskFiles: 0,
+  lowRiskFiles: 5,
+  noiseFiles: 0,
+  complexitySpikes: 0,
+  missingCoChanges: [],
+  untestedFiles: 0,
+  escapeHatches: 0,
+};
+
+const longPath = 'client/src/components/review/deeply/nested/directory/structure/ExtremelyLongComponentNameForTesting.ts';
+const longPathReview = structuredClone(v2Review);
+longPathReview.id = 'review-long-path-smoke';
+for (const extra of [longPath, 'client/src/lib/another/really/deep/path/with/a/rather/long/FileName.ts']) {
+  longPathReview.diff.files.push({ oldPath: extra, newPath: extra, status: 'modified', additions: 5, deletions: 1 });
+  longPathReview.diff.rawPatch += `\ndiff --git a/${extra} b/${extra}\n--- a/${extra}\n+++ b/${extra}\n@@ -1,2 +1,2 @@\n-old\n+new\n context\n`;
+}
+
 function json(response, value) {
   response.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
   response.end(JSON.stringify(value));
@@ -276,15 +363,23 @@ function makeServer(firstDiscussion) {
         ? largeReview
         : url.pathname === '/artifacts/v2'
           ? v2Review
-          : url.pathname === '/artifacts/clean'
-            ? cleanReview
-            : url.pathname === '/artifacts/mixed'
-              ? mixedReview
-              : url.pathname === '/artifacts/missing'
-                ? missingReview
-                : url.pathname === '/artifacts/clean-cochange'
-                  ? cleanCoChangeReview
-                  : smokeReview;
+          : url.pathname === '/artifacts/deep'
+            ? deepReview
+            : url.pathname === '/artifacts/patchless'
+              ? patchlessReview
+              : url.pathname === '/artifacts/empty-signals'
+                ? emptySignalsReview
+                : url.pathname === '/artifacts/long-path'
+                  ? longPathReview
+                  : url.pathname === '/artifacts/clean'
+                    ? cleanReview
+                    : url.pathname === '/artifacts/mixed'
+                      ? mixedReview
+                      : url.pathname === '/artifacts/missing'
+                        ? missingReview
+                        : url.pathname === '/artifacts/clean-cochange'
+                          ? cleanCoChangeReview
+                          : smokeReview;
       response.end(reviewHtml(artifact));
       return;
     }
@@ -993,6 +1088,365 @@ async function checkSignals(page, artifacts) {
   await page.waitForFunction(() => location.hash === '#diff');
 }
 
+async function checkFiles(page, artifacts) {
+  const triageKey = `matcha-review-triage:v1:${v2Review.id}`;
+  const chips = page.locator('.files-view .filter-chips button');
+  const chipTexts = async () =>
+    (await chips.allInnerTexts()).map((text) => text.replace(/\s+/g, ' ').trim());
+  const rowPaths = async () =>
+    page.locator('.files-view .matrix-row').evaluateAll((rows) => rows.map((row) => row.dataset.path));
+  const viewedCounter = async () =>
+    (await page.locator('.files-view .viewed-count').innerText()).replace(/\s+/g, ' ').trim();
+  const overflowAt = () =>
+    page.evaluate(() => {
+      const scroller = document.querySelector('.section-scroll');
+      const view = document.querySelector('.files-view');
+      return {
+        doc: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+        scroller: scroller.scrollWidth - scroller.clientWidth,
+        view: view.scrollWidth - view.clientWidth,
+      };
+    });
+  const cardTop = (path) =>
+    page.evaluate((target) => {
+      const card = document.querySelector(`.diff-card[data-file="${target}"]`);
+      const column = document.querySelector('.diff-column');
+      if (!card || !column) return null;
+      const box = card.getBoundingClientRect();
+      const columnBox = column.getBoundingClientRect();
+      return {
+        cardTop: Math.round(box.top - columnBox.top),
+        scrollTop: Math.round(column.scrollTop),
+        inColumn: box.top >= columnBox.top - 6 && box.top < columnBox.bottom - 4,
+        inViewport: box.top >= 0 && box.top < window.innerHeight - 40,
+      };
+    }, path);
+  const waitLanded = async (path) => {
+    await page.waitForFunction((target) => {
+      const card = document.querySelector(`.diff-card[data-file="${target}"]`);
+      const column = document.querySelector('.diff-column');
+      if (!card || !column) return false;
+      const box = card.getBoundingClientRect();
+      const columnBox = column.getBoundingClientRect();
+      return box.top >= columnBox.top - 6 && box.top < columnBox.bottom - 4 && box.top < window.innerHeight - 40;
+    }, path, { timeout: 10000 });
+    const measured = await cardTop(path);
+    assert(measured.inColumn, `${path} card lands inside the diff column (${JSON.stringify(measured)})`);
+    assert(measured.inViewport, `${path} card lands inside the viewport (${JSON.stringify(measured)})`);
+    return measured;
+  };
+
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto(`${artifacts}/v2`);
+  await page.evaluate((key) => localStorage.removeItem(key), triageKey);
+  await page.goto(`${artifacts}/v2#files`);
+  await page.reload();
+  await page.getByRole('heading', { name: 'Files', exact: true }).waitFor();
+  assert.equal(await page.evaluate(() => location.hash), '#files', 'files section is hash addressable');
+
+  const evidence = [];
+  const viewBox = await page.locator('.files-view').boundingBox();
+  const scrollBox = await page.locator('.section-scroll').boundingBox();
+  assert(viewBox.width <= 1122, `files matrix caps at 1120px (${viewBox.width})`);
+  assert(
+    Math.abs(viewBox.x - scrollBox.x - (scrollBox.width - viewBox.width) / 2) <= 2,
+    'files matrix centers on the cream ground',
+  );
+  evidence.push({
+    cap: Math.round(viewBox.width),
+    workspace: Math.round(scrollBox.width),
+    leftGutter: Math.round(viewBox.x - scrollBox.x),
+    rightGutter: Math.round(scrollBox.x + scrollBox.width - viewBox.x - viewBox.width),
+  });
+  assert.equal(
+    await page.locator('.files-view').evaluate((element) => getComputedStyle(element.parentElement).backgroundColor),
+    'rgb(248, 249, 240)',
+  );
+
+  assert.deepEqual(await chipTexts(), ['All 5', 'High 1', 'Medium 1', 'Low 3', 'Unviewed 5']);
+  assert.equal(await viewedCounter(), '0 / 6 viewed');
+  assert.deepEqual(
+    (await page.locator('.files-view .matrix thead th').allTextContents()).map((text) => text.trim()),
+    ['Risk', 'File', 'Reasons', 'Functions', 'Churn', 'Items', 'Viewed'],
+  );
+  assert.deepEqual(await rowPaths(), [
+    'src/OrderService.java',
+    'src/DiscountPolicy.java',
+    'src/OrderController.java',
+    'src/DiscountRule.java',
+    'src/LegacyDiscount.java',
+  ]);
+  const firstRow = page.locator('.files-view .matrix-row').first();
+  assert.equal(await firstRow.locator('.risk-pill').innerText(), 'H');
+  assert.match(await firstRow.innerText(), /OrderService\.java/);
+  assert.deepEqual(
+    (await firstRow.locator('.reason-chip').allInnerTexts()).map((text) => text.trim()),
+    ['CC +7', 'API change', 'Hotspot: 18', 'No test', 'Escape hatch: 1'],
+  );
+  assert.equal((await firstRow.locator('.functions-col').innerText()).trim(), '3 fns · max CC 11');
+  assert.match(await firstRow.locator('.churn-col').innerText(), /\+\s*3\s*−\s*0/);
+  assert.equal((await firstRow.locator('.items-col').innerText()).trim(), '1');
+  assert.match(await firstRow.getAttribute('title'), /Hotspot \(18 touches\)/);
+  const secondRow = page.locator('.files-view .matrix-row').nth(1);
+  assert.equal(await secondRow.locator('.risk-pill').innerText(), 'M');
+  assert.equal((await secondRow.locator('.functions-col').innerText()).trim(), '—');
+  assert.deepEqual((await secondRow.locator('.reason-chip').allInnerTexts()).map((text) => text.trim()), ['Nesting 5']);
+  assert.equal((await secondRow.locator('.items-col').innerText()).trim(), '—');
+
+  const search = page.getByRole('searchbox', { name: 'Search files' });
+  await search.fill('Discount');
+  assert.deepEqual(await rowPaths(), ['src/DiscountPolicy.java', 'src/DiscountRule.java', 'src/LegacyDiscount.java']);
+  assert.deepEqual(await chipTexts(), ['All 3', 'High 0', 'Medium 1', 'Low 2', 'Unviewed 3']);
+  evidence.push({ search: 'Discount', rows: await rowPaths(), chips: await chipTexts() });
+  await search.fill('zzz');
+  assert.equal(await page.locator('.files-view .empty-state').count(), 1, 'search with no hits renders the empty state');
+  await search.clear();
+  await page.locator('.files-view .empty-state').waitFor({ state: 'detached' });
+
+  await chips.nth(1).click();
+  assert.equal(await chips.nth(1).getAttribute('aria-pressed'), 'true');
+  assert.deepEqual(await rowPaths(), ['src/OrderService.java']);
+  await chips.nth(2).click();
+  assert.deepEqual(await rowPaths(), ['src/DiscountPolicy.java']);
+  await chips.nth(3).click();
+  assert.deepEqual(await rowPaths(), ['src/OrderController.java', 'src/DiscountRule.java', 'src/LegacyDiscount.java']);
+  await chips.nth(4).click();
+  assert.equal((await rowPaths()).length, 5, 'unviewed filter starts with every file');
+  await chips.nth(0).click();
+  assert.equal((await rowPaths()).length, 5);
+
+  const discountBox = page.locator('.files-view .matrix-row[data-path="src/DiscountPolicy.java"] input[type="checkbox"]');
+  await discountBox.check();
+  assert.equal(await discountBox.isChecked(), true);
+  assert.equal(await page.evaluate(() => location.hash), '#files', 'viewed checkbox does not navigate');
+  assert.equal(await viewedCounter(), '1 / 6 viewed');
+  assert.deepEqual(await chipTexts(), ['All 5', 'High 1', 'Medium 1', 'Low 3', 'Unviewed 4']);
+  const stored = JSON.parse(await page.evaluate((key) => localStorage.getItem(key), triageKey));
+  assert.equal(stored.viewedFiles['src/DiscountPolicy.java'], true);
+  await page.reload();
+  await page.getByRole('heading', { name: 'Files', exact: true }).waitFor();
+  assert.equal(
+    await page.locator('.files-view .matrix-row[data-path="src/DiscountPolicy.java"] input[type="checkbox"]').isChecked(),
+    true,
+    'viewed state survives a reload',
+  );
+  assert.equal(await viewedCounter(), '1 / 6 viewed');
+  await page.goto(`${artifacts}/v2#diff`);
+  await page.locator('.tree-progress span').waitFor();
+  assert.equal(
+    (await page.locator('.tree-progress span').innerText()).replace(/\s+/g, ' ').trim(),
+    '1 / 6 viewed',
+    'files matrix and diff rail share one viewed counter',
+  );
+  await page.goto(`${artifacts}/v2#files`);
+  await page.getByRole('heading', { name: 'Files', exact: true }).waitFor();
+  assert.equal(
+    await page.locator('.files-view .matrix-row[data-path="src/DiscountPolicy.java"] input[type="checkbox"]').isChecked(),
+    true,
+  );
+
+  await page.locator('.files-view .matrix-row[data-path="src/DiscountPolicy.java"] .path-link').click();
+  await page.waitForFunction(() => decodeURIComponent(location.hash) === '#diff/src/DiscountPolicy.java');
+  const discountLanding = await waitLanded('src/DiscountPolicy.java');
+  evidence.push({ gap: 'row jump lands', path: 'src/DiscountPolicy.java', ...discountLanding });
+  await page.goBack();
+  await page.waitForFunction(() => location.hash === '#files');
+  await page.getByRole('heading', { name: 'Files', exact: true }).waitFor();
+
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto(`${artifacts}/deep#files`);
+  await page.getByRole('heading', { name: 'Files', exact: true }).waitFor();
+  assert.equal(await page.locator('.files-view .matrix').count(), 1, 'deep fixture opens in risk mode');
+  assert((await page.locator('.files-view .matrix-row').count()) > 90, 'deep fixture lists the whole large matrix');
+  const midIndex = await page.evaluate(() =>
+    [...document.querySelectorAll('.files-view .matrix-row')].findIndex((row, index) => index > 40 && !row.querySelector('.no-diff')));
+  assert(midIndex > 40, `deep fixture exposes a mid-list row (${midIndex})`);
+  const midRow = page.locator('.files-view .matrix-row').nth(midIndex);
+  const midPath = await midRow.getAttribute('data-path');
+  await midRow.click();
+  await page.waitForFunction((path) => decodeURIComponent(location.hash) === `#diff/${path}`, midPath);
+  const midLanding = await waitLanded(midPath);
+  assert(midLanding.scrollTop > 500, `mid-list jump scrolls the diff column (${midLanding.scrollTop})`);
+  evidence.push({ gap: 'AC2 mid-list jump', path: midPath, rowIndex: midIndex, ...midLanding });
+  await page.goBack();
+  await page.waitForFunction(() => location.hash === '#files');
+  await page.getByRole('heading', { name: 'Files', exact: true }).waitFor();
+  assert((await page.locator('.files-view .matrix-row').count()) > 90, 'Back restores the full files matrix');
+  evidence.push({ gap: 'AC2 back to files', hash: await page.evaluate(() => location.hash) });
+
+  const deepFold = page.locator('.files-view .noise-fold');
+  assert.equal((await deepFold.locator('summary').innerText()).trim(), 'Noise (1)');
+  await deepFold.locator('summary').click();
+  await page.locator(`.files-view .noise-row[data-path="${deepNoisePath}"]`).click();
+  await page.waitForFunction((path) => decodeURIComponent(location.hash) === `#diff/${path}`, deepNoisePath);
+  await page.waitForFunction((path) => {
+    const host = document.querySelector(`.diff-card[data-file="${path}"] .pierre-host`);
+    return Boolean(host && !host.hidden && host.shadowRoot?.querySelector('[data-line]'));
+  }, deepNoisePath, { timeout: 15000 });
+  const deepNoiseLanding = await waitLanded(deepNoisePath);
+  const deepNoiseLines = await page.locator(`.diff-card[data-file="${deepNoisePath}"] .pierre-host`).evaluate(
+    (host) => host.shadowRoot.querySelectorAll('[data-line]').length,
+  );
+  assert(deepNoiseLines > 0, 'lazy-mounted noise diff renders lines after the jump');
+  assert(deepNoiseLanding.scrollTop > 500, `noise jump scrolls the diff column (${deepNoiseLanding.scrollTop})`);
+  evidence.push({ gap: 'AC2 noise lazy mount', path: deepNoisePath, lines: deepNoiseLines, ...deepNoiseLanding });
+  await page.goBack();
+  await page.waitForFunction(() => location.hash === '#files');
+  await page.getByRole('heading', { name: 'Files', exact: true }).waitFor();
+  assert.equal(await page.locator('.files-view .matrix').count(), 1, 'Back from the noise jump restores the files matrix');
+  evidence.push({ gap: 'AC2 back from noise', hash: await page.evaluate(() => location.hash) });
+
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto(`${artifacts}/patchless#files`);
+  await page.getByRole('heading', { name: 'Files', exact: true }).waitFor();
+  const patchlessRow = page.locator(`.files-view .matrix-row[data-path="${patchlessPath}"]`);
+  await patchlessRow.waitFor();
+  assert.equal((await patchlessRow.locator('.no-diff').innerText()).trim(), 'no inline diff');
+  await patchlessRow.click();
+  await page.waitForFunction(() => location.hash === '#signals');
+  const routeNotice = page.locator('.route-notice');
+  await routeNotice.waitFor();
+  assert.match(await routeNotice.innerText(), /client\/src\/lib\/missing-patch\.ts has no inline diff in this review/);
+  assert.equal(await page.locator('.diff-card').count(), 0, 'a patchless row never lands on an empty diff');
+  evidence.push({ gap: 'patchless row notice', notice: (await routeNotice.innerText()).replace(/\s+/g, ' ').trim(), hash: await page.evaluate(() => location.hash) });
+  await routeNotice.getByRole('button', { name: 'Dismiss notice' }).click();
+  assert.equal(await page.locator('.route-notice').count(), 0, 'the route notice is dismissible');
+
+  await page.goto(`${artifacts}/empty-signals#files`);
+  await page.getByRole('heading', { name: 'Files', exact: true }).waitFor();
+  assert.equal(
+    await page.locator('.files-view .sort-toggle').getByRole('button', { name: 'Tree', exact: true }).getAttribute('aria-pressed'),
+    'true',
+    'an empty signals block falls back to tree mode',
+  );
+  assert.equal(await page.locator('.files-view .matrix').count(), 0);
+  assert.equal(await page.locator('.files-view .noise-fold').count(), 0);
+  assert.equal(await page.locator('.files-view .filter-chips button').count(), 2);
+  await page.locator('.files-view .sort-toggle').getByRole('button', { name: 'Risk', exact: true }).click();
+  assert.deepEqual(
+    (await page.locator('.files-view .matrix thead th').allTextContents()).map((text) => text.trim()),
+    ['File', 'Churn', 'Viewed'],
+    'an empty signals block drops every all-dash risk column',
+  );
+  assert.equal(await page.locator('.files-view .reason-chip').count(), 0);
+  evidence.push({ gap: 'empty signals chrome', headers: ['File', 'Churn', 'Viewed'], riskPills: await page.locator('.files-view .risk-pill').count() });
+
+  await page.setViewportSize({ width: 375, height: 900 });
+  await page.goto(`${artifacts}/long-path#files`);
+  await page.getByRole('heading', { name: 'Files', exact: true }).waitFor();
+  await page.locator('.files-view .sort-toggle').getByRole('button', { name: 'Tree', exact: true }).click();
+  await page.locator('.files-view .tree-row').filter({ hasText: 'ExtremelyLongComponentNameForTesting.ts' }).waitFor();
+  const treeOverflow375 = await overflowAt();
+  assert(treeOverflow375.doc <= 1 && treeOverflow375.scroller <= 1 && treeOverflow375.view <= 1, `long deep paths fit tree mode at 375px (${JSON.stringify(treeOverflow375)})`);
+  evidence.push({ gap: 'tree long path 375', ...treeOverflow375 });
+  for (const width of [768, 761]) {
+    await page.setViewportSize({ width, height: 900 });
+    await page.locator('.files-view .sort-toggle').getByRole('button', { name: 'Risk', exact: true }).click();
+    await page.locator('.files-view .matrix-row').first().waitFor();
+    const tableOverflow = await overflowAt();
+    assert(tableOverflow.scroller <= 1 && tableOverflow.view <= 1, `long paths fit the matrix at ${width}px (${JSON.stringify(tableOverflow)})`);
+    const cellFit = await page.evaluate((target) => {
+      const row = document.querySelector(`.files-view .matrix-row[data-path="${target}"]`);
+      const link = row?.querySelector('.path-link');
+      return link ? { scroll: link.scrollWidth - link.clientWidth, clipped: link.scrollWidth > link.clientWidth + 1 } : null;
+    }, longPath);
+    assert(cellFit && !cellFit.clipped, `long path wraps inside its cell at ${width}px (${JSON.stringify(cellFit)})`);
+    evidence.push({ gap: `matrix long path ${width}`, ...tableOverflow, cell: cellFit });
+  }
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto(`${artifacts}/v2#files`);
+  await page.reload();
+  await page.getByRole('heading', { name: 'Files', exact: true }).waitFor();
+
+  const fold = page.locator('.files-view .noise-fold');
+  assert.equal((await fold.locator('summary').innerText()).trim(), 'Noise (1)');
+  assert.equal(await fold.getAttribute('open'), null, 'noise fold collapsed by default');
+  await fold.locator('summary').click();
+  const noiseRow = page.locator('.files-view .noise-row');
+  assert.equal(await noiseRow.count(), 1, 'noise fold lists every noise file');
+  assert.equal(await noiseRow.getAttribute('data-path'), noisePath);
+  assert.equal((await noiseRow.locator('.noise-kind').innerText()).trim(), 'generated');
+  assert.match(await noiseRow.locator('.churn-col').innerText(), /\+\s*2\s*−\s*0/);
+  await noiseRow.click();
+  await page.waitForFunction((path) => decodeURIComponent(location.hash) === `#diff/${path}`, noisePath);
+  await page.waitForFunction((path) => Boolean(
+    document.querySelector(`.diff-card[data-file="${path}"] .pierre-host`)?.shadowRoot?.querySelector('[data-line]'),
+  ), noisePath, { timeout: 10000 });
+  assert.equal(
+    await page.locator(`.diff-card[data-file="${noisePath}"] .pierre-host`).evaluate((element) => element.hidden),
+    false,
+    'noise row opens the folded noise diff',
+  );
+  await page.goBack();
+  await page.waitForFunction(() => location.hash === '#files');
+  await page.getByRole('heading', { name: 'Files', exact: true }).waitFor();
+
+  await page.locator('.files-view .sort-toggle').getByRole('button', { name: 'Tree', exact: true }).click();
+  assert.equal(await page.locator('.files-view .matrix').count(), 0, 'tree mode replaces the table');
+  assert.equal(await page.locator('.files-view .tree-file').count(), 5);
+  assert.deepEqual(
+    (await page.locator('.files-view .tree-directory > details > summary').allInnerTexts()).map((text) => text.trim()),
+    ['src'],
+    'tree mode nests files under their directories',
+  );
+  assert.equal(await page.locator('.files-view .tree .risk-pill').count(), 5);
+  assert.deepEqual(
+    (await page.locator('.files-view .tree .risk-pill').allInnerTexts()).map((text) => text.trim()),
+    ['M', 'L', 'L', 'L', 'H'],
+    'tree mode keeps path order while carrying every risk pill',
+  );
+  assert.equal(await page.locator('.files-view .tree input[type="checkbox"]').count(), 5);
+  assert.equal(await page.locator('.files-view .tree input[type="checkbox"]:checked').count(), 1, 'tree mode reuses the shared viewed state');
+  const treeFirst = page.locator('.files-view .tree-file').filter({ hasText: 'OrderService.java' }).locator('.tree-row');
+  assert.match(await treeFirst.innerText(), /Hotspot: 18/);
+  assert.match(await treeFirst.innerText(), /\+\s*3\s*−\s*0/);
+  assert.equal((await treeFirst.locator('.risk-pill').innerText()).trim(), 'H');
+  await chips.nth(1).click();
+  assert.equal(await page.locator('.files-view .tree-file').count(), 1, 'tree mode honours the tier filter');
+  await chips.nth(0).click();
+  assert.equal(await page.locator('.files-view .tree-file').count(), 5);
+  await page.locator('.files-view .sort-toggle').getByRole('button', { name: 'Risk', exact: true }).click();
+  assert.equal(await page.locator('.files-view .matrix-row').count(), 5);
+
+  await page.goto(`${artifacts}/smoke#files`);
+  await page.getByRole('heading', { name: 'Files', exact: true }).waitFor();
+  assert.equal(await page.locator('.files-view .matrix').count(), 0, 'v1 artifacts default #files to Tree');
+  assert.equal(await page.locator('.files-view .tree-panel').count(), 1);
+  assert.equal(await page.locator('.files-view .risk-pill').count(), 0, 'v1 artifacts render no risk pills');
+  assert.equal(await page.locator('.files-view .reason-chip').count(), 0);
+  assert.equal(await page.locator('.files-view .noise-fold').count(), 0, 'v1 artifacts render no noise section');
+  assert.equal(await page.locator('.files-view .filter-chips button').count(), 2, 'v1 artifacts hide dead tier chips');
+  await page.locator('.files-view .sort-toggle').getByRole('button', { name: 'Risk', exact: true }).click();
+  assert.equal(await page.locator('.files-view .matrix').count(), 1);
+  assert.equal(await page.locator('.files-view .matrix th').count(), 3, 'v1 risk table drops empty risk columns');
+  assert.equal(await page.locator('.files-view .noise-fold').count(), 0);
+
+  for (const width of [768, 390]) {
+    await page.setViewportSize({ width, height: 900 });
+    await page.goto(`${artifacts}/v2#files`);
+    await page.getByRole('heading', { name: 'Files', exact: true }).waitFor();
+    const noiseFold = page.locator('.files-view .noise-fold');
+    if (!(await noiseFold.evaluate((element) => element.open))) await noiseFold.locator('summary').click();
+    await page.locator('.files-view .noise-row').first().waitFor();
+    const overflow = await overflowAt();
+    assert(overflow.doc <= 1, `files page fits ${width}px (${JSON.stringify(overflow)})`);
+    assert(overflow.scroller <= 1, `files scroller has no horizontal overflow at ${width}px (${JSON.stringify(overflow)})`);
+    assert(overflow.view <= 1, `files matrix has no horizontal overflow at ${width}px (${JSON.stringify(overflow)})`);
+    evidence.push({ width, overflow, mode: width < 760 ? 'cards' : 'table' });
+    const rowDisplay = await page.locator('.files-view .matrix-row').first().evaluate((element) => getComputedStyle(element).display);
+    if (width < 760) {
+      assert.equal(rowDisplay, 'block', 'narrow viewports stack matrix rows into cards');
+      assert.equal(await page.locator('.files-view .matrix thead').evaluate((element) => getComputedStyle(element).display), 'none');
+      assert.equal(await page.locator('.files-view .matrix-row').first().evaluate((element) => getComputedStyle(element).backgroundColor), 'rgb(255, 255, 248)');
+    } else {
+      assert.equal(rowDisplay, 'table-row', 'wide viewports keep the tabular matrix');
+    }
+  }
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.evaluate((key) => localStorage.removeItem(key), triageKey);
+  console.log(`files matrix evidence ${JSON.stringify(evidence)}`);
+}
+
 async function checkOffline(page) {
   const directory = await fs.mkdtemp(path.join(tmpdir(), 'matcha-review-browser-'));
   const file = path.join(directory, 'review.html');
@@ -1229,12 +1683,13 @@ async function checkOffline(page) {
     await checkLayout(page, artifacts);
     await checkV2(page, artifacts);
     await checkSignals(page, artifacts);
+    await checkFiles(page, artifacts);
     const apiRequestCount = apiRequests.length;
     await checkOffline(page);
     assert.equal(apiRequests.length, apiRequestCount, 'file artifact makes no live review calls');
     assert.deepEqual(errors, []);
     assert.deepEqual(consoleErrors, []);
-    console.log('PASS review browser smoke: wide 2-column diff, 2-line risk switcher, noise fold, inline metric bars with hunk clamping, signal cards, full-width signals triage workbench with source and category filters, all-dismissed recovery and diff show-dismissed, filtered and collapsed-bucket J/K stepping, button-focus keys, missing-file jump notices, v1 AI triage, co-change all-clear suppression, canonical hash fallback, triage persistence, responsive Uji layout, lazy diffs, triage lifecycle, agent discussion, LSP navigation and source drawer');
+    console.log('PASS review browser smoke: wide 2-column diff, 2-line risk switcher, noise fold, inline metric bars with hunk clamping, signal cards, full-width signals triage workbench with source and category filters, all-dismissed recovery and diff show-dismissed, filtered and collapsed-bucket J/K stepping, button-focus keys, missing-file jump notices, v1 AI triage, co-change all-clear suppression, full-width files risk and complexity matrix with live tier chips, shared viewed state, noise fold and tree nesting, measured row-jump landings for mid-list and lazy-mounted noise cards with Back restoration, patchless row notices, empty-signals tree fallback, long-path tree and table wrap, v1 tree defaults, 768/390 overflow budgets, canonical hash fallback, triage persistence, responsive Uji layout, lazy diffs, triage lifecycle, agent discussion, LSP navigation and source drawer');
   } finally {
     finishDiscussion();
     await browser.close();

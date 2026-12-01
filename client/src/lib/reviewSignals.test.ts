@@ -2,13 +2,19 @@ import { describe, expect, it } from "vitest"
 import {
   compactReasonTags,
   diffFilePath,
+  fileMatrixFilter,
+  fileMatrixFilterCounts,
+  fileMatrixRows,
   fileSignalsMap,
   filterBySignalCategory,
   formatFunctionMetricChips,
+  formatModifiedFunctions,
   formatRiskTooltip,
   formatSignalMarkdown,
   functionMetricAnchor,
   functionMetricBars,
+  matrixReasonChips,
+  noiseGroups,
   orderFilesForMode,
   orderReviewFileDiffs,
   partitionNoiseFiles,
@@ -409,5 +415,123 @@ describe("reviewSignals", () => {
     ])
     expect(signalCategoryCounts([])).toEqual([])
     expect(signalCategoryLabels.blast_radius).toBe("Blast radius")
+  })
+
+  it("builds risk-ordered matrix rows with viewed state from either side of a rename", () => {
+    const map = fileSignalsMap(signals([
+      fileSignals("src/low.ts", { riskTier: "low", riskScore: 2 }),
+      fileSignals("src/high.ts", { riskTier: "high", riskScore: 92 }),
+      fileSignals("src/medium.ts", { riskTier: "medium", riskScore: 44 }),
+    ]))
+    const renamed: DiffFileSummary = { oldPath: "src/legacy.ts", newPath: "src/high.ts", status: "renamed", additions: 2, deletions: 1 }
+    const rows = fileMatrixRows(
+      [summary("src/low.ts"), renamed, summary("src/medium.ts")],
+      map,
+      { "src/legacy.ts": true },
+    )
+    expect(rows.map((row) => diffFilePath(row.file))).toEqual(["src/high.ts", "src/medium.ts", "src/low.ts"])
+    expect(rows.map((row) => row.tier)).toEqual(["high", "medium", "low"])
+    expect(rows.map((row) => row.viewed)).toEqual([true, false, false])
+    expect(rows[1].signals?.riskScore).toBe(44)
+    expect(fileMatrixRows([], new Map())).toEqual([])
+    expect(fileMatrixRows([summary("src/a.ts")], new Map())[0].tier).toBe("low")
+  })
+
+  it("filters matrix rows by tier, unviewed state and search", () => {
+    const map = fileSignalsMap(signals([
+      fileSignals("src/high.ts", { riskTier: "high" }),
+      fileSignals("src/medium.ts", { riskTier: "medium" }),
+      fileSignals("src/low.ts", { riskTier: "low" }),
+    ]))
+    const rows = fileMatrixRows(
+      [summary("src/high.ts"), summary("src/medium.ts"), summary("src/low.ts"), summary("App.svelte")],
+      map,
+      { "src/high.ts": true },
+    )
+    const paths = (filter: "all" | "high" | "medium" | "low" | "unviewed", search = "") =>
+      fileMatrixFilter(rows, filter, search).map((row) => diffFilePath(row.file))
+    expect(paths("all")).toEqual(["src/high.ts", "src/medium.ts", "src/low.ts", "App.svelte"])
+    expect(paths("high")).toEqual(["src/high.ts"])
+    expect(paths("medium")).toEqual(["src/medium.ts"])
+    expect(paths("low")).toEqual(["src/low.ts", "App.svelte"])
+    expect(paths("unviewed")).toEqual(["src/medium.ts", "src/low.ts", "App.svelte"])
+    expect(paths("all", "  SRC/LOW ")).toEqual(["src/low.ts"])
+    expect(paths("high", "medium")).toEqual([])
+    expect(paths("unviewed", "app")).toEqual(["App.svelte"])
+    expect(fileMatrixFilterCounts(rows)).toEqual({ all: 4, high: 1, medium: 1, low: 2, unviewed: 3 })
+    expect(fileMatrixFilterCounts(fileMatrixFilter(rows, "all", "src/"))).toEqual({ all: 3, high: 1, medium: 1, low: 1, unviewed: 2 })
+    expect(fileMatrixFilterCounts([])).toEqual({ all: 0, high: 0, medium: 0, low: 0, unviewed: 0 })
+  })
+
+  it("summarizes modified functions for the matrix", () => {
+    expect(formatModifiedFunctions([])).toBe("—")
+    expect(formatModifiedFunctions([fn("capture", 3, { cyclomaticAfter: 11 })])).toBe("1 fn · max CC 11")
+    expect(formatModifiedFunctions([
+      fn("capture", 3, { cyclomaticAfter: 11 }),
+      fn("captureTwin", 3, { cyclomaticAfter: 6 }),
+      fn("settle", 40, { cyclomaticAfter: 4 }),
+    ])).toBe("3 fns · max CC 11")
+    expect(formatModifiedFunctions([fn("flat", 1, { cyclomaticAfter: 1 }), fn("flatTwin", 2, { cyclomaticAfter: 1 })])).toBe("2 fns · max CC 1")
+  })
+
+  it("renders transparent reason chips for the matrix", () => {
+    expect(matrixReasonChips([
+      "CC +7",
+      "Public API changed",
+      "Hotspot (18 touches)",
+      "No test change",
+      "Escape hatch (1)",
+      "14 callers",
+      "High-risk path (auth)",
+    ])).toEqual(["CC +7", "API change", "Hotspot: 18", "No test", "Escape hatch: 1"])
+    expect(matrixReasonChips([
+      "Escape hatch (2)",
+      "Cyclomatic complexity +7",
+      "High-risk path (auth)",
+      "Hotspot (1 touch)",
+    ])).toEqual(["Escape hatch: 2", "CC +7", "High-risk: auth", "Hotspot: 1"])
+    expect(matrixReasonChips([
+      "Escape hatch (empty catch)",
+      "Missing co-change (OrderServiceTest.java)",
+      "Weakened test (capture)",
+      "Empty catch ()",
+    ])).toEqual([
+      "Escape hatch: empty catch",
+      "Missing co-change: OrderServiceTest.java",
+      "Weakened test: capture",
+      "Empty catch",
+    ])
+    expect(matrixReasonChips(["Nesting 5"], 0)).toEqual([])
+    expect(matrixReasonChips([])).toEqual([])
+    expect(matrixReasonChips(["Hotspot (18 touches)"], 1)).toEqual(["Hotspot: 18"])
+    expect(matrixReasonChips(Array.from({ length: 8 }, (_, index) => `Reason ${index}`))).toHaveLength(5)
+  })
+
+  it("groups noise files by noise kind in canonical order", () => {
+    const map = fileSignalsMap(signals([
+      fileSignals("src/generated/b.ts", { riskTier: "noise", noiseKind: "generated" }),
+      fileSignals("package-lock.json", { riskTier: "noise", noiseKind: "lockfile" }),
+      fileSignals("src/generated/a.ts", { riskTier: "noise", noiseKind: "generated" }),
+      fileSignals("src/moved.ts", { riskTier: "noise", noiseKind: "rename_only" }),
+      fileSignals("src/formatted.ts", { riskTier: "noise", noiseKind: "formatting_only" }),
+      fileSignals("src/real.ts", { riskTier: "low" }),
+      fileSignals("src/bare.ts", { riskTier: "noise", noiseKind: null }),
+    ]))
+    const files = [
+      "src/generated/b.ts",
+      "package-lock.json",
+      "src/generated/a.ts",
+      "src/moved.ts",
+      "src/formatted.ts",
+      "src/real.ts",
+      "src/bare.ts",
+    ].map((path) => summary(path))
+    const groups = noiseGroups(files, map)
+    expect(groups.map((group) => group.label)).toEqual(["lockfile", "generated", "rename", "formatting", "other"])
+    expect(groups.map((group) => group.kind)).toEqual(["lockfile", "generated", "rename_only", "formatting_only", null])
+    expect(groups[1].files.map(diffFilePath)).toEqual(["src/generated/a.ts", "src/generated/b.ts"])
+    expect(groups.flatMap((group) => group.files).map(diffFilePath)).not.toContain("src/real.ts")
+    expect(noiseGroups(files, new Map())).toEqual([])
+    expect(noiseGroups([], map)).toEqual([])
   })
 })

@@ -2,6 +2,7 @@ import type {
   DiffFileSummary,
   FileSignals,
   FunctionDelta,
+  ReviewNoiseKind,
   ReviewRiskTier,
   ReviewSignalCategory,
   ReviewSignals,
@@ -294,6 +295,131 @@ export function functionMetricBars(
     })
   }
   return bars.sort((a, b) => a.line - b.line)
+}
+
+export type FileMatrixFilter = "all" | "high" | "medium" | "low" | "unviewed"
+
+export interface FileMatrixRow {
+  file: DiffFileSummary
+  signals: FileSignals | null
+  tier: ReviewRiskTier
+  viewed: boolean
+}
+
+export type FileMatrixFilterCounts = Record<FileMatrixFilter, number>
+
+export interface NoiseGroup {
+  kind: ReviewNoiseKind | null
+  label: string
+  files: DiffFileSummary[]
+}
+
+export const noiseKindLabels: Record<ReviewNoiseKind, string> = {
+  lockfile: "lockfile",
+  generated: "generated",
+  rename_only: "rename",
+  formatting_only: "formatting",
+}
+
+const noiseKindOrder: ReviewNoiseKind[] = ["lockfile", "generated", "rename_only", "formatting_only"]
+
+export function fileMatrixRows(
+  files: DiffFileSummary[],
+  signalsMap: Map<string, FileSignals>,
+  viewedFiles: Readonly<Record<string, boolean>> = {},
+): FileMatrixRow[] {
+  return sortFilesByRisk(files, signalsMap).map((file) => {
+    const fileSignals = signalsFor(file, signalsMap)
+    return {
+      file,
+      signals: fileSignals,
+      tier: fileSignals?.riskTier ?? "low",
+      viewed: Boolean(viewedFiles[diffFilePath(file)] ?? viewedFiles[file.oldPath]),
+    }
+  })
+}
+
+export function fileMatrixFilter(
+  rows: readonly FileMatrixRow[],
+  filter: FileMatrixFilter,
+  search: string,
+): FileMatrixRow[] {
+  const query = search.trim().toLowerCase()
+  return rows.filter((row) => {
+    if (query && !diffFilePath(row.file).toLowerCase().includes(query)) return false
+    if (filter === "all") return true
+    if (filter === "unviewed") return !row.viewed
+    return row.tier === filter
+  })
+}
+
+export function fileMatrixFilterCounts(rows: readonly FileMatrixRow[]): FileMatrixFilterCounts {
+  const counts: FileMatrixFilterCounts = { all: rows.length, high: 0, medium: 0, low: 0, unviewed: 0 }
+  for (const row of rows) {
+    if (row.tier === "high") counts.high += 1
+    if (row.tier === "medium") counts.medium += 1
+    if (row.tier === "low") counts.low += 1
+    if (!row.viewed) counts.unviewed += 1
+  }
+  return counts
+}
+
+export function formatModifiedFunctions(functions: readonly FunctionDelta[]): string {
+  if (!functions.length) return "—"
+  let maxCyclomatic = functions[0].cyclomaticAfter
+  for (const fnDelta of functions) {
+    if (fnDelta.cyclomaticAfter > maxCyclomatic) maxCyclomatic = fnDelta.cyclomaticAfter
+  }
+  return `${functions.length} ${functions.length === 1 ? "fn" : "fns"} · max CC ${maxCyclomatic}`
+}
+
+const reasonChipNames: Record<string, string> = {
+  "Public API changed": "API change",
+  "No test change": "No test",
+  "High-risk path": "High-risk",
+}
+
+function reasonChip(reason: string): string {
+  const trimmed = reason.trim()
+  const renamed = reasonChipNames[trimmed]
+  if (renamed) return renamed
+  const complexity = trimmed.match(/^Cyclomatic complexity \+(\d+)$/)
+  if (complexity) return `CC +${complexity[1]}`
+  const parenthetical = trimmed.match(/^(.*?)\s*\((.*)\)$/)
+  if (!parenthetical) return trimmed
+  const name = reasonChipNames[parenthetical[1]] ?? parenthetical[1]
+  const detail = parenthetical[2].trim()
+  if (!detail) return name
+  const count = detail.match(/^(\d+)(?:\s+\w+)?$/)
+  return `${name}: ${count ? count[1] : detail}`
+}
+
+export function matrixReasonChips(reasons: readonly string[], limit = 5): string[] {
+  return reasons.slice(0, Math.max(limit, 0)).map(reasonChip)
+}
+
+export function noiseGroups(
+  files: DiffFileSummary[],
+  signalsMap: Map<string, FileSignals>,
+): NoiseGroup[] {
+  const groups = new Map<string, NoiseGroup>()
+  for (const file of files) {
+    const fileSignals = signalsFor(file, signalsMap)
+    if (fileSignals?.riskTier !== "noise") continue
+    const kind = fileSignals.noiseKind ?? null
+    const key = kind ?? "other"
+    const group = groups.get(key) ?? { kind, label: kind ? noiseKindLabels[kind] : "other", files: [] }
+    group.files.push(file)
+    groups.set(key, group)
+  }
+  const ordered = [...groups.values()].sort((a, b) => {
+    const left = a.kind ? noiseKindOrder.indexOf(a.kind) : noiseKindOrder.length
+    const right = b.kind ? noiseKindOrder.indexOf(b.kind) : noiseKindOrder.length
+    if (left !== right) return left - right
+    return a.label.localeCompare(b.label)
+  })
+  for (const group of ordered) group.files.sort((a, b) => diffFilePath(a).localeCompare(diffFilePath(b)))
+  return ordered
 }
 
 export function formatSignalMarkdown(signal: SignalItem): string {
