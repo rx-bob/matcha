@@ -54,3 +54,4 @@ pub const lsp_registry = @import("lsp/lsp_registry.zig");
 pub const lsp_client = @import("lsp/lsp_client.zig");
 
 pub const lsp_manager = @import("lsp/lsp_manager.zig");
+pub const nav_index = @import("nav/nav_index.zig");
