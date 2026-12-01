@@ -33,6 +33,7 @@ pub const review_worktree = root.review_worktree;
 pub const serve_review_api = root.serve_review_api;
 pub const review_schema = root.review_schema;
 pub const review_signals_schema = root.review_signals_schema;
+pub const review_signals_ts_runtime = root.review_signals_ts_runtime;
 pub const review_options = root.review_options;
 pub const review_personas = root.review_personas;
 pub const review_git = root.review_git;
