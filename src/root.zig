@@ -58,4 +58,5 @@ pub const nav_index = @import("nav/nav_index.zig");
 pub const scip_proto = @import("nav/scip_proto.zig");
 pub const scip_compile = @import("nav/scip_compile.zig");
 pub const nav_store = @import("nav/nav_store.zig");
+pub const nav_slice = @import("nav/nav_slice.zig");
 pub const scip_runner = @import("nav/scip_runner.zig");
