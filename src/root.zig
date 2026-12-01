@@ -56,3 +56,4 @@ pub const lsp_client = @import("lsp/lsp_client.zig");
 pub const lsp_manager = @import("lsp/lsp_manager.zig");
 pub const nav_index = @import("nav/nav_index.zig");
 pub const scip_proto = @import("nav/scip_proto.zig");
+pub const scip_compile = @import("nav/scip_compile.zig");

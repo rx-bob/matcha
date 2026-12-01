@@ -44,3 +44,4 @@ pub const lsp_client = root.lsp_client;
 pub const lsp_manager = root.lsp_manager;
 pub const nav_index = root.nav_index;
 pub const scip_proto = root.scip_proto;
+pub const scip_compile = root.scip_compile;

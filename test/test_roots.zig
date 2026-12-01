@@ -54,4 +54,5 @@ test {
     _ = @import("lsp/lsp_manager_test.zig");
     _ = @import("nav/nav_index_test.zig");
     _ = @import("nav/scip_proto_test.zig");
+    _ = @import("nav/scip_compile_test.zig");
 }
