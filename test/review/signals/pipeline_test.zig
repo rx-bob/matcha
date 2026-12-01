@@ -65,14 +65,25 @@ test "pipeline scores diff summaries without history or snapshots" {
     try std.testing.expectEqualStrings("src/Legacy.java", signals.files[2].path);
     for (signals.files) |file| {
         try std.testing.expectEqual(schema.RiskTier.low, file.riskTier);
-        try std.testing.expectEqual(@as(u32, 0), file.riskScore);
-        try std.testing.expectEqual(@as(usize, 0), file.riskReasons.len);
         try std.testing.expectEqual(@as(usize, 0), file.functions.len);
         try std.testing.expectEqual(@as(usize, 0), file.changedSymbols.len);
     }
-    try std.testing.expectEqual(@as(usize, 0), signals.items.len);
+    try std.testing.expectEqual(@as(u32, 8), signals.files[0].riskScore);
+    try std.testing.expectEqual(@as(usize, 1), signals.files[0].riskReasons.len);
+    try std.testing.expectEqualStrings("No test change", signals.files[0].riskReasons[0]);
+    try std.testing.expectEqual(false, signals.files[0].hasMatchingTestChange.?);
+    try std.testing.expectEqual(@as(u32, 20), signals.files[1].riskScore);
+    const config_category = signals.files[1].highRiskPathCategory;
+    try std.testing.expectEqual(schema.HighRiskPathKind.config, config_category.?);
+    try std.testing.expectEqual(@as(?bool, null), signals.files[1].hasMatchingTestChange);
+    try std.testing.expectEqual(@as(u32, 0), signals.files[2].riskScore);
+    try std.testing.expectEqual(@as(usize, 0), signals.files[2].riskReasons.len);
+    try std.testing.expectEqual(@as(?bool, null), signals.files[2].hasMatchingTestChange);
+    try std.testing.expectEqual(@as(usize, 2), signals.items.len);
     try std.testing.expectEqual(@as(u32, 3), signals.summary.lowRiskFiles);
     try std.testing.expectEqual(@as(u32, 0), signals.summary.noiseFiles);
+    try std.testing.expectEqual(@as(u32, 1), signals.summary.untestedFiles);
+    try std.testing.expectEqual(@as(u32, 1), signals.summary.highRiskPaths);
     try std.testing.expect(!signals.summary.historyAvailable);
     try std.testing.expectEqual(@as(u32, 365), signals.summary.historyDays);
     try std.testing.expectEqual(@as(u32, 2000), signals.summary.historyCommitCap);

@@ -2,6 +2,7 @@ const std = @import("std");
 const nav_index = @import("../../nav/nav_index.zig");
 const review_git = @import("../review_git.zig");
 const review_schema = @import("../review_schema.zig");
+const diff_heuristics = @import("diff_heuristics.zig");
 const signals_config = @import("config.zig");
 const signals_schema = @import("schema.zig");
 const scorer = @import("scorer.zig");
@@ -18,14 +19,7 @@ pub const HistoryAnalysis = struct {
     missing_co_changes: []const signals_schema.MissingCoChange = &.{},
 };
 
-pub const FileHeuristic = struct {
-    path: []const u8,
-    noiseKind: ?signals_schema.NoiseKind = null,
-    highRiskPathCategory: ?signals_schema.HighRiskPathKind = null,
-    hasMatchingTestChange: ?bool = null,
-    escapeHatches: []const scorer.EscapeHatch = &.{},
-    weakenedTests: []const scorer.WeakenedTest = &.{},
-};
+pub const FileHeuristic = diff_heuristics.FileAnalysis;
 
 pub const FunctionMetrics = struct {
     path: []const u8,
@@ -59,6 +53,8 @@ pub fn analyze(
     std.debug.assert(request.head_sha.len > 0);
     std.debug.assert(request.config.history.days > 0);
     std.debug.assert(request.config.history.max_commits > 0);
+    if (request.diff.files.len > review_schema.max_records) return error.InvalidDocument;
+    if (request.heuristics.len > review_schema.max_records) return error.InvalidDocument;
 
     const raw_files = try allocator.alloc(scorer.RawFile, request.diff.files.len);
     defer allocator.free(raw_files);
@@ -80,15 +76,24 @@ pub fn analyze(
         try indexPaths(allocator, &churn_index, history.churn);
     }
 
+    var computed_heuristics: ?diff_heuristics.HeuristicsResult = null;
+    defer if (computed_heuristics) |*result| result.deinit(allocator);
+    const heuristics: []const FileHeuristic = if (request.heuristics.len > 0)
+        request.heuristics
+    else blk: {
+        computed_heuristics = try diff_heuristics.analyze(allocator, request.diff);
+        break :blk computed_heuristics.?.files;
+    };
+
     var heuristic_index: std.StringHashMapUnmanaged(u32) = .empty;
     defer heuristic_index.deinit(allocator);
-    try indexPaths(allocator, &heuristic_index, request.heuristics);
+    try indexPaths(allocator, &heuristic_index, heuristics);
 
     var metrics_index: std.StringHashMapUnmanaged(u32) = .empty;
     defer metrics_index.deinit(allocator);
     try indexPaths(allocator, &metrics_index, request.function_metrics);
 
-    applyIndexes(raw_files, request, churn_index, heuristic_index, metrics_index);
+    applyIndexes(raw_files, request, heuristics, churn_index, heuristic_index, metrics_index);
 
     return scorer.scoreAndPromote(allocator, .{
         .files = raw_files,
@@ -102,12 +107,13 @@ pub fn analyze(
 fn applyIndexes(
     raw_files: []scorer.RawFile,
     request: Request,
+    heuristics: []const FileHeuristic,
     churn_index: std.StringHashMapUnmanaged(u32),
     heuristic_index: std.StringHashMapUnmanaged(u32),
     metrics_index: std.StringHashMapUnmanaged(u32),
 ) void {
-    std.debug.assert(raw_files.len <= review_schema.max_records);
     std.debug.assert(raw_files.len <= std.math.maxInt(u32));
+    std.debug.assert(heuristics.len <= std.math.maxInt(u32));
     for (raw_files) |*raw| {
         if (churn_index.get(raw.path)) |position| {
             const churn = request.history.?.churn[position];
@@ -115,7 +121,7 @@ fn applyIndexes(
             raw.isHotspot = churn.isHotspot;
         }
         if (heuristic_index.get(raw.path)) |position| {
-            const heuristic = request.heuristics[position];
+            const heuristic = heuristics[position];
             raw.noiseKind = heuristic.noiseKind;
             raw.highRiskPathCategory = heuristic.highRiskPathCategory;
             raw.hasMatchingTestChange = heuristic.hasMatchingTestChange;
@@ -140,7 +146,6 @@ fn indexPaths(
     index: *std.StringHashMapUnmanaged(u32),
     entries: anytype,
 ) std.mem.Allocator.Error!void {
-    std.debug.assert(entries.len <= review_schema.max_records);
     std.debug.assert(entries.len <= std.math.maxInt(u32));
     try index.ensureTotalCapacity(allocator, @intCast(entries.len));
     for (entries, 0..) |entry, position| {
