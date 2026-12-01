@@ -452,6 +452,19 @@ test "resolution only opens selected files and diagnoses invalid explicit source
             .err = error.InvalidFieldType,
         },
         .{ .json = "{\"loop\":{}}", .err = error.MissingSchemaVersion },
+        .{ .json = "{\"bogus\":1}", .err = error.MissingSchemaVersion },
+        .{
+            .json = "{\"loop\":{},\"review\":{}}",
+            .err = error.MissingSchemaVersion,
+        },
+        .{
+            .json = "{\"review\":{},\"bogus\":1}",
+            .err = error.UnknownField,
+        },
+        .{
+            .json = "{\"schema_version\":1,\"bogus\":1}",
+            .err = error.UnknownField,
+        },
         .{
             .json = "{\"schema_version\":1,\"loop\":{\"mispelled\":true}}",
             .err = error.UnknownField,
@@ -481,6 +494,50 @@ test "resolution only opens selected files and diagnoses invalid explicit source
         );
     }
     try std.testing.expect(std.mem.indexOf(u8, diag.written(), selected) != null);
+}
+
+test "project review-only configs are accepted and loop-bearing configs stay versioned" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const selected = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/selected.json", .{tmp.sub_path});
+    defer a.free(selected);
+    var diag: std.Io.Writer.Allocating = .init(a);
+    defer diag.deinit();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "selected.json", .data = "{\"review\":{\"auto\":true}}" });
+    var review_only = try resolve(
+        a,
+        std.testing.io,
+        .{ .backend = .codex, .prompt = "x", .config_path = selected },
+        null,
+        selected,
+        &diag.writer,
+    );
+    review_only.deinit();
+    try std.testing.expectEqual(@as(usize, 0), diag.written().len);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "selected.json", .data = "{\"schema_version\":1,\"loop\":{},\"review\":{\"auto\":true}}" });
+    var versioned = try resolve(
+        a,
+        std.testing.io,
+        .{ .backend = .codex, .prompt = "x", .config_path = selected },
+        null,
+        selected,
+        &diag.writer,
+    );
+    versioned.deinit();
+    try std.testing.expectEqual(@as(usize, 0), diag.written().len);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "selected.json", .data = "{\"review\":{\"auto\":true},\"loop\":{\"backend\":\"codex\"}}" });
+    try std.testing.expectError(
+        error.MissingSchemaVersion,
+        resolve(
+            a,
+            std.testing.io,
+            .{ .backend = .codex, .prompt = "x", .config_path = selected },
+            null,
+            selected,
+            &diag.writer,
+        ),
+    );
 }
 
 test "resolved layer ownership cleans all partial allocation failures" {

@@ -353,10 +353,22 @@ function validSignalsSummary(value: unknown): value is SignalsSummary {
     count(value.historyDays) && count(value.historyCommitCap)
 }
 
+function uniqueSignalIds(items: SignalItem[]): boolean {
+  const seen = new Set<string>()
+  for (const item of items) {
+    if (seen.has(item.id)) return false
+    seen.add(item.id)
+  }
+  return true
+}
+
 function validSignals(value: unknown): value is ReviewSignals {
-  return record(value) && onlyKeys(value, reviewSignalsKeys) && validSignalsSummary(value.summary) &&
-    listOf(value.files, maxSignalRecords, validFileSignals) &&
-    listOf(value.items, maxSignalRecords, validSignalItem)
+  if (!record(value) || !onlyKeys(value, reviewSignalsKeys) || !validSignalsSummary(value.summary) ||
+      !listOf(value.files, maxSignalRecords, validFileSignals) ||
+      !listOf(value.items, maxSignalRecords, validSignalItem)) {
+    return false
+  }
+  return uniqueSignalIds(value.items as SignalItem[])
 }
 
 export function parseReviewData(raw: unknown): ReviewDocument {

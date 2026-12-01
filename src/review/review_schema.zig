@@ -159,12 +159,18 @@ pub fn parseAndValidate(allocator: std.mem.Allocator, bytes: []const u8) ReviewE
         .signals = wire.signals,
     };
     try validate(&document);
+    if (document.signals) |signals| {
+        try signals_schema.validateUniqueIds(arena.allocator(), signals.items);
+    }
     document.arena = arena;
     return document;
 }
 
 pub fn serializeAlloc(allocator: std.mem.Allocator, document: ReviewDocument) ReviewError![]u8 {
     validateConst(&document) catch return error.InvalidDocument;
+    if (document.signals) |signals| {
+        try signals_schema.validateUniqueIds(allocator, signals.items);
+    }
     return std.json.Stringify.valueAlloc(allocator, document, .{ .emit_null_optional_fields = true }) catch error.OutOfMemory;
 }
 

@@ -1,3 +1,4 @@
+const std = @import("std");
 const review_schema = @import("../review_schema.zig");
 
 pub const RiskTier = enum { high, medium, low, noise };
@@ -69,8 +70,8 @@ pub const FileSignals = struct {
     hasMatchingTestChange: ?bool = null,
     escapeHatchCount: u32,
     maxFanIn: ?u32 = null,
-    functions: []FunctionDelta,
-    changedSymbols: []SymbolFanIn,
+    functions: []const FunctionDelta,
+    changedSymbols: []const SymbolFanIn,
 };
 
 pub const SignalItem = struct {
@@ -89,7 +90,7 @@ pub const SignalsSummary = struct {
     lowRiskFiles: u32,
     noiseFiles: u32,
     complexitySpikes: u32,
-    missingCoChanges: []MissingCoChange,
+    missingCoChanges: []const MissingCoChange,
     untestedFiles: u32,
     weakenedTests: u32,
     escapeHatches: u32,
@@ -101,24 +102,79 @@ pub const SignalsSummary = struct {
 
 pub const ReviewSignals = struct {
     summary: SignalsSummary,
-    files: []FileSignals,
-    items: []SignalItem,
+    files: []const FileSignals,
+    items: []const SignalItem,
+
+    pub fn deinit(self: *ReviewSignals, allocator: std.mem.Allocator) void {
+        for (self.files) |file| {
+            for (file.riskReasons) |reason| allocator.free(reason);
+            if (file.riskReasons.len > 0) allocator.free(file.riskReasons);
+            if (file.functions.len > 0) allocator.free(file.functions);
+            if (file.changedSymbols.len > 0) allocator.free(file.changedSymbols);
+        }
+        if (self.files.len > 0) allocator.free(self.files);
+        for (self.items) |item| {
+            allocator.free(item.id);
+            allocator.free(item.title);
+            allocator.free(item.reason);
+            if (item.relatedPaths.len > 0) allocator.free(item.relatedPaths);
+        }
+        if (self.items.len > 0) allocator.free(self.items);
+        if (self.summary.missingCoChanges.len > 0) allocator.free(self.summary.missingCoChanges);
+        self.files = &.{};
+        self.items = &.{};
+        self.summary.missingCoChanges = &.{};
+        std.debug.assert(self.files.len == 0);
+        std.debug.assert(self.items.len == 0);
+    }
 };
 
 pub fn validateSignals(signals: *const ReviewSignals) review_schema.ReviewError!void {
     try requireCount(signals.files.len);
     try requireCount(signals.items.len);
+    std.debug.assert(signals.files.len <= review_schema.max_records);
+    std.debug.assert(signals.items.len <= review_schema.max_records);
     try validateSummary(&signals.summary);
     for (signals.files) |file| {
         try validateFile(&file);
     }
+    try requireUniqueIds(signals.items);
     for (signals.items) |item| {
         try validateItem(&item);
     }
 }
 
+fn requireUniqueIds(items: []const SignalItem) review_schema.ReviewError!void {
+    std.debug.assert(items.len <= review_schema.max_records);
+    std.debug.assert(items.len <= std.math.maxInt(u32));
+    for (items, 0..) |item, index| {
+        try requireText(item.id);
+        for (items[0..index]) |prior| {
+            if (prior.id.len != item.id.len) continue;
+            if (std.mem.eql(u8, prior.id, item.id)) return error.InvalidDocument;
+        }
+    }
+}
+
+pub fn validateUniqueIds(
+    allocator: std.mem.Allocator,
+    items: []const SignalItem,
+) review_schema.ReviewError!void {
+    std.debug.assert(items.len <= review_schema.max_records);
+    std.debug.assert(items.len <= std.math.maxInt(u32));
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    defer seen.deinit(allocator);
+    try seen.ensureTotalCapacity(allocator, @intCast(items.len));
+    for (items) |item| {
+        const entry = seen.getOrPutAssumeCapacity(item.id);
+        if (entry.found_existing) return error.InvalidDocument;
+    }
+}
+
 fn validateSummary(summary: *const SignalsSummary) review_schema.ReviewError!void {
     try requireCount(summary.missingCoChanges.len);
+    std.debug.assert(summary.missingCoChanges.len <= review_schema.max_records);
+    std.debug.assert(summary.escapeHatches <= std.math.maxInt(u32));
     for (summary.missingCoChanges) |co_change| {
         try requireText(co_change.changedPath);
         try requireText(co_change.expectedPath);
@@ -130,6 +186,8 @@ fn validateSummary(summary: *const SignalsSummary) review_schema.ReviewError!voi
 fn validateFile(file: *const FileSignals) review_schema.ReviewError!void {
     try requireText(file.path);
     try requireCount(file.riskReasons.len);
+    std.debug.assert(file.path.len <= review_schema.max_string_bytes);
+    std.debug.assert(file.riskReasons.len <= review_schema.max_records);
     for (file.riskReasons) |reason| {
         try requireText(reason);
     }
@@ -148,12 +206,16 @@ fn validateFunction(function: *const FunctionDelta) review_schema.ReviewError!vo
     if (function.startLine == 0 or function.endLine < function.startLine) {
         return error.InvalidDocument;
     }
+    std.debug.assert(function.name.len > 0);
+    std.debug.assert(function.endLine >= function.startLine);
 }
 
 fn validateSymbol(symbol: *const SymbolFanIn) review_schema.ReviewError!void {
     try requireText(symbol.symbolName);
     try requireText(symbol.file);
     if (symbol.line == 0) return error.InvalidDocument;
+    std.debug.assert(symbol.symbolName.len > 0);
+    std.debug.assert(symbol.line > 0);
 }
 
 fn validateItem(item: *const SignalItem) review_schema.ReviewError!void {
@@ -161,6 +223,8 @@ fn validateItem(item: *const SignalItem) review_schema.ReviewError!void {
     try requireText(item.title);
     try requireText(item.reason);
     try requireCount(item.relatedPaths.len);
+    std.debug.assert(item.id.len > 0);
+    std.debug.assert(item.relatedPaths.len <= review_schema.max_records);
     for (item.relatedPaths) |path| {
         try requireText(path);
     }
@@ -173,9 +237,13 @@ fn validateItem(item: *const SignalItem) review_schema.ReviewError!void {
 }
 
 fn requireText(value: []const u8) review_schema.ReviewError!void {
+    std.debug.assert(review_schema.max_string_bytes > 0);
+    std.debug.assert(review_schema.max_records > 0);
     if (value.len == 0 or value.len > review_schema.max_string_bytes) return error.InvalidDocument;
 }
 
 fn requireCount(value: usize) review_schema.ReviewError!void {
+    std.debug.assert(review_schema.max_records > 0);
+    std.debug.assert(value <= std.math.maxInt(usize));
     if (value > review_schema.max_records) return error.InvalidDocument;
 }
