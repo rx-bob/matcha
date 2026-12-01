@@ -3,7 +3,7 @@ const std = @import("std");
 pub const assets = @import("../render/assets.zig");
 pub const serve_options = @import("serve_options.zig");
 pub const serve_catalog = @import("serve_catalog.zig");
-const lsp = @import("../lsp/lsp_manager.zig");
+const nav_store = @import("../nav/nav_store.zig");
 const serve_review_api = @import("serve_review_api.zig");
 const serve_routes = @import("serve_routes.zig");
 
@@ -69,8 +69,18 @@ pub fn run(
 
     try scanner.start(allocator);
 
-    var sessions = lsp.Manager.init(allocator, io);
-    defer sessions.deinit();
+    var store_storage: ?nav_store.Store = if (options.nav_cache_root) |custom_root|
+        try nav_store.Store.init(allocator, io, custom_root)
+    else
+        nav_store.Store.init(allocator, io, null) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => blk: {
+                try stderr.print("matcha serve: navigation store unavailable: {s}\n", .{@errorName(err)});
+                break :blk null;
+            },
+        };
+    defer if (store_storage) |*store| store.deinit();
+    const store_ptr: ?*nav_store.Store = if (store_storage) |*store| store else null;
 
     shutdown_requested.store(false, .release);
     installShutdownHandler();
@@ -104,7 +114,7 @@ pub fn run(
             continue;
         }
         _ = active_connections.fetchAdd(1, .acq_rel);
-        connections.concurrent(io, handleAcceptedConnection, .{ allocator, io, stream, &scanner, &sessions, &active_connections, allow_remote_discussion, &discussion_cache }) catch {
+        connections.concurrent(io, handleAcceptedConnection, .{ allocator, io, stream, &scanner, store_ptr, &active_connections, allow_remote_discussion, &discussion_cache }) catch {
             _ = active_connections.fetchSub(1, .acq_rel);
             stream.close(io);
         };
@@ -117,14 +127,14 @@ fn handleAcceptedConnection(
     io: std.Io,
     stream: net.Stream,
     scanner: *serve_catalog.Scanner,
-    sessions: *lsp.Manager,
+    store: ?*nav_store.Store,
     active_connections: *std.atomic.Value(u32),
     allow_remote_discussion: bool,
     discussion_cache: *serve_review_api.BackendCache,
 ) void {
     defer _ = active_connections.fetchSub(1, .acq_rel);
     defer stream.close(io);
-    handleConnectionWithReviews(allocator, io, stream, scanner, sessions, allow_remote_discussion, discussion_cache) catch {};
+    handleConnectionWithReviews(allocator, io, stream, scanner, store, allow_remote_discussion, discussion_cache) catch {};
 }
 
 pub fn resolveAddress(host: []const u8, port: u16) !net.IpAddress {
@@ -193,12 +203,22 @@ pub fn handleConnection(
     return handleConnectionWithReviews(allocator, io, stream, scanner, null, false, null);
 }
 
+pub fn handleConnectionWithNav(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    stream: net.Stream,
+    scanner: *serve_catalog.Scanner,
+    store: ?*nav_store.Store,
+) !void {
+    return handleConnectionWithReviews(allocator, io, stream, scanner, store, false, null);
+}
+
 fn handleConnectionWithReviews(
     allocator: std.mem.Allocator,
     io: std.Io,
     stream: net.Stream,
     scanner: *serve_catalog.Scanner,
-    manager: ?*lsp.Manager,
+    store: ?*nav_store.Store,
     allow_remote_discussion: bool,
     discussion_cache: ?*serve_review_api.BackendCache,
 ) !void {
@@ -276,7 +296,7 @@ fn handleConnectionWithReviews(
         },
         else => return err,
     };
-    try dispatchRequest(allocator, io, writer, scanner, manager, method, path, body, .{
+    try dispatchRequest(allocator, io, writer, scanner, store, method, path, body, .{
         .cache = discussion_cache,
         .cancel_socket = if (headers.origin_len != null) stream.socket.handle else null,
     });
@@ -389,7 +409,7 @@ fn dispatchRequest(
     io: std.Io,
     writer: *std.Io.Writer,
     scanner: *serve_catalog.Scanner,
-    manager: ?*lsp.Manager,
+    store: ?*nav_store.Store,
     method: []const u8,
     path: []const u8,
     body: []const u8,
@@ -410,7 +430,7 @@ fn dispatchRequest(
         return;
     }
     if (is_review) {
-        const response = try serve_review_api.handleWithDiscussion(allocator, io, scanner, manager, method, path, body, discussion_services);
+        const response = try serve_review_api.handleWithDiscussion(allocator, io, scanner, store, method, path, body, discussion_services);
         defer response.deinit(allocator);
         try serve_review_api.writeResponse(writer, response, head);
         return;
