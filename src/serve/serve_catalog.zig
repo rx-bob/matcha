@@ -25,6 +25,7 @@ pub const ArtifactMetadata = struct {
     status: ?[]const u8 = null,
     generated_at: ?[]const u8 = null,
     diagram_kind: ?[]const u8 = null,
+    repo_root: ?[]const u8 = null,
     checkout_root: ?[]const u8 = null,
     review_head_sha: ?[]const u8 = null,
     review_base_sha: ?[]const u8 = null,
@@ -375,6 +376,7 @@ fn parseReviewInternals(
     defer arena.deinit();
     const Probe = struct {
         source: ?struct {
+            repoRoot: ?[]const u8 = null,
             checkoutRoot: ?[]const u8 = null,
             headSha: ?[]const u8 = null,
             baseSha: ?[]const u8 = null,
@@ -400,6 +402,11 @@ fn parseReviewInternals(
         else => return,
     };
     if (probe.source) |source| {
+        if (source.repoRoot) |root| {
+            if (std.fs.path.isAbsolute(root) and std.mem.indexOfScalar(u8, root, 0) == null and !hasParentComponent(root)) {
+                entry.metadata.repo_root = try allocator.dupe(u8, root);
+            }
+        }
         if (source.checkoutRoot) |root| {
             if (std.fs.path.isAbsolute(root) and std.mem.indexOfScalar(u8, root, 0) == null and !hasParentComponent(root)) {
                 entry.metadata.checkout_root = try allocator.dupe(u8, root);
@@ -883,6 +890,7 @@ pub fn freeEntryMetadata(allocator: std.mem.Allocator, entry: CatalogEntry) void
     if (entry.metadata.status) |s| allocator.free(s);
     if (entry.metadata.generated_at) |s| allocator.free(s);
     if (entry.metadata.diagram_kind) |s| allocator.free(s);
+    if (entry.metadata.repo_root) |s| allocator.free(s);
     if (entry.metadata.checkout_root) |s| allocator.free(s);
     if (entry.metadata.review_head_sha) |s| allocator.free(s);
     if (entry.metadata.review_base_sha) |s| allocator.free(s);

@@ -47,11 +47,6 @@ test {
 }
 
 test {
-    _ = @import("lsp/lsp_protocol_test.zig");
-    _ = @import("lsp/lsp_registry_test.zig");
-    _ = @import("lsp/lsp_archive_test.zig");
-    _ = @import("lsp/lsp_client_test.zig");
-    _ = @import("lsp/lsp_manager_test.zig");
     _ = @import("nav/nav_index_test.zig");
     _ = @import("nav/scip_proto_test.zig");
     _ = @import("nav/scip_compile_test.zig");

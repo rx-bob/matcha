@@ -19,6 +19,7 @@ const nav_slice = @import("../nav/nav_slice.zig");
 const nav_store = @import("../nav/nav_store.zig");
 const scip_compile = @import("../nav/scip_compile.zig");
 const scip_proto = @import("../nav/scip_proto.zig");
+const scip_runner = @import("../nav/scip_runner.zig");
 
 pub const ExitCode = serve_options.ExitCode;
 pub const git_program = "git";
@@ -30,6 +31,7 @@ pub const ReviewServices = struct {
     cwd: ?[]const u8 = null,
     cache_root: ?[]const u8 = null,
     nav_cache_root: ?[]const u8 = null,
+    scip_process_runner: ?scip_runner.ProcessRunner = null,
 };
 
 pub fn run(
@@ -69,7 +71,7 @@ pub fn runWithServices(
             try writeHelp(stdout);
             return .ok;
         },
-        .clean => |clean| return runClean(allocator, io, clean, stdout, stderr),
+        .clean => |clean| return runClean(allocator, io, clean, stdout, stderr, environment, services),
         .review => |review_options| return runReview(
             allocator,
             io,
@@ -222,18 +224,27 @@ fn runReview(
     if (options.serve) {
         const directory = std.fs.path.dirname(output) orelse source.repoRoot;
         const serve_output = if (options.quiet or options.json) stderr else stdout;
+        const serve_nav_cache = resolveNavCacheRootAlloc(a, environment, services) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => null,
+        };
         if (options.open) {
             var open_context = OpenContext{ .allocator = a, .io = io, .relative_path = try std.fs.path.relativeAlloc(a, directory, null, directory, output), .stderr = stderr };
             const serve_exit = try serve.run(a, io, .{
                 .directory = directory,
                 .host = "127.0.0.1",
                 .port = 0,
+                .nav_cache_root = serve_nav_cache,
                 .on_listening_context = &open_context,
                 .on_listening = openAtPort,
             }, serve_output, stderr);
             return if (review_exit != .ok) review_exit else serve_exit;
         }
-        const serve_exit = try serve.run(a, io, .{ .directory = directory, .host = "127.0.0.1" }, serve_output, stderr);
+        const serve_exit = try serve.run(a, io, .{
+            .directory = directory,
+            .host = "127.0.0.1",
+            .nav_cache_root = serve_nav_cache,
+        }, serve_output, stderr);
         return if (review_exit != .ok) review_exit else serve_exit;
     }
     return review_exit;
@@ -244,22 +255,48 @@ pub fn exitCodeForReviews(reviews: []const schema.PersonaReview) ExitCode {
     return .failure;
 }
 
-fn runClean(allocator: std.mem.Allocator, io: std.Io, clean: options_mod.CleanOptions, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !ExitCode {
-    const cache_root = try worktree.defaultCacheRootAlloc(allocator);
+fn runClean(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    clean: options_mod.CleanOptions,
+    stdout: *std.Io.Writer,
+    stderr: *std.Io.Writer,
+    environment: *const std.process.Environ.Map,
+    services: ReviewServices,
+) !ExitCode {
+    const cache_root = if (services.cache_root) |custom|
+        try allocator.dupe(u8, custom)
+    else
+        try worktree.defaultCacheRootAlloc(allocator);
     defer allocator.free(cache_root);
+
+    const nav_cache_root = try resolveNavCacheRootAlloc(allocator, environment, services);
+    defer allocator.free(nav_cache_root);
+
     const repo_root: ?[]u8 = if (clean.all) null else if (clean.repo_root) |root|
         try std.fs.path.resolve(allocator, &.{ ".", root })
     else blk: {
-        const cwd = try std.process.currentPathAlloc(io, allocator);
+        const cwd = if (services.cwd) |custom|
+            try allocator.dupe(u8, custom)
+        else
+            try std.process.currentPathAlloc(io, allocator);
         defer allocator.free(cwd);
-        break :blk try resolveRepoRoot(allocator, io, git_program, cwd);
+        break :blk try resolveRepoRoot(allocator, io, services.git_program, cwd);
     };
     defer if (repo_root) |root| allocator.free(root);
-    const count = worktree.cleanWorktrees(allocator, io, git_program, cache_root, repo_root) catch |err| {
+
+    const worktree_count = worktree.cleanWorktrees(allocator, io, services.git_program, cache_root, repo_root) catch |err| {
         try stderr.print("matcha review clean: {s}\n", .{@errorName(err)});
         return .failure;
     };
-    try stdout.print("Removed {d} cached review worktrees.\n", .{count});
+    const scip_count = scip_runner.cleanCache(allocator, io, nav_cache_root, repo_root) catch |err| {
+        try stderr.print("matcha review clean: {s}\n", .{@errorName(err)});
+        return .failure;
+    };
+    try stdout.print(
+        "Removed {d} cached review worktrees and {d} cached SCIP index directories.\n",
+        .{ worktree_count, scip_count },
+    );
     return .ok;
 }
 
@@ -467,7 +504,6 @@ fn prepareEmbeddedNavAlloc(
     services: ReviewServices,
 ) !?nav_slice.EmbeddedPayload {
     if (options.no_index) return null;
-    if (options.scip_path == null and options.base_scip_path == null) return null;
 
     const nav_cache_root: ?[]u8 = resolveNavCacheRootAlloc(allocator, environment, services) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -483,14 +519,25 @@ fn prepareEmbeddedNavAlloc(
             allocator,
             io,
             scip_path,
-            source.checkoutRoot,
+            source.repoRoot,
             source.headSha,
             nav_cache_root,
             "head",
             stderr,
         )
     else
-        null;
+        try autoIndexSideAlloc(
+            allocator,
+            io,
+            source.repoRoot,
+            source.headSha,
+            source.checkoutRoot,
+            nav_cache_root,
+            "head",
+            environment,
+            services.scip_process_runner,
+            stderr,
+        );
     defer if (head_snapshot) |*snap| snap.deinit(allocator);
 
     var base_snapshot = if (options.base_scip_path) |scip_path|
@@ -498,14 +545,22 @@ fn prepareEmbeddedNavAlloc(
             allocator,
             io,
             scip_path,
-            source.checkoutRoot,
+            source.repoRoot,
             source.baseSha,
             nav_cache_root,
             "base",
             stderr,
         )
     else
-        null;
+        try autoIndexBaseSideAlloc(
+            allocator,
+            io,
+            source,
+            nav_cache_root,
+            environment,
+            services,
+            stderr,
+        );
     defer if (base_snapshot) |*snap| snap.deinit(allocator);
 
     if (head_snapshot == null and base_snapshot == null) return null;
@@ -526,7 +581,7 @@ fn prepareEmbeddedNavAlloc(
     const payload = nav_slice.buildEmbeddedPayloadAlloc(
         allocator,
         io,
-        source.checkoutRoot,
+        source.repoRoot,
         base_sha,
         head_sha,
         slice_diff_files,
@@ -541,6 +596,191 @@ fn prepareEmbeddedNavAlloc(
         },
     };
     return payload;
+}
+
+fn autoIndexBaseSideAlloc(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    source: schema.ReviewSource,
+    nav_cache_root: ?[]const u8,
+    environment: *const std.process.Environ.Map,
+    services: ReviewServices,
+    stderr: *std.Io.Writer,
+) !?nav_index.Snapshot {
+    const cache_root = nav_cache_root orelse return null;
+    if (!nav_store.validSha(source.baseSha)) {
+        try stderr.print("matcha review: warning: base commit '{s}' is not a valid git SHA for SCIP indexing\n", .{source.baseSha});
+        return null;
+    }
+
+    var cached_hit = false;
+    {
+        var store: ?nav_store.Store = nav_store.Store.init(allocator, io, cache_root) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => blk: {
+                try stderr.print("matcha review: warning: unable to check base SCIP cache: {s}\n", .{@errorName(err)});
+                break :blk null;
+            },
+        };
+        defer if (store) |*s| s.deinit();
+        if (store) |*s| {
+            const dual = s.status(source.repoRoot, null, source.baseSha) catch |err| switch (err) {
+                error.InvalidRepoRoot => nav_store.DualStatus{},
+            };
+            cached_hit = dual.base.available;
+        }
+    }
+
+    if (cached_hit) {
+        return autoIndexSideAlloc(
+            allocator,
+            io,
+            source.repoRoot,
+            source.baseSha,
+            source.repoRoot,
+            cache_root,
+            "base",
+            environment,
+            services.scip_process_runner,
+            stderr,
+        );
+    }
+
+    const wt_cache_root: ?[]const u8 = if (services.cache_root) |custom|
+        try allocator.dupe(u8, custom)
+    else
+        worktree.defaultCacheRootAlloc(allocator) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => blk: {
+                try stderr.print("matcha review: warning: unable to resolve worktree cache directory: {s}\n", .{@errorName(err)});
+                break :blk null;
+            },
+        };
+    defer if (wt_cache_root) |path| allocator.free(path);
+    const worktree_root = wt_cache_root orelse return null;
+
+    const base_checkout: ?worktree.Checkout = worktree.acquireForSha(
+        allocator,
+        io,
+        services.git_program,
+        worktree_root,
+        source.repoRoot,
+        source.baseSha,
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => blk: {
+            try stderr.print("matcha review: warning: unable to acquire base worktree for {s}: {s}\n", .{ source.baseSha, @errorName(err) });
+            break :blk null;
+        },
+    };
+    defer if (base_checkout) |checkout| checkout.deinit(allocator, io);
+    const checkout = base_checkout orelse return null;
+
+    return autoIndexSideAlloc(
+        allocator,
+        io,
+        source.repoRoot,
+        source.baseSha,
+        checkout.path,
+        cache_root,
+        "base",
+        environment,
+        services.scip_process_runner,
+        stderr,
+    );
+}
+
+fn autoIndexSideAlloc(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    repo_root: []const u8,
+    sha: []const u8,
+    checkout_root: []const u8,
+    nav_cache_root: ?[]const u8,
+    side_label: []const u8,
+    environment: *const std.process.Environ.Map,
+    process_runner: ?scip_runner.ProcessRunner,
+    stderr: *std.Io.Writer,
+) !?nav_index.Snapshot {
+    std.debug.assert(side_label.len > 0);
+    const cache_root = nav_cache_root orelse return null;
+    if (!nav_store.validSha(sha)) {
+        try stderr.print("matcha review: warning: {s} commit '{s}' is not a valid git SHA for SCIP indexing\n", .{ side_label, sha });
+        return null;
+    }
+
+    var ensure_res = scip_runner.ensureIndex(allocator, io, .{
+        .repo_root = repo_root,
+        .sha = sha,
+        .checkout_root = checkout_root,
+        .cache_root = cache_root,
+        .environment = environment,
+        .runner = process_runner,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            try stderr.print("matcha review: warning: {s} SCIP indexing failed: {s}\n", .{ side_label, @errorName(err) });
+            return null;
+        },
+    };
+    defer ensure_res.deinit(allocator);
+
+    if (!ensure_res.ok()) {
+        try stderr.print(
+            "matcha review: warning: {s} SCIP indexing skipped ({s}): {s}\n",
+            .{ side_label, @tagName(ensure_res.status), ensure_res.message },
+        );
+        return null;
+    }
+
+    const nav_path = ensure_res.nav_path orelse return null;
+    return loadNavJsonSnapshotAlloc(allocator, io, nav_path, side_label, stderr);
+}
+
+fn loadNavJsonSnapshotAlloc(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    nav_path: []const u8,
+    side_label: []const u8,
+    stderr: *std.Io.Writer,
+) !?nav_index.Snapshot {
+    std.debug.assert(nav_path.len > 0);
+    std.debug.assert(side_label.len > 0);
+    const bytes = std.Io.Dir.cwd().readFileAlloc(
+        io,
+        nav_path,
+        allocator,
+        .limited(nav_index.max_document_bytes + 1),
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            try stderr.print(
+                "matcha review: warning: failed to read {s} nav index '{s}': {s}\n",
+                .{ side_label, nav_path, @errorName(err) },
+            );
+            return null;
+        },
+    };
+    defer allocator.free(bytes);
+
+    if (bytes.len > nav_index.max_document_bytes) {
+        try stderr.print(
+            "matcha review: warning: {s} nav index '{s}' exceeds max size\n",
+            .{ side_label, nav_path },
+        );
+        return null;
+    }
+
+    return nav_index.Snapshot.parseJsonAlloc(allocator, bytes) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            try stderr.print(
+                "matcha review: warning: failed to parse {s} nav index '{s}': {s}\n",
+                .{ side_label, nav_path, @errorName(err) },
+            );
+            return null;
+        },
+    };
 }
 
 fn resolveNavCacheRootAlloc(

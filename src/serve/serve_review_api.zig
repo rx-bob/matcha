@@ -79,10 +79,15 @@ fn parseQuery(allocator: std.mem.Allocator, args: []const u8) !Query {
 
 pub const Checkout = struct {
     root: []const u8,
+    repo_root: ?[]const u8 = null,
     language: ?[]const u8,
     head_sha: ?[]const u8,
     base_sha: ?[]const u8 = null,
 };
+
+fn navRoot(checkout: Checkout) []const u8 {
+    return checkout.repo_root orelse checkout.root;
+}
 
 fn lookup(allocator: std.mem.Allocator, scanner: *catalog.Scanner, artifact: []const u8) !?Checkout {
     var guard = scanner.snapshotLock();
@@ -94,13 +99,15 @@ fn lookup(allocator: std.mem.Allocator, scanner: *catalog.Scanner, artifact: []c
     if (!std.fs.path.isAbsolute(root) or std.mem.indexOfScalar(u8, root, 0) != null) return null;
     const root_owned = try allocator.dupe(u8, root);
     errdefer allocator.free(root_owned);
+    const repo_root_owned = if (entry.metadata.repo_root) |repo| try allocator.dupe(u8, repo) else null;
+    errdefer if (repo_root_owned) |value| allocator.free(value);
     const language = entry.metadata.review_language;
     const owned_language = if (language) |value| try allocator.dupe(u8, value) else null;
     errdefer if (owned_language) |value| allocator.free(value);
     const head_sha = if (entry.metadata.review_head_sha) |sha| try allocator.dupe(u8, sha) else null;
     errdefer if (head_sha) |value| allocator.free(value);
     const base_sha = if (entry.metadata.review_base_sha) |sha| try allocator.dupe(u8, sha) else null;
-    return .{ .root = root_owned, .language = owned_language, .head_sha = head_sha, .base_sha = base_sha };
+    return .{ .root = root_owned, .repo_root = repo_root_owned, .language = owned_language, .head_sha = head_sha, .base_sha = base_sha };
 }
 
 pub fn revisionMessage(expected: []const u8, porcelain: []const u8) ?[]const u8 {
@@ -259,12 +266,12 @@ pub fn handleWithDiscussion(
         const sha = shaForSide(checkout, side);
 
         if (is_file) {
-            return fileResponse(allocator, scratch, io, checkout.root, sha, path);
+            return fileResponse(allocator, scratch, io, navRoot(checkout), sha, path);
         }
 
         const line = parseCoordinate(query.line) orelse return failure(allocator, "400 Bad Request", "Invalid source line");
         const col = parseCoordinate(query.col) orelse return failure(allocator, "400 Bad Request", "Invalid source column");
-        return navResponse(allocator, scratch, store, checkout.root, sha, operation.?, path, line, col);
+        return navResponse(allocator, scratch, store, navRoot(checkout), sha, operation.?, path, line, col);
     }
     return failure(allocator, "404 Not Found", "Unknown review endpoint");
 }
@@ -276,7 +283,8 @@ fn statusResponse(
     checkout: Checkout,
     explicit_side: ?nav_index.Side,
 ) !Response {
-    const checkout_exists = checkoutRootExists(io, checkout.root);
+    const nav_root = navRoot(checkout);
+    const checkout_exists = checkoutRootExists(io, nav_root);
     if (!checkout_exists) {
         const msg = "The review checkout is unavailable";
         return jsonResponse(allocator, "200 OK", .{
@@ -292,7 +300,7 @@ fn statusResponse(
     var head_ready = false;
     var base_ready = false;
     if (store) |nav| {
-        const dual = nav.status(checkout.root, checkout.head_sha, checkout.base_sha) catch |err| switch (err) {
+        const dual = nav.status(nav_root, checkout.head_sha, checkout.base_sha) catch |err| switch (err) {
             error.InvalidRepoRoot => nav_store.DualStatus{},
         };
         head_ready = dual.head.available;

@@ -36,6 +36,14 @@ pub fn cachePathAlloc(allocator: std.mem.Allocator, cache_root: []const u8, repo
     return std.fmt.allocPrint(allocator, "{s}/worktrees/{x:0>16}/pr-{d}-{s}", .{ cache_root, hash, number, sha[0..12] });
 }
 
+pub fn cachePathForShaAlloc(allocator: std.mem.Allocator, cache_root: []const u8, repo_root: []const u8, sha: []const u8) ![]u8 {
+    if (!std.fs.path.isAbsolute(cache_root) or !std.fs.path.isAbsolute(repo_root) or
+        std.mem.indexOfScalar(u8, cache_root, 0) != null or std.mem.indexOfScalar(u8, repo_root, 0) != null or
+        !pr.validSha(sha)) return error.InvalidCacheEntry;
+    const hash = std.hash.Wyhash.hash(0, repo_root);
+    return std.fmt.allocPrint(allocator, "{s}/worktrees/{x:0>16}/sha-{s}", .{ cache_root, hash, sha[0..12] });
+}
+
 fn openCache(allocator: std.mem.Allocator, io: std.Io, cache_root: []const u8) !std.Io.Dir {
     const path = try std.fs.path.join(allocator, &.{ cache_root, "worktrees" });
     defer allocator.free(path);
@@ -51,7 +59,7 @@ fn leaseName(buffer: []u8, entry: Entry) ![]u8 {
 }
 
 fn leaseWorktree(io: std.Io, dir: std.Io.Dir, entry: Entry, lock: std.Io.File.Lock, nonblocking: bool) !std.Io.File {
-    var buffer: [96]u8 = undefined;
+    var buffer: [128]u8 = undefined;
     const lease_name = try leaseName(&buffer, entry);
     return dir.createFile(io, lease_name, .{
         .truncate = false,
@@ -71,7 +79,10 @@ pub fn loadManifest(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, c
     errdefer parsed.deinit();
     if (parsed.value.len > max_cached_worktrees) return error.InvalidCacheEntry;
     for (parsed.value, 0..) |entry, index| {
-        const expected = try cachePathAlloc(allocator, cache_root, entry.repo_root, entry.pr_number, entry.head_sha);
+        const expected = if (entry.pr_number == 0)
+            try cachePathForShaAlloc(allocator, cache_root, entry.repo_root, entry.head_sha)
+        else
+            try cachePathAlloc(allocator, cache_root, entry.repo_root, entry.pr_number, entry.head_sha);
         defer allocator.free(expected);
         if (!std.mem.eql(u8, expected, entry.path)) return error.InvalidCacheEntry;
         for (parsed.value[0..index]) |other| {
@@ -102,7 +113,7 @@ fn currentHeadMatches(allocator: std.mem.Allocator, io: std.Io, git: []const u8,
 }
 
 fn removeLease(io: std.Io, dir: std.Io.Dir, entry: Entry) void {
-    var buffer: [96]u8 = undefined;
+    var buffer: [128]u8 = undefined;
     const name = leaseName(&buffer, entry) catch unreachable;
     dir.deleteFile(io, name) catch {};
 }
@@ -124,6 +135,16 @@ fn remove(allocator: std.mem.Allocator, io: std.Io, git: []const u8, entry: Entr
 pub fn acquire(allocator: std.mem.Allocator, io: std.Io, git: []const u8, cache_root: []const u8, repo_root: []const u8, number: u32, sha: []const u8) !Checkout {
     const path = try cachePathAlloc(allocator, cache_root, repo_root, number, sha);
     errdefer allocator.free(path);
+    return acquireAtPath(allocator, io, git, cache_root, repo_root, number, sha, path);
+}
+
+pub fn acquireForSha(allocator: std.mem.Allocator, io: std.Io, git: []const u8, cache_root: []const u8, repo_root: []const u8, sha: []const u8) !Checkout {
+    const path = try cachePathForShaAlloc(allocator, cache_root, repo_root, sha);
+    errdefer allocator.free(path);
+    return acquireAtPath(allocator, io, git, cache_root, repo_root, 0, sha, path);
+}
+
+fn acquireAtPath(allocator: std.mem.Allocator, io: std.Io, git: []const u8, cache_root: []const u8, repo_root: []const u8, number: u32, sha: []const u8, path: []u8) !Checkout {
     const dir = try openCache(allocator, io, cache_root);
     defer dir.close(io);
     const lock = try lockCache(io, dir);
