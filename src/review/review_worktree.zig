@@ -118,18 +118,58 @@ fn removeLease(io: std.Io, dir: std.Io.Dir, entry: Entry) void {
     dir.deleteFile(io, name) catch {};
 }
 
-fn remove(allocator: std.mem.Allocator, io: std.Io, git: []const u8, entry: Entry) !void {
-    const directory = std.Io.Dir.openDirAbsolute(io, entry.path, .{ .follow_symlinks = false }) catch |err| switch (err) {
-        error.FileNotFound => null,
+fn directoryExists(io: std.Io, path: []const u8) bool {
+    std.debug.assert(path.len > 0);
+    var dir = std.Io.Dir.openDirAbsolute(io, path, .{ .follow_symlinks = false }) catch return false;
+    dir.close(io);
+    return true;
+}
+
+fn runGitIgnoringMissingCwd(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    git: []const u8,
+    cwd: []const u8,
+    args: []const []const u8,
+) !void {
+    std.debug.assert(git.len > 0);
+    std.debug.assert(cwd.len > 0);
+    std.debug.assert(args.len > 0);
+    const stdout = pr.command(allocator, io, cwd, args) catch |err| switch (err) {
+        error.FileNotFound => {
+            if (directoryExists(io, cwd)) return err;
+            return;
+        },
         else => return err,
     };
-    if (directory) |directory_open| {
-        directory_open.close(io);
-        const stdout = try pr.command(allocator, io, entry.repo_root, &.{ git, "worktree", "remove", "--force", "--", entry.path });
-        defer allocator.free(stdout);
+    allocator.free(stdout);
+}
+
+fn remove(allocator: std.mem.Allocator, io: std.Io, git: []const u8, entry: Entry) !void {
+    std.debug.assert(entry.path.len > 0);
+    std.debug.assert(entry.repo_root.len > 0);
+    const repo_present = directoryExists(io, entry.repo_root);
+    const worktree_present = directoryExists(io, entry.path);
+    if (repo_present) {
+        if (worktree_present) {
+            try runGitIgnoringMissingCwd(
+                allocator,
+                io,
+                git,
+                entry.repo_root,
+                &.{ git, "worktree", "remove", "--force", "--", entry.path },
+            );
+        }
+        try runGitIgnoringMissingCwd(
+            allocator,
+            io,
+            git,
+            entry.repo_root,
+            &.{ git, "worktree", "prune" },
+        );
     }
-    const stdout = try pr.command(allocator, io, entry.repo_root, &.{ git, "worktree", "prune" });
-    defer allocator.free(stdout);
+    if (!worktree_present) return;
+    try std.Io.Dir.deleteTree(.cwd(), io, entry.path);
 }
 
 pub fn acquire(allocator: std.mem.Allocator, io: std.Io, git: []const u8, cache_root: []const u8, repo_root: []const u8, number: u32, sha: []const u8) !Checkout {

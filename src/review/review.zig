@@ -22,6 +22,7 @@ const scip_proto = @import("../nav/scip_proto.zig");
 const scip_runner = @import("../nav/scip_runner.zig");
 const signals_config = @import("signals/config.zig");
 const signals_schema = @import("signals/schema.zig");
+const signals_pipeline = @import("signals/pipeline.zig");
 
 pub const ExitCode = serve_options.ExitCode;
 pub const git_program = "git";
@@ -173,6 +174,21 @@ fn runReview(
     };
     defer resolved_config.deinit();
 
+    var nav_snapshots = try loadNavSnapshotsAlloc(allocator, io, options, source, stderr, environment, services);
+    defer nav_snapshots.deinit(allocator);
+    const head_nav: ?*const nav_index.Snapshot = if (nav_snapshots.head) |*snapshot| snapshot else null;
+    const base_nav: ?*const nav_index.Snapshot = if (nav_snapshots.base) |*snapshot| snapshot else null;
+    const review_signals = try signals_pipeline.analyze(a, io, .{
+        .repo_root = source.repoRoot,
+        .checkout_root = source.checkoutRoot,
+        .base_sha = source.baseSha,
+        .head_sha = source.headSha,
+        .diff = repo_range.?.diff,
+        .config = review_config,
+        .head_nav = head_nav,
+        .base_nav = base_nav,
+    });
+
     var no_reviews: [0]schema.PersonaReview = .{};
     var reviews: []schema.PersonaReview = no_reviews[0..];
     var ai_run: ?runner_mod.ReviewRun = null;
@@ -206,7 +222,7 @@ fn runReview(
         });
         reviews = ai_run.?.reviews;
     }
-    const document = try makeDocument(a, io, source, repo_range.?.diff, reviews, review_config, pr_metadata, options.target);
+    const document = try makeDocument(a, io, source, repo_range.?.diff, reviews, review_config, pr_metadata, options.target, review_signals);
     const serialized = try schema.serializeAlloc(a, document);
     const output = try outputPathAlloc(a, document, options.output);
     if (std.fs.path.dirname(output)) |parent| {
@@ -218,15 +234,14 @@ fn runReview(
             else => return err,
         }
     }
-    var nav_payload = try prepareEmbeddedNavAlloc(
+    var nav_payload = try sliceEmbeddedNavAlloc(
         allocator,
         io,
-        options,
         source,
         repo_range.?.diff.files,
+        head_nav,
+        base_nav,
         stderr,
-        environment,
-        services,
     );
     defer if (nav_payload) |*payload| payload.deinit(allocator);
     const nav_b64: ?[]const u8 = if (nav_payload) |payload| payload.payload_b64 else null;
@@ -395,7 +410,17 @@ fn convertFiles(allocator: std.mem.Allocator, files: []const git.DiffFileSummary
     return result;
 }
 
-fn makeDocument(allocator: std.mem.Allocator, io: std.Io, source: schema.ReviewSource, diff: git.DiffDocument, reviews: []schema.PersonaReview, review_config: signals_config.ReviewConfig, metadata: ?std.json.Parsed(review_pr.PrMetadata), target: []const u8) !schema.ReviewDocument {
+fn makeDocument(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    source: schema.ReviewSource,
+    diff: git.DiffDocument,
+    reviews: []schema.PersonaReview,
+    review_config: signals_config.ReviewConfig,
+    metadata: ?std.json.Parsed(review_pr.PrMetadata),
+    target: []const u8,
+    signals: signals_schema.ReviewSignals,
+) !schema.ReviewDocument {
     std.debug.assert(review_config.history.days > 0);
     std.debug.assert(review_config.history.max_commits > 0);
     const subject = if (source.commits.len > 0) source.commits[0].subject else "";
@@ -412,31 +437,7 @@ fn makeDocument(allocator: std.mem.Allocator, io: std.Io, source: schema.ReviewS
         .source = source,
         .diff = .{ .rawPatch = diff.rawPatch, .files = try convertFiles(allocator, diff.files) },
         .reviews = reviews,
-        .signals = placeholderSignals(review_config),
-    };
-}
-
-fn placeholderSignals(config: signals_config.ReviewConfig) signals_schema.ReviewSignals {
-    std.debug.assert(config.history.days > 0);
-    std.debug.assert(config.history.max_commits > 0);
-    return .{
-        .summary = .{
-            .highRiskFiles = 0,
-            .mediumRiskFiles = 0,
-            .lowRiskFiles = 0,
-            .noiseFiles = 0,
-            .complexitySpikes = 0,
-            .missingCoChanges = &.{},
-            .untestedFiles = 0,
-            .weakenedTests = 0,
-            .escapeHatches = 0,
-            .highRiskPaths = 0,
-            .historyAvailable = false,
-            .historyDays = config.history.days,
-            .historyCommitCap = config.history.max_commits,
-        },
-        .files = &.{},
-        .items = &.{},
+        .signals = signals,
     };
 }
 
@@ -559,17 +560,29 @@ pub fn writeHelp(writer: *std.Io.Writer) !void {
     );
 }
 
-fn prepareEmbeddedNavAlloc(
+pub const NavSnapshots = struct {
+    head: ?nav_index.Snapshot = null,
+    base: ?nav_index.Snapshot = null,
+
+    pub fn deinit(self: *NavSnapshots, allocator: std.mem.Allocator) void {
+        if (self.head) |*snapshot| snapshot.deinit(allocator);
+        if (self.base) |*snapshot| snapshot.deinit(allocator);
+        self.* = .{};
+    }
+};
+
+fn loadNavSnapshotsAlloc(
     allocator: std.mem.Allocator,
     io: std.Io,
     options: options_mod.ReviewOptions,
     source: schema.ReviewSource,
-    diff_files: []const git.DiffFileSummary,
     stderr: *std.Io.Writer,
     environment: *const std.process.Environ.Map,
     services: ReviewServices,
-) !?nav_slice.EmbeddedPayload {
-    if (options.no_index) return null;
+) !NavSnapshots {
+    var snapshots: NavSnapshots = .{};
+    errdefer snapshots.deinit(allocator);
+    if (options.no_index) return snapshots;
 
     const nav_cache_root: ?[]u8 = resolveNavCacheRootAlloc(allocator, environment, services) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -580,7 +593,7 @@ fn prepareEmbeddedNavAlloc(
     };
     defer if (nav_cache_root) |path| allocator.free(path);
 
-    var head_snapshot = if (options.scip_path) |scip_path|
+    snapshots.head = if (options.scip_path) |scip_path|
         try compileAndCacheScipAlloc(
             allocator,
             io,
@@ -604,9 +617,8 @@ fn prepareEmbeddedNavAlloc(
             services.scip_process_runner,
             stderr,
         );
-    defer if (head_snapshot) |*snap| snap.deinit(allocator);
 
-    var base_snapshot = if (options.base_scip_path) |scip_path|
+    snapshots.base = if (options.base_scip_path) |scip_path|
         try compileAndCacheScipAlloc(
             allocator,
             io,
@@ -627,9 +639,20 @@ fn prepareEmbeddedNavAlloc(
             services,
             stderr,
         );
-    defer if (base_snapshot) |*snap| snap.deinit(allocator);
 
-    if (head_snapshot == null and base_snapshot == null) return null;
+    return snapshots;
+}
+
+fn sliceEmbeddedNavAlloc(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    source: schema.ReviewSource,
+    diff_files: []const git.DiffFileSummary,
+    head: ?*const nav_index.Snapshot,
+    base: ?*const nav_index.Snapshot,
+    stderr: *std.Io.Writer,
+) !?nav_slice.EmbeddedPayload {
+    if (head == null and base == null) return null;
 
     const slice_diff_files = try allocator.alloc(nav_slice.DiffFile, diff_files.len);
     defer allocator.free(slice_diff_files);
@@ -640,10 +663,8 @@ fn prepareEmbeddedNavAlloc(
         };
     }
 
-    const head_ptr: ?*const nav_index.Snapshot = if (head_snapshot) |*snap| snap else null;
-    const base_ptr: ?*const nav_index.Snapshot = if (base_snapshot) |*snap| snap else null;
-    const head_sha: ?[]const u8 = if (head_ptr != null) source.headSha else null;
-    const base_sha: ?[]const u8 = if (base_ptr != null) source.baseSha else null;
+    const head_sha: ?[]const u8 = if (head != null) source.headSha else null;
+    const base_sha: ?[]const u8 = if (base != null) source.baseSha else null;
     const payload = nav_slice.buildEmbeddedPayloadAlloc(
         allocator,
         io,
@@ -651,8 +672,8 @@ fn prepareEmbeddedNavAlloc(
         base_sha,
         head_sha,
         slice_diff_files,
-        base_ptr,
-        head_ptr,
+        base,
+        head,
         nav_slice.default_budget_bytes,
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,

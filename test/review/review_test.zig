@@ -874,13 +874,18 @@ fn expectDeterministicSignals(document: *const schema.ReviewDocument) !void {
     const signals = document.signals orelse return error.MissingSignals;
     try std.testing.expectEqual(@as(u32, 0), signals.summary.highRiskFiles);
     try std.testing.expectEqual(@as(u32, 0), signals.summary.mediumRiskFiles);
-    try std.testing.expectEqual(@as(u32, 0), signals.summary.lowRiskFiles);
+    try std.testing.expectEqual(@as(u32, 1), signals.summary.lowRiskFiles);
     try std.testing.expectEqual(@as(u32, 0), signals.summary.noiseFiles);
     try std.testing.expect(!signals.summary.historyAvailable);
     try std.testing.expectEqual(@as(u32, 365), signals.summary.historyDays);
     try std.testing.expectEqual(@as(u32, 2000), signals.summary.historyCommitCap);
     try std.testing.expectEqual(@as(usize, 0), signals.summary.missingCoChanges.len);
-    try std.testing.expectEqual(@as(usize, 0), signals.files.len);
+    try std.testing.expectEqual(@as(usize, 1), signals.files.len);
+    try std.testing.expectEqualStrings("src/App.java", signals.files[0].path);
+    try std.testing.expectEqual(@as(u32, 0), signals.files[0].riskScore);
+    try std.testing.expectEqual(@as(usize, 0), signals.files[0].riskReasons.len);
+    try std.testing.expectEqual(@as(usize, 0), signals.files[0].functions.len);
+    try std.testing.expectEqual(@as(usize, 0), signals.files[0].changedSymbols.len);
     try std.testing.expectEqual(@as(usize, 0), signals.items.len);
 }
 
@@ -942,13 +947,86 @@ test "review defaults to deterministic-only with zero backend turns and schemaVe
 
     try std.testing.expectEqual(subject.ExitCode.ok, code);
     try std.testing.expectEqual(@as(usize, 0), mock.calls.load(.monotonic));
-    try std.testing.expect(std.mem.indexOf(u8, stdout.written(), "Signals: 0 high, 0 medium, 0 low, 0 noise, 0 promoted") != null);
+    try std.testing.expect(std.mem.indexOf(u8, stdout.written(), "Signals: 0 high, 0 medium, 1 low, 0 noise, 0 promoted") != null);
     try std.testing.expect(std.mem.indexOf(u8, stdout.written(), "findings") == null);
 
     var document = try readReviewDocument(&tmp, allocator, "review-deterministic.html");
     defer document.deinit(allocator);
     try expectDeterministicSignals(&document);
     try std.testing.expectEqual(@as(usize, 0), document.reviews.len);
+}
+
+test "review indexes each side once when signals and embedded nav run together" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(io, &root_buffer)];
+    const repo_dir = try std.fs.path.join(allocator, &.{ root, "repo" });
+    defer allocator.free(repo_dir);
+    try tmp.dir.createDirPath(io, "repo/src");
+    try initGitRepo(allocator, io, repo_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/pom.xml", .data = "<project/>\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/src/App.java", .data = "class App {}\n" });
+    const base_sha = try commitAll(allocator, io, repo_dir, "base");
+    defer allocator.free(base_sha);
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/src/App.java", .data = "class App { int total; }\n" });
+    const head_sha = try commitAll(allocator, io, repo_dir, "head");
+    allocator.free(head_sha);
+    const nav_cache = try std.fs.path.join(allocator, &.{ root, "nav-cache" });
+    defer allocator.free(nav_cache);
+    const worktree_cache = try std.fs.path.join(allocator, &.{ root, "worktree-cache" });
+    defer allocator.free(worktree_cache);
+    const output = try std.fs.path.join(allocator, &.{ root, "review-signals-nav.html" });
+    defer allocator.free(output);
+
+    var stub: StubAutoScipRunner = .{
+        .base_marker = "class App {}",
+        .head_marker = "class App { int total; }",
+    };
+    var environment = std.process.Environ.Map.init(allocator);
+    defer environment.deinit();
+    var stdout: std.Io.Writer.Allocating = .init(allocator);
+    defer stdout.deinit();
+    var stderr: std.Io.Writer.Allocating = .init(allocator);
+    defer stderr.deinit();
+
+    const code = try subject.runWithServices(
+        allocator,
+        io,
+        &.{ base_sha, "--quiet", "-o", output },
+        &stdout.writer,
+        &stderr.writer,
+        &environment,
+        null,
+        .{
+            .cwd = repo_dir,
+            .cache_root = worktree_cache,
+            .nav_cache_root = nav_cache,
+            .user_config_path = absent_user_config_path,
+            .scip_process_runner = stub.runner(),
+        },
+    );
+
+    try std.testing.expectEqual(subject.ExitCode.ok, code);
+    try std.testing.expectEqual(@as(usize, 2), stub.calls);
+    try std.testing.expect(stub.saw_head_marker);
+    try std.testing.expect(stub.saw_base_marker);
+
+    const html = try tmp.dir.readFileAlloc(io, "review-signals-nav.html", allocator, .limited(32 * 1024 * 1024));
+    defer allocator.free(html);
+    try std.testing.expect(extractNavData(html) != null);
+
+    var document = try readReviewDocument(&tmp, allocator, "review-signals-nav.html");
+    defer document.deinit(allocator);
+    try expectDeterministicSignals(&document);
+    try std.testing.expectEqual(@as(usize, 0), document.reviews.len);
+
+    var store = try nav_store.Store.init(allocator, io, nav_cache);
+    defer store.deinit();
+    const status = try store.status(repo_dir, document.source.headSha, document.source.baseSha);
+    try std.testing.expect(status.head.available and status.base.available);
 }
 
 test "project .matcha.json review auto enables personas" {
@@ -1054,7 +1132,7 @@ test "review --json emits output signals and reviews" {
     try std.testing.expect(signals == .object);
     const signal_summary = signals.object.get("summary").?;
     try std.testing.expectEqual(@as(i64, 365), signal_summary.object.get("historyDays").?.integer);
-    try std.testing.expectEqual(@as(usize, 0), signals.object.get("files").?.array.items.len);
+    try std.testing.expectEqual(@as(usize, 1), signals.object.get("files").?.array.items.len);
     try std.testing.expectEqual(@as(usize, 0), signals.object.get("items").?.array.items.len);
 }
 

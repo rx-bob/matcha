@@ -168,6 +168,13 @@ describe("parseReviewData signals", () => {
       .toThrow("Invalid review document")
     expect(() => parseReviewData(withSignals((draft) => { draft.files[0].changedSymbols[0].signatureOrDefChanged = "yes" })))
       .toThrow("Invalid review document")
+    expect(() => parseReviewData(withSignals((draft) => { draft.items[1].id = draft.items[0].id })))
+      .toThrow("Invalid review document")
+  })
+
+  it("rejects duplicate signal ids", () => {
+    expect(() => parseReviewData(withSignals((draft) => { draft.items[1].id = draft.items[0].id })))
+      .toThrow("Invalid review document")
   })
 
   it("rejects unsupported schema versions", () => {
