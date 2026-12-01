@@ -193,12 +193,19 @@ fn runReview(
     var reviews: []schema.PersonaReview = no_reviews[0..];
     var ai_run: ?runner_mod.ReviewRun = null;
     defer if (ai_run) |*value| value.deinit();
+    var signals_brief: ?[]const u8 = null;
+    defer if (signals_brief) |brief| a.free(brief);
     if (review_config.auto or options.only.len > 0) {
         var resolved_personas = personas.resolve(a, io, source.repoRoot, null, options.only, stderr) catch |err| {
             try stderr.print("matcha review: cannot resolve personas: {s}\n", .{@errorName(err)});
             return .failure;
         };
         defer resolved_personas.deinit(a);
+        signals_brief = try signals_pipeline.formatPromptBriefAlloc(
+            a,
+            &review_signals,
+            signals_pipeline.max_prompt_brief_bytes,
+        );
         var real_runner = loop_backend.RealBackendRunner{};
         const runner = runner_override orelse real_runner.runner();
         var progress = progress_mod.Progress{ .allocator = a, .io = io, .writer = stderr, .tty = std.Io.File.stderr().isTty(io) catch false };
@@ -219,6 +226,7 @@ fn runReview(
             .environment = environment,
             .progress_context = &progress,
             .progress = if (options.quiet or options.json) null else progress_mod.Progress.callback,
+            .signals_brief = signals_brief,
         });
         reviews = ai_run.?.reviews;
     }

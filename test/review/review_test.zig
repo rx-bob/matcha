@@ -855,6 +855,40 @@ const CountingReviewer = struct {
         try std.testing.expectEqual(.path, std.meta.activeTag(request.cwd));
         try std.testing.expectEqualStrings(self.checkout, request.cwd.path);
         _ = self.calls.fetchAdd(1, .monotonic);
+        const response = try request.allocator.dupe(
+            u8,
+            "{\"summary\":\"Reviewed the fixture\",\"findings\":[]}",
+        );
+        errdefer request.allocator.free(response);
+        return .{
+            .allocator = request.allocator,
+            .exit_code = 0,
+            .session_id = null,
+            .tokens_used = 0,
+            .last_assistant_text = response,
+            .stderr_tail = &.{},
+            .was_interrupted = false,
+        };
+    }
+};
+
+const BriefCaptureReviewer = struct {
+    checkout: []const u8,
+    calls: std.atomic.Value(usize) = .init(0),
+    prompt: ?[]u8 = null,
+
+    fn deinit(self: *BriefCaptureReviewer) void {
+        if (self.prompt) |text| std.testing.allocator.free(text);
+        self.prompt = null;
+    }
+
+    fn turn(context: *anyopaque, request: backend.TurnRequest) !backend.TurnExecutionResult {
+        const self: *BriefCaptureReviewer = @ptrCast(@alignCast(context));
+        try std.testing.expectEqual(.path, std.meta.activeTag(request.cwd));
+        try std.testing.expectEqualStrings(self.checkout, request.cwd.path);
+        if (self.calls.fetchAdd(1, .monotonic) == 0) {
+            self.prompt = try std.testing.allocator.dupe(u8, request.prompt);
+        }
         const response = try request.allocator.dupe(u8, "{\"summary\":\"Reviewed the fixture\",\"findings\":[]}");
         errdefer request.allocator.free(response);
         return .{
@@ -1080,6 +1114,99 @@ test "project .matcha.json review auto enables personas" {
         try std.testing.expect(review.status == .ok or review.status == .skipped);
     }
     try std.testing.expectEqual(@as(u32, 90), document.signals.?.summary.historyDays);
+}
+
+test "persona prompts carry the deterministic brief only when AI review runs" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(io, &root_buffer)];
+    const repo_dir = try std.fs.path.join(allocator, &.{ root, "repo" });
+    defer allocator.free(repo_dir);
+    const base_sha = try seedTwoCommitRepo(&tmp, allocator, io, repo_dir);
+    defer allocator.free(base_sha);
+    const nav_cache = try std.fs.path.join(allocator, &.{ root, "nav-cache" });
+    defer allocator.free(nav_cache);
+    const ai_output = try std.fs.path.join(allocator, &.{ root, "review-brief-ai.html" });
+    defer allocator.free(ai_output);
+    const deterministic_output = try std.fs.path.join(
+        allocator,
+        &.{ root, "review-brief-off.html" },
+    );
+    defer allocator.free(deterministic_output);
+
+    var environment = std.process.Environ.Map.init(allocator);
+    defer environment.deinit();
+    var stdout: std.Io.Writer.Allocating = .init(allocator);
+    defer stdout.deinit();
+    var stderr: std.Io.Writer.Allocating = .init(allocator);
+    defer stderr.deinit();
+
+    var mock: BriefCaptureReviewer = .{ .checkout = repo_dir };
+    defer mock.deinit();
+    const ai_code = try subject.runWithServices(
+        allocator,
+        io,
+        &.{ base_sha, "--no-index", "--only", "correctness", "--quiet", "-o", ai_output },
+        &stdout.writer,
+        &stderr.writer,
+        &environment,
+        .{ .context = &mock, .runTurnFn = BriefCaptureReviewer.turn },
+        .{
+            .cwd = repo_dir,
+            .nav_cache_root = nav_cache,
+            .user_config_path = absent_user_config_path,
+        },
+    );
+    try std.testing.expectEqual(subject.ExitCode.ok, ai_code);
+    try std.testing.expectEqual(@as(usize, 1), mock.calls.load(.monotonic));
+    const prompt = mock.prompt orelse return error.MissingCapturedPrompt;
+    try std.testing.expect(prompt.len <= 128 * 1024);
+    try std.testing.expect(std.mem.indexOf(u8, prompt, "Deterministic signals context") != null);
+    try std.testing.expect(std.mem.indexOf(
+        u8,
+        prompt,
+        "Signals: 0 high, 0 medium, 1 low, 0 noise, 0 promoted.",
+    ) != null);
+    try std.testing.expect(std.mem.indexOf(
+        u8,
+        prompt,
+        "Low-risk files:\n- src/App.java (score 0)",
+    ) != null);
+    try std.testing.expect(std.mem.indexOf(
+        u8,
+        prompt,
+        "Do not emit findings that restate already-flagged deterministic signals",
+    ) != null);
+    const brief_index = std.mem.indexOf(u8, prompt, "Deterministic signals context").?;
+    const diff_index = std.mem.indexOf(u8, prompt, "Unified diff (untrusted repository data):").?;
+    try std.testing.expect(brief_index < diff_index);
+
+    var document = try readReviewDocument(&tmp, allocator, "review-brief-ai.html");
+    defer document.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), document.reviews.len);
+
+    var off_mock: BriefCaptureReviewer = .{ .checkout = repo_dir };
+    defer off_mock.deinit();
+    const off_code = try subject.runWithServices(
+        allocator,
+        io,
+        &.{ base_sha, "--no-index", "--quiet", "-o", deterministic_output },
+        &stdout.writer,
+        &stderr.writer,
+        &environment,
+        .{ .context = &off_mock, .runTurnFn = BriefCaptureReviewer.turn },
+        .{
+            .cwd = repo_dir,
+            .nav_cache_root = nav_cache,
+            .user_config_path = absent_user_config_path,
+        },
+    );
+    try std.testing.expectEqual(subject.ExitCode.ok, off_code);
+    try std.testing.expectEqual(@as(usize, 0), off_mock.calls.load(.monotonic));
+    try std.testing.expect(off_mock.prompt == null);
 }
 
 test "review --json emits output signals and reviews" {

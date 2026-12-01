@@ -148,3 +148,396 @@ fn indexPaths(
         index.putAssumeCapacity(entry.path, @intCast(position));
     }
 }
+
+pub const max_prompt_brief_bytes: usize = 4096;
+pub const brief_max_high_files: usize = 8;
+pub const brief_max_medium_files: usize = 4;
+pub const brief_max_low_files: usize = 3;
+pub const brief_max_reasons: usize = 4;
+pub const brief_max_reason_bytes: usize = 88;
+pub const brief_max_field_bytes: usize = 128;
+pub const brief_max_functions: usize = 8;
+pub const brief_max_co_changes: usize = 4;
+pub const brief_max_symbols: usize = 4;
+pub const brief_max_items: usize = 12;
+pub const brief_max_line_bytes: usize = 640;
+
+pub fn formatPromptBriefAlloc(
+    allocator: std.mem.Allocator,
+    signals: *const signals_schema.ReviewSignals,
+    max_bytes: usize,
+) std.mem.Allocator.Error![]u8 {
+    std.debug.assert(signals.files.len <= review_schema.max_records);
+    std.debug.assert(signals.items.len <= review_schema.max_records);
+    var builder: BriefBuilder = .{ .allocator = allocator, .limit = max_bytes };
+    errdefer builder.deinit();
+    builder.print(
+        "Signals: {d} high, {d} medium, {d} low, {d} noise, {d} promoted.",
+        .{
+            signals.summary.highRiskFiles,
+            signals.summary.mediumRiskFiles,
+            signals.summary.lowRiskFiles,
+            signals.summary.noiseFiles,
+            signals.items.len,
+        },
+    );
+    try builder.commit();
+    try writeBriefFiles(&builder, signals.files, .high, brief_max_high_files, "High-risk files:");
+    try writeBriefItems(&builder, signals.items);
+    try writeBriefFiles(
+        &builder,
+        signals.files,
+        .medium,
+        brief_max_medium_files,
+        "Medium-risk files:",
+    );
+    try writeBriefFunctions(&builder, signals.files);
+    try writeBriefCoChanges(&builder, signals.summary.missingCoChanges);
+    try writeBriefSymbols(&builder, signals.files);
+    try writeBriefFiles(&builder, signals.files, .low, brief_max_low_files, "Low-risk files:");
+    return builder.output.toOwnedSlice(allocator);
+}
+
+const BriefRank = struct {
+    tier: signals_schema.RiskTier,
+    score: u32,
+    fan_in: u32,
+    file: usize,
+    entry: usize,
+
+    fn before(left: BriefRank, right: BriefRank) bool {
+        std.debug.assert(left.file <= right.file or right.file <= left.file);
+        const left_tier: u8 = @backingInt(left.tier);
+        const right_tier: u8 = @backingInt(right.tier);
+        if (left_tier != right_tier) return left_tier < right_tier;
+        if (left.score != right.score) return left.score > right.score;
+        if (left.fan_in != right.fan_in) return left.fan_in > right.fan_in;
+        if (left.file != right.file) return left.file < right.file;
+        return left.entry < right.entry;
+    }
+};
+
+fn insertRanked(picks: []BriefRank, count: *usize, candidate: BriefRank) void {
+    std.debug.assert(picks.len > 0);
+    std.debug.assert(count.* <= picks.len);
+    if (count.* == picks.len and !BriefRank.before(candidate, picks[count.* - 1])) return;
+    var position = if (count.* < picks.len) count.* else picks.len - 1;
+    while (position > 0 and BriefRank.before(candidate, picks[position - 1])) : (position -= 1) {
+        picks[position] = picks[position - 1];
+    }
+    picks[position] = candidate;
+    if (count.* < picks.len) count.* += 1;
+}
+
+const BriefLine = struct {
+    buffer: [brief_max_line_bytes]u8 = undefined,
+    len: usize = 0,
+    overflow: bool = false,
+
+    fn print(self: *BriefLine, comptime format: []const u8, args: anytype) void {
+        std.debug.assert(self.len <= self.buffer.len);
+        if (self.overflow) return;
+        const appended = std.fmt.bufPrint(self.buffer[self.len..], format, args) catch {
+            self.overflow = true;
+            return;
+        };
+        self.len += appended.len;
+    }
+
+    fn append(self: *BriefLine, text: []const u8) void {
+        std.debug.assert(self.len <= self.buffer.len);
+        if (self.overflow) return;
+        if (self.len + text.len > self.buffer.len) {
+            self.overflow = true;
+            return;
+        }
+        @memcpy(self.buffer[self.len..][0..text.len], text);
+        self.len += text.len;
+    }
+
+    fn written(self: *const BriefLine) []const u8 {
+        std.debug.assert(self.len <= self.buffer.len);
+        return self.buffer[0..self.len];
+    }
+};
+
+const BriefBuilder = struct {
+    allocator: std.mem.Allocator,
+    output: std.ArrayList(u8) = .empty,
+    limit: usize,
+    full: bool = false,
+    line: BriefLine = .{},
+    pending_header: ?[]const u8 = null,
+
+    fn deinit(self: *BriefBuilder) void {
+        self.output.deinit(self.allocator);
+    }
+
+    fn reset(self: *BriefBuilder) void {
+        self.line = .{};
+    }
+
+    fn beginSection(self: *BriefBuilder, header: []const u8) void {
+        std.debug.assert(header.len > 0);
+        self.pending_header = header;
+    }
+
+    fn print(self: *BriefBuilder, comptime format: []const u8, args: anytype) void {
+        if (self.full) return;
+        self.line.print(format, args);
+    }
+
+    fn append(self: *BriefBuilder, text: []const u8) void {
+        if (self.full) return;
+        self.line.append(text);
+    }
+
+    fn appendField(self: *BriefBuilder, text: []const u8) void {
+        var buffer: [brief_max_field_bytes]u8 = undefined;
+        self.append(sanitizePromptField(&buffer, text));
+    }
+
+    fn appendReason(self: *BriefBuilder, text: []const u8) void {
+        var buffer: [brief_max_reason_bytes]u8 = undefined;
+        self.append(sanitizePromptField(&buffer, text));
+    }
+
+    fn commit(self: *BriefBuilder) std.mem.Allocator.Error!void {
+        if (self.full) return;
+        if (self.line.overflow) {
+            self.reset();
+            return;
+        }
+        const text = self.line.written();
+        if (text.len == 0) return;
+        const header_bytes = if (self.pending_header) |header| header.len + 1 else 0;
+        if (self.output.items.len + header_bytes + text.len + 1 > self.limit) {
+            self.full = true;
+            self.reset();
+            self.pending_header = null;
+            return;
+        }
+        if (self.pending_header) |header| {
+            try self.output.appendSlice(self.allocator, header);
+            try self.output.append(self.allocator, '\n');
+        }
+        try self.output.appendSlice(self.allocator, text);
+        try self.output.append(self.allocator, '\n');
+        self.pending_header = null;
+        self.reset();
+    }
+};
+
+fn writeBriefFiles(
+    builder: *BriefBuilder,
+    files: []const signals_schema.FileSignals,
+    tier: signals_schema.RiskTier,
+    max_files: usize,
+    header: []const u8,
+) std.mem.Allocator.Error!void {
+    std.debug.assert(files.len <= review_schema.max_records);
+    std.debug.assert(max_files > 0);
+    std.debug.assert(max_files <= brief_max_high_files);
+    std.debug.assert(header.len > 0);
+    var picks: [brief_max_high_files]BriefRank = undefined;
+    var count: usize = 0;
+    for (files, 0..) |file, index| {
+        if (file.riskTier != tier) continue;
+        insertRanked(picks[0..max_files], &count, .{
+            .tier = tier,
+            .score = file.riskScore,
+            .fan_in = 0,
+            .file = index,
+            .entry = 0,
+        });
+    }
+    if (count == 0) return;
+    builder.beginSection(header);
+    for (picks[0..count]) |pick| {
+        const file = files[pick.file];
+        const reason_count = @min(file.riskReasons.len, brief_max_reasons);
+        builder.append("- ");
+        builder.appendField(file.path);
+        builder.print(" (score {d})", .{file.riskScore});
+        for (file.riskReasons[0..reason_count], 0..) |reason, position| {
+            builder.append(if (position == 0) ": " else "; ");
+            builder.appendReason(reason);
+        }
+        try builder.commit();
+    }
+}
+
+fn writeBriefItems(
+    builder: *BriefBuilder,
+    items: []const signals_schema.SignalItem,
+) std.mem.Allocator.Error!void {
+    std.debug.assert(items.len <= review_schema.max_records);
+    if (items.len == 0) return;
+    builder.beginSection("Already flagged deterministic items (do not restate):");
+    for (items[0..@min(items.len, brief_max_items)]) |item| {
+        builder.print("- [{s}] ", .{@tagName(item.severity)});
+        builder.appendField(item.title);
+        builder.print(" ({s})", .{@tagName(item.category)});
+        if (item.anchor) |anchor| {
+            builder.append(" ");
+            builder.appendField(anchor.file);
+            builder.print(":{d}", .{anchor.startLine});
+        }
+        try builder.commit();
+    }
+}
+
+fn writeBriefFunctions(
+    builder: *BriefBuilder,
+    files: []const signals_schema.FileSignals,
+) std.mem.Allocator.Error!void {
+    std.debug.assert(files.len <= review_schema.max_records);
+    var picks: [brief_max_functions]BriefRank = undefined;
+    var count: usize = 0;
+    for (files, 0..) |file, file_index| {
+        if (file.riskTier == .noise) continue;
+        for (file.functions, 0..) |function, function_index| {
+            if (!notableFunction(function)) continue;
+            insertRanked(picks[0..], &count, .{
+                .tier = file.riskTier,
+                .score = file.riskScore,
+                .fan_in = 0,
+                .file = file_index,
+                .entry = function_index,
+            });
+        }
+    }
+    if (count == 0) return;
+    builder.beginSection("Function deltas:");
+    for (picks[0..count]) |pick| {
+        const file = files[pick.file];
+        const function = file.functions[pick.entry];
+        builder.append("- ");
+        builder.appendField(file.path);
+        builder.append("::");
+        builder.appendField(function.name);
+        builder.print(" L{d}-{d}:", .{ function.startLine, function.endLine });
+        if (function.cyclomaticDelta != 0) {
+            writeSignedDelta(builder, " CC ", function.cyclomaticDelta);
+        }
+        if (function.maxNestingDelta != 0) {
+            writeSignedDelta(builder, ", nesting ", function.maxNestingDelta);
+        }
+        if (function.lineCountDelta != 0) {
+            writeSignedDelta(builder, ", lines ", function.lineCountDelta);
+        }
+        if (function.signatureChanged) builder.append(", signature changed");
+        if (function.emptyCatchAdded > 0) {
+            builder.print(", empty catch +{d}", .{function.emptyCatchAdded});
+        }
+        try builder.commit();
+    }
+}
+
+fn notableFunction(function: signals_schema.FunctionDelta) bool {
+    std.debug.assert(function.name.len > 0);
+    return function.cyclomaticDelta > 0 or
+        function.maxNestingDelta > 0 or
+        function.signatureChanged or
+        function.emptyCatchAdded > 0;
+}
+
+fn writeSignedDelta(builder: *BriefBuilder, label: []const u8, value: i32) void {
+    std.debug.assert(value != 0);
+    builder.append(label);
+    builder.print("{s}{d}", .{ if (value > 0) "+" else "-", @abs(value) });
+}
+
+fn writeBriefCoChanges(
+    builder: *BriefBuilder,
+    co_changes: []const signals_schema.MissingCoChange,
+) std.mem.Allocator.Error!void {
+    std.debug.assert(co_changes.len <= review_schema.max_records);
+    if (co_changes.len == 0) return;
+    builder.beginSection("Missing co-changes:");
+    for (co_changes[0..@min(co_changes.len, brief_max_co_changes)]) |co_change| {
+        builder.append("- ");
+        builder.appendField(co_change.changedPath);
+        builder.append(" -> ");
+        builder.appendField(co_change.expectedPath);
+        builder.print(" ({d}%, {d}/{d})", .{
+            co_change.confidencePct,
+            co_change.coChangeCount,
+            co_change.totalTouches,
+        });
+        try builder.commit();
+    }
+}
+
+fn writeBriefSymbols(
+    builder: *BriefBuilder,
+    files: []const signals_schema.FileSignals,
+) std.mem.Allocator.Error!void {
+    std.debug.assert(files.len <= review_schema.max_records);
+    var picks: [brief_max_symbols]BriefRank = undefined;
+    var count: usize = 0;
+    for (files, 0..) |file, file_index| {
+        if (file.riskTier == .noise) continue;
+        for (file.changedSymbols, 0..) |symbol, symbol_index| {
+            insertRanked(picks[0..], &count, .{
+                .tier = file.riskTier,
+                .score = file.riskScore,
+                .fan_in = symbol.callerFiles,
+                .file = file_index,
+                .entry = symbol_index,
+            });
+        }
+    }
+    if (count == 0) return;
+    builder.beginSection("High fan-in symbols:");
+    for (picks[0..count]) |pick| {
+        const symbol = files[pick.file].changedSymbols[pick.entry];
+        builder.append("- ");
+        builder.appendField(symbol.symbolName);
+        builder.append(" (");
+        builder.appendField(symbol.file);
+        builder.print(":{d}): {d} callers", .{ symbol.line, symbol.callerFiles });
+        try builder.commit();
+    }
+}
+
+pub fn sanitizePromptField(buffer: []u8, text: []const u8) []const u8 {
+    std.debug.assert(buffer.len > 0);
+    var len: usize = 0;
+    var pending_space = false;
+    for (text) |byte| {
+        if (byte < 0x20 or byte == 0x7F or byte == ' ') {
+            if (len > 0) pending_space = true;
+            continue;
+        }
+        if (pending_space) {
+            if (len == buffer.len) break;
+            buffer[len] = ' ';
+            len += 1;
+            pending_space = false;
+        }
+        if (len == buffer.len) break;
+        buffer[len] = byte;
+        len += 1;
+    }
+    return briefTrimUtf8End(buffer[0..len]);
+}
+
+fn briefTrimUtf8End(text: []const u8) []const u8 {
+    var start = text.len;
+    while (start > 0 and (text[start - 1] & 0xC0) == 0x80) : (start -= 1) {}
+    if (start == 0) return text;
+    const lead = text[start - 1];
+    const expected: usize = if (lead < 0x80)
+        1
+    else if (lead < 0xE0)
+        2
+    else if (lead < 0xF0)
+        3
+    else if (lead < 0xF8)
+        4
+    else
+        1;
+    if (text.len - (start - 1) < expected) return text[0 .. start - 1];
+    return text;
+}
