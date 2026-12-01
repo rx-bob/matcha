@@ -4,8 +4,27 @@ const routes = @import("serve_routes.zig");
 const lsp = @import("../lsp/lsp_manager.zig");
 const registry = @import("../lsp/lsp_registry.zig");
 const review_pr = @import("../review/review_pr.zig");
+const discuss = @import("../review/review_discuss.zig");
 
 pub const prefix = "/api/review/";
+
+pub const DiscussionServices = struct {
+    cache: ?*BackendCache = null,
+    cancel_socket: ?std.posix.fd_t = null,
+    discover: *const fn (std.mem.Allocator, std.Io) anyerror!discuss.BackendCatalog = discuss.discoverBackends,
+    checkout_issue: *const fn (std.mem.Allocator, std.Io, Checkout, bool) anyerror!?[]const u8 = checkoutIssue,
+    run_turn: *const fn (std.mem.Allocator, std.Io, []const u8, discuss.DiscussRequest, ?[]const u8, u64, ?std.posix.fd_t) anyerror!discuss.DiscussResult = discuss.runDiscussionTurn,
+};
+
+pub const BackendCache = struct {
+    lock: std.Io.Mutex = .init,
+    entries: ?discuss.BackendCatalog = null,
+    expiry: std.Io.Timestamp = .zero,
+
+    pub fn deinit(self: *BackendCache, allocator: std.mem.Allocator) void {
+        if (self.entries) |*entries| discuss.freeCatalog(allocator, entries);
+    }
+};
 pub const max_source_file_bytes = 2 * 1024 * 1024;
 
 pub const Response = struct {
@@ -51,6 +70,7 @@ pub const Checkout = struct {
     root: []const u8,
     language: ?[]const u8,
     head_sha: ?[]const u8,
+    base_sha: ?[]const u8 = null,
 };
 
 fn lookup(allocator: std.mem.Allocator, scanner: *catalog.Scanner, artifact: []const u8) !?Checkout {
@@ -67,7 +87,9 @@ fn lookup(allocator: std.mem.Allocator, scanner: *catalog.Scanner, artifact: []c
     const owned_language = if (language) |value| try allocator.dupe(u8, value) else null;
     errdefer if (owned_language) |value| allocator.free(value);
     const head_sha = if (entry.metadata.review_head_sha) |sha| try allocator.dupe(u8, sha) else null;
-    return .{ .root = root_owned, .language = owned_language, .head_sha = head_sha };
+    errdefer if (head_sha) |value| allocator.free(value);
+    const base_sha = if (entry.metadata.review_base_sha) |sha| try allocator.dupe(u8, sha) else null;
+    return .{ .root = root_owned, .language = owned_language, .head_sha = head_sha, .base_sha = base_sha };
 }
 
 pub fn revisionMessage(expected: []const u8, porcelain: []const u8) ?[]const u8 {
@@ -77,12 +99,12 @@ pub fn revisionMessage(expected: []const u8, porcelain: []const u8) ?[]const u8 
     if (!std.mem.startsWith(u8, first, oid)) return "Could not verify the source revision";
     if (!std.ascii.eqlIgnoreCase(first[oid.len..], expected)) return "The checkout HEAD differs from the reviewed commit";
     while (lines.next()) |line| {
-        if (line.len > 0 and line[0] != '#') return "Tracked files have changed since the reviewed commit";
+        if (line.len > 0 and line[0] != '#') return if (line[0] == '?') "Untracked files are present in the review checkout" else "Tracked files have changed since the reviewed commit";
     }
     return null;
 }
 
-fn checkoutIssue(allocator: std.mem.Allocator, io: std.Io, checkout: Checkout) !?[]const u8 {
+fn checkoutIssue(allocator: std.mem.Allocator, io: std.Io, checkout: Checkout, include_untracked: bool) !?[]const u8 {
     const sha = checkout.head_sha orelse return null;
     if (!review_pr.validSha(sha)) return "The review does not record a full commit ID";
     const dir = std.Io.Dir.openDirAbsolute(io, checkout.root, .{ .follow_symlinks = false }) catch return "The review checkout is unavailable";
@@ -90,7 +112,7 @@ fn checkoutIssue(allocator: std.mem.Allocator, io: std.Io, checkout: Checkout) !
     const git_entry = dir.statFile(io, ".git", .{ .follow_symlinks = false }) catch return "The review checkout is not a Git worktree";
     if (git_entry.kind != .directory and git_entry.kind != .file) return "The review checkout is not a Git worktree";
     const run = std.process.run(allocator, io, .{
-        .argv = &.{ "git", "--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain=v2", "--branch", "--untracked-files=no" },
+        .argv = &.{ "git", "--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain=v2", "--branch", if (include_untracked) "--untracked-files=normal" else "--untracked-files=no" },
         .cwd = .{ .path = checkout.root },
         .stdout_limit = .limited(128 * 1024),
         .stderr_limit = .limited(4 * 1024),
@@ -160,7 +182,20 @@ fn failure(allocator: std.mem.Allocator, status: []const u8, message: []const u8
     return jsonResponse(allocator, status, .{ .message = message });
 }
 
-pub fn handle(allocator: std.mem.Allocator, io: std.Io, scanner: *catalog.Scanner, manager: ?*lsp.Manager, target: []const u8) !Response {
+pub fn handle(allocator: std.mem.Allocator, io: std.Io, scanner: *catalog.Scanner, manager: ?*lsp.Manager, method: []const u8, target: []const u8, body: []const u8) !Response {
+    return handleWithDiscussion(allocator, io, scanner, manager, method, target, body, .{});
+}
+
+pub fn handleWithDiscussion(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    scanner: *catalog.Scanner,
+    manager: ?*lsp.Manager,
+    method: []const u8,
+    target: []const u8,
+    body: []const u8,
+    services: DiscussionServices,
+) !Response {
     if (!std.mem.startsWith(u8, target, prefix)) return failure(allocator, "404 Not Found", "Unknown review endpoint");
     const separator = std.mem.indexOfScalar(u8, target, '?') orelse return failure(allocator, "400 Bad Request", "Missing query");
     if (separator < prefix.len) return failure(allocator, "400 Bad Request", "Invalid endpoint");
@@ -175,6 +210,18 @@ pub fn handle(allocator: std.mem.Allocator, io: std.Io, scanner: *catalog.Scanne
     const artifact = query.artifact orelse return failure(allocator, "400 Bad Request", "Missing artifact");
     routes.validateRelativePath(artifact) catch return failure(allocator, "400 Bad Request", "Invalid artifact path");
     const checkout = try lookup(scratch, scanner, artifact) orelse return failure(allocator, "404 Not Found", "Review not found");
+    const is_discuss = std.mem.eql(u8, endpoint, "discuss");
+    const is_catalog = std.mem.eql(u8, endpoint, "backends");
+    if (std.mem.eql(u8, method, "POST") and !is_discuss) return failure(allocator, "405 Method Not Allowed", "This review endpoint does not accept POST");
+    if (is_discuss and !std.mem.eql(u8, method, "POST")) return failure(allocator, "405 Method Not Allowed", "Use POST for review discussion");
+    if (is_discuss or is_catalog) {
+        if (query.path != null or query.line != null or query.col != null or query.token != null or query.warm != null) {
+            return failure(allocator, "400 Bad Request", "Invalid discussion query");
+        }
+        if (is_catalog) return backendCatalogResponse(allocator, io, services);
+        return discussFinding(allocator, scratch, io, checkout, body, services);
+    }
+
     if (std.mem.eql(u8, endpoint, "status")) {
         if (query.token != null or query.line != null or query.col != null) return failure(allocator, "400 Bad Request", "Invalid status query");
         const warm = if (query.warm) |value| std.mem.eql(u8, value, "1") else false;
@@ -182,7 +229,7 @@ pub fn handle(allocator: std.mem.Allocator, io: std.Io, scanner: *catalog.Scanne
         const opened = std.Io.Dir.openDirAbsolute(io, checkout.root, .{ .follow_symlinks = false }) catch null;
         if (opened) |directory| directory.close(io);
         var status: lsp.Status = .{ .state = if (opened == null) .unavailable else .idle };
-        const issue = if (opened != null) try checkoutIssue(scratch, io, checkout) else null;
+        const issue = if (opened != null) try checkoutIssue(scratch, io, checkout, false) else null;
         if (issue) |message| status = .{ .state = .unavailable, .message = message };
         if (opened != null and issue == null) {
             const language = if (query.path) |path| blk: {
@@ -205,7 +252,7 @@ pub fn handle(allocator: std.mem.Allocator, io: std.Io, scanner: *catalog.Scanne
     if (operation != null or is_file) {
         if (query.warm != null or (is_file and (query.line != null or query.col != null))) return failure(allocator, "400 Bad Request", "Invalid source query");
         if ((query.token == null) == (query.path == null)) return failure(allocator, "400 Bad Request", "Supply one source path or token");
-        if (try checkoutIssue(scratch, io, checkout)) |issue| {
+        if (try checkoutIssue(scratch, io, checkout, false)) |issue| {
             if (is_file) return failure(allocator, "409 Conflict", issue);
             return jsonResponse(allocator, "200 OK", .{ .state = "unavailable", .message = issue });
         }
@@ -225,16 +272,142 @@ pub fn handle(allocator: std.mem.Allocator, io: std.Io, scanner: *catalog.Scanne
         if (!validPosition(source.content, line, col)) return failure(allocator, "400 Bad Request", "Source position is out of range");
         const spec = registry.forPath(source.path) orelse return jsonResponse(allocator, "200 OK", .{ .state = "unavailable", .message = "No supported language server for this file" });
         const sessions = manager orelse return jsonResponse(allocator, "200 OK", .{ .state = "unavailable", .message = "Language server is unavailable" });
-        const body = try sessions.navigate(allocator, checkout.root, checkout.head_sha orelse "", spec.language, .{
+        const navigation_body = try sessions.navigate(allocator, checkout.root, checkout.head_sha orelse "", spec.language, .{
             .operation = operation.?,
             .path = source.path,
             .content = source.content,
             .uri = if (external) |value| value.uri else null,
             .position = .{ .line = line, .character = col },
         });
-        return .{ .status = "200 OK", .body = body };
+        return .{ .status = "200 OK", .body = navigation_body };
     }
     return failure(allocator, "404 Not Found", "Unknown review endpoint");
+}
+
+fn backendCatalogResponse(allocator: std.mem.Allocator, io: std.Io, services: DiscussionServices) !Response {
+    const cache = services.cache orelse {
+        var entries = try services.discover(allocator, io);
+        defer discuss.freeCatalog(allocator, &entries);
+        return jsonResponse(allocator, "200 OK", .{ .backends = entries });
+    };
+    try cache.lock.lock(io);
+    defer cache.lock.unlock(io);
+    const now = std.Io.Clock.awake.now(io);
+    if (cache.entries == null or now.nanoseconds >= cache.expiry.nanoseconds) {
+        const entries = try services.discover(allocator, io);
+        if (cache.entries) |*previous| discuss.freeCatalog(allocator, previous);
+        cache.entries = entries;
+        cache.expiry = std.Io.Clock.awake.now(io).addDuration(.fromSeconds(60));
+    }
+    return jsonResponse(allocator, "200 OK", .{ .backends = cache.entries.? });
+}
+
+fn discussFinding(
+    allocator: std.mem.Allocator,
+    scratch: std.mem.Allocator,
+    io: std.Io,
+    checkout: Checkout,
+    body: []const u8,
+    services: DiscussionServices,
+) !Response {
+    const parsed = std.json.parseFromSliceLeaky(discuss.DiscussRequest, scratch, body, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return failure(allocator, "400 Bad Request", "Invalid discussion request"),
+    };
+    if (!validDiscussion(parsed)) return failure(allocator, "400 Bad Request", "Invalid finding, model, conversation or source anchor");
+    if (checkout.head_sha == null) return failure(allocator, "409 Conflict", "The review does not record a full commit ID");
+    if (try services.checkout_issue(scratch, io, checkout, true)) |issue| return failure(allocator, "409 Conflict", issue);
+    const canonical_root = std.Io.Dir.realPathFileAbsoluteAlloc(io, checkout.root, scratch) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return failure(allocator, "409 Conflict", "The review checkout is unavailable"),
+    };
+
+    const excerpt = if (parsed.anchor) |anchor| try anchorExcerpt(scratch, io, canonical_root, checkout.base_sha, anchor) else null;
+    const result = services.run_turn(allocator, io, canonical_root, parsed, excerpt, discuss.turn_timeout_ns, services.cancel_socket) catch |err| switch (err) {
+        error.OutOfMemory, error.ClientDisconnected => return err,
+        error.Timeout => return failure(allocator, "504 Gateway Timeout", "The discussion backend timed out. Try again or copy the prompt."),
+        error.BackendNotInstalled => return failure(allocator, "502 Bad Gateway", "The selected discussion backend is unavailable."),
+        error.PromptTooLarge => return failure(allocator, "400 Bad Request", "The conversation exceeds the selected backend's prompt limit."),
+        else => return failure(allocator, "502 Bad Gateway", "The discussion backend failed. Check the backend login and model, or copy the prompt."),
+    };
+    defer result.deinit(allocator);
+    return jsonResponse(allocator, "200 OK", result);
+}
+
+fn validDiscussion(request: discuss.DiscussRequest) bool {
+    if (!discuss.validModel(request.model)) return false;
+    if (!nonblank(request.title) or !nonblank(request.reason) or request.messages.len == 0 or request.messages.len > 128) return false;
+    if (request.messages[request.messages.len - 1].role != .user) return false;
+    for (request.messages) |message| {
+        if (!nonblank(message.text)) return false;
+    }
+    if (request.anchor) |anchor| {
+        routes.validateRelativePath(anchor.file) catch return false;
+        if (anchor.side != .file and (anchor.startLine == 0 or anchor.endLine < anchor.startLine)) return false;
+    }
+    return true;
+}
+
+fn nonblank(text: []const u8) bool {
+    return std.mem.trim(u8, text, " \r\n\t").len > 0;
+}
+
+fn anchorExcerpt(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    root: []const u8,
+    base_sha: ?[]const u8,
+    anchor: discuss.Anchor,
+) !?[]const u8 {
+    if (anchor.side == .old) {
+        const base = base_sha orelse return null;
+        if (!review_pr.validSha(base)) return null;
+        const object = try std.fmt.allocPrint(allocator, "{s}:{s}", .{ base, anchor.file });
+        defer allocator.free(object);
+        const read = std.process.run(allocator, io, .{
+            .argv = &.{ "git", "--no-replace-objects", "cat-file", "blob", object },
+            .cwd = .{ .path = root },
+            .stdout_limit = .limited(max_source_file_bytes),
+            .stderr_limit = .limited(4096),
+            .timeout = (std.Io.Timeout{ .duration = .{ .clock = .awake, .raw = .fromSeconds(1) } }).toDeadline(io),
+        }) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return null,
+        };
+        defer allocator.free(read.stdout);
+        defer allocator.free(read.stderr);
+        if (!read.term.success()) return null;
+        if (std.mem.indexOfScalar(u8, read.stdout, 0) != null or !std.unicode.utf8ValidateSlice(read.stdout)) return null;
+        return excerptLines(allocator, read.stdout, anchor);
+    }
+
+    const source = readSource(allocator, io, root, anchor.file) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return null,
+    };
+    defer source.deinit(allocator);
+    return excerptLines(allocator, source.content, anchor);
+}
+
+fn excerptLines(allocator: std.mem.Allocator, content: []const u8, anchor: discuss.Anchor) !?[]const u8 {
+    const line_count = lineCount(content);
+    if (line_count == 0 or anchor.startLine > line_count) return null;
+    const start = @max(1, anchor.startLine -| 25);
+    const end = @min(anchor.endLine +| 25, start + 100, line_count);
+    var first: ?usize = null;
+    var lines = std.mem.splitScalar(u8, content, '\n');
+    var number: u32 = 1;
+    var length: usize = 0;
+    while (lines.next()) |line| : (number += 1) {
+        if (number < start) continue;
+        if (number > end) break;
+        if (first == null) first = @intFromPtr(line.ptr) - @intFromPtr(content.ptr);
+        length = @intFromPtr(line.ptr) - @intFromPtr(content.ptr) + line.len - first.?;
+    }
+    const offset = first orelse return null;
+    var bounded = @min(length, 16 * 1024);
+    while (bounded < length and (content[offset + bounded] & 0xc0) == 0x80) bounded -= 1;
+    return try allocator.dupe(u8, content[offset .. offset + bounded]);
 }
 
 fn readRequestedSource(allocator: std.mem.Allocator, io: std.Io, root: []const u8, path: ?[]const u8, external: ?lsp.External) !Source {

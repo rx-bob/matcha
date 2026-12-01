@@ -1,5 +1,17 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { backNavigation, cacheFile, cachedFile, clearReviewFileCache, createNavigationHistory, createReviewApi, forwardNavigation, jumpToBreadcrumb, pushNavigation, reviewArtifactFromPath } from "./reviewNav.ts"
+import type { DiscussRequest } from "./reviewNav.ts"
+
+const discussion: DiscussRequest = {
+  findingId: "finding-1",
+  title: "Ownership check",
+  reason: "Verify the owner",
+  severity: "critical",
+  anchor: { file: "src/Order.java", startLine: 5, endLine: 8 },
+  backend: "codex",
+  model: "gpt-5.4",
+  messages: [{ role: "user", text: "How should this be fixed?" }],
+}
 
 describe("reviewNav", () => {
   beforeEach(clearReviewFileCache)
@@ -35,6 +47,40 @@ describe("reviewNav", () => {
     expect(api.online).toBe(false)
     expect((await api.fetchStatus()).lsp.state).toBe("unavailable")
     await expect(api.fetchFile("src/Main.java")).rejects.toThrow("Serve with matcha serve")
+    expect(await api.fetchBackends()).toEqual({ available: false, backends: [] })
+    expect(await api.discussFinding(discussion)).toMatchObject({ available: false, message: expect.stringContaining("Offline") })
+  })
+
+  it("fetches the catalog and posts a discussion with its artifact and abort signal", async () => {
+    vi.stubGlobal("window", { location: { protocol: "http:" } })
+    const backends = [{ id: "codex", available: true, models: [{ id: "gpt-5.4", name: "GPT 5.4" }] }]
+    const reply = { reply: "**Check the owner.**", backend: "codex", model: "gpt-5.4", sessionId: "thread-1" }
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(Response.json({ backends }))
+      .mockResolvedValueOnce(Response.json(reply))
+    vi.stubGlobal("fetch", fetchMock)
+    const api = createReviewApi("team/review 4.html")
+    const { signal } = new AbortController()
+    expect(await api.fetchBackends(signal)).toEqual({ available: true, backends })
+    expect(await api.discussFinding(discussion, signal)).toEqual({ available: true, ...reply })
+    expect(fetchMock).toHaveBeenNthCalledWith(1, "/api/review/backends?artifact=team%2Freview+4.html", expect.objectContaining({ method: "GET", signal }))
+    expect(fetchMock).toHaveBeenNthCalledWith(2, "/api/review/discuss?artifact=team%2Freview+4.html", expect.objectContaining({ method: "POST", body: JSON.stringify(discussion), signal }))
+  })
+
+  it("returns HTTP errors and propagates aborts for discussion requests", async () => {
+    vi.stubGlobal("window", { location: { protocol: "http:" } })
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(Response.json({ message: "Artifact missing" }, { status: 404 }))
+      .mockResolvedValueOnce(Response.json({ message: "Agent timeout" }, { status: 504 }))
+      .mockImplementation(async (_url, { signal }) => signal.throwIfAborted())
+    vi.stubGlobal("fetch", fetchMock)
+    const api = createReviewApi("team/review.html")
+    expect(await api.fetchBackends()).toEqual({ available: false, backends: [], message: "Artifact missing" })
+    expect(await api.discussFinding(discussion)).toEqual({ available: false, message: "Agent timeout" })
+    const controller = new AbortController()
+    controller.abort()
+    await expect(api.fetchBackends(controller.signal)).rejects.toMatchObject({ name: "AbortError" })
+    await expect(api.discussFinding(discussion, controller.signal)).rejects.toMatchObject({ name: "AbortError" })
   })
 
   it("retries navigation while the server reports warming_up and returns unavailable cleanly", async () => {

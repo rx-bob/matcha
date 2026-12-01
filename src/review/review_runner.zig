@@ -259,7 +259,7 @@ fn classifyBackendFailure(stderr_tail: []const u8) ?[]const u8 {
     return null;
 }
 
-fn createPrivateRunDir(allocator: std.mem.Allocator, io: std.Io) ![]u8 {
+pub fn createPrivateRunDir(allocator: std.mem.Allocator, io: std.Io) ![]u8 {
     var attempts: usize = 0;
     while (attempts < 8) : (attempts += 1) {
         var nonce: [16]u8 = undefined;

@@ -1,0 +1,58 @@
+#review-root {
+  --rv-bg: #f8f9f0;
+  --rv-surface: #fffff8;
+  --rv-surface-soft: #f0f3e6;
+  --rv-rail: #edf1e2;
+  --rv-rail-text: #405c49;
+  --rv-text: #203c2d;
+  --rv-muted: #506455;
+  --rv-faint: #607061;
+  --rv-line: #c9d3bd;
+  --rv-rule: #849a75;
+  --rv-accent: #275638;
+  --rv-accent-soft: #e6eecf;
+  --rv-lime: #cfe0a2;
+  --rv-amber: #834c20;
+  --rv-amber-bg: #f6e7cd;
+  --rv-danger: #b43a33;
+  --rv-danger-bg: #f9ebe8;
+  --rv-info: #2f5d7c;
+  --rv-info-bg: #e8f1f6;
+  --rv-code: #edf1e4;
+  --rv-radius: 6px;
+  --rv-shadow: 0 16px 48px #203c2d24;
+  --rv-display: Baskervville, "Iowan Old Style", Palatino, "Palatino Linotype", Georgia, serif;
+  --rv-sans: "Source Sans 3", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --rv-mono: ui-monospace, "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+  --rv-deletion-light: #f5c2bc;
+  --rv-progress: #b97728;
+  --rv-dismissed: #a8b0a4;
+  caret-color: var(--rv-accent);
+  color: var(--rv-text);
+  font-family: var(--rv-sans);
+  accent-color: var(--rv-accent);
+}
+
+#review-root *, #review-root *::before, #review-root *::after {
+  box-sizing: border-box;
+  scrollbar-width: thin;
+  scrollbar-color: var(--rv-rule) transparent;
+}
+
+#review-root ::selection {
+  background: var(--rv-lime);
+  color: var(--rv-text);
+}
+
+#review-root :focus-visible {
+  outline: 2px solid var(--rv-accent);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #review-root *, #review-root *::before, #review-root *::after {
+    scroll-behavior: auto !important;
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}

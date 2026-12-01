@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount, onDestroy, tick } from "svelte";
   import { File as PierreFile } from "@pierre/diffs";
+  import { ArrowLeft, ArrowRight, ChevronRight, Maximize2, Minimize2, X } from "@lucide/svelte";
   import { renderReviewMarkdown } from "../../lib/reviewMarkdown.ts";
   import type {
     NavigationEntry,
@@ -34,6 +35,7 @@
 
   let history: NavigationHistory = createNavigationHistory();
   let width = 520;
+  let viewportWidth = 1024;
   let expanded = false;
   let file: ReviewFileResponse | null = null;
   let loading = false;
@@ -52,6 +54,9 @@
   let lastLoadedKey = "";
   $: current = navigationCurrent(history);
   $: hoverHtml = renderReviewMarkdown(hover);
+  $: maxWidth = Math.round(viewportWidth * 0.88);
+  $: minWidth = Math.min(360, maxWidth);
+  $: drawerWidth = Math.min(expanded ? 1100 : width, maxWidth);
 
   function locationEntry(
     location: NavigationLocation,
@@ -306,25 +311,36 @@
 
   function handleResize(event: PointerEvent) {
     if (!resizeStart) return;
-    width = Math.max(
-      360,
-      Math.min(
-        window.innerWidth * 0.88,
-        resizeStart.width + resizeStart.x - event.clientX,
-      ),
-    );
+    setWidth(resizeStart.width + resizeStart.x - event.clientX);
+  }
+
+  function setWidth(value: number) {
+    width = Math.max(minWidth, Math.min(maxWidth, value));
   }
 
   function stopResize() {
     resizeStart = null;
     window.removeEventListener("pointermove", handleResize);
     window.removeEventListener("pointerup", stopResize);
+    window.removeEventListener("pointercancel", stopResize);
   }
 
   function beginResize(event: PointerEvent) {
-    resizeStart = { x: event.clientX, width };
+    if (event.button !== 0) return;
+    event.preventDefault();
+    resizeStart = { x: event.clientX, width: drawerWidth };
+    setWidth(resizeStart.width);
+    expanded = false;
     window.addEventListener("pointermove", handleResize);
     window.addEventListener("pointerup", stopResize);
+    window.addEventListener("pointercancel", stopResize);
+  }
+
+  function resizeWithKeyboard(event: KeyboardEvent) {
+    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+    event.preventDefault();
+    expanded = false;
+    setWidth(drawerWidth + (event.key === "ArrowLeft" ? 24 : -24));
   }
 
   function onKeydown(event: KeyboardEvent) {
@@ -332,6 +348,7 @@
   }
 
   function closeDrawer() {
+    stopResize();
     lspController?.abort();
     requestController?.abort();
     if (statusTimer) clearTimeout(statusTimer);
@@ -364,14 +381,15 @@
 
   onDestroy(() => {
     window.removeEventListener("keydown", onKeydown);
-    window.removeEventListener("pointermove", handleResize);
-    window.removeEventListener("pointerup", stopResize);
+    stopResize();
     if (statusTimer) clearTimeout(statusTimer);
     requestController?.abort();
     lspController?.abort();
     code?.cleanUp();
   });
 </script>
+
+<svelte:window bind:innerWidth={viewportWidth} />
 
 {#if open}
   <aside
@@ -382,10 +400,14 @@
   >
     <div
       class="resize-handle"
-      role="separator"
-      aria-orientation="vertical"
+      role="slider"
       aria-label="Resize source drawer"
+      tabindex="0"
+      aria-valuenow={Math.round(drawerWidth)}
+      aria-valuemin={minWidth}
+      aria-valuemax={maxWidth}
       onpointerdown={beginResize}
+      onkeydown={resizeWithKeyboard}
     ></div>
     <header class="drawer-header">
       <div class="drawer-title">
@@ -395,6 +417,7 @@
       </div>
       <div
         class="lsp-pill"
+        class:ready={lspState === "ready"}
         class:warming={lspState === "warming_up"}
         class:unavailable={lspState === "unavailable"}
       >
@@ -409,6 +432,7 @@
       <div class="drawer-controls">
         <button
           type="button"
+          aria-label="Previous source location"
           disabled={history.index <= 0}
           onclick={() => {
             history = backNavigation(history);
@@ -416,10 +440,11 @@
             void tick().then(() => loadCurrent(true));
           }}
         >
-          ←
+          <ArrowLeft size={14} strokeWidth={1.75} aria-hidden="true" />
         </button>
         <button
           type="button"
+          aria-label="Next source location"
           disabled={history.index >= history.entries.length - 1}
           onclick={() => {
             history = forwardNavigation(history);
@@ -427,21 +452,25 @@
             void tick().then(() => loadCurrent(true));
           }}
         >
-          →
+          <ArrowRight size={14} strokeWidth={1.75} aria-hidden="true" />
         </button>
         <button
           type="button"
           onclick={() => (expanded = !expanded)}
           aria-label={expanded ? "Restore drawer width" : "Expand drawer"}
         >
-          {expanded ? "▣" : "⛶"}
+          {#if expanded}
+            <Minimize2 size={14} strokeWidth={1.75} aria-hidden="true" />
+          {:else}
+            <Maximize2 size={14} strokeWidth={1.75} aria-hidden="true" />
+          {/if}
         </button>
         <button
           type="button"
           onclick={closeDrawer}
           aria-label="Close source drawer"
         >
-          ×
+          <X size={14} strokeWidth={1.75} aria-hidden="true" />
         </button>
       </div>
     </header>
@@ -450,6 +479,8 @@
         <button
           type="button"
           class:current={index === history.index}
+          aria-current={index === history.index ? "location" : undefined}
+          title={entry.path}
           onclick={() => {
             history = jumpToBreadcrumb(history, index);
             lastLoadedKey = "";
@@ -457,7 +488,10 @@
           }}
         >
           {entry.label || entry.path}
-        </button>{#if index < history.entries.length - 1}<span>›</span>{/if}
+        </button>
+        {#if index < history.entries.length - 1}
+          <ChevronRight size={12} strokeWidth={1.75} aria-hidden="true" />
+        {/if}
       {/each}
     </nav>
     <div class="drawer-toolbar">
@@ -536,19 +570,22 @@
 
 <style>
   .source-drawer {
-    position: relative;
+    position: absolute;
+    inset: 0 0 0 auto;
     display: flex;
     flex-direction: column;
+    box-sizing: border-box;
     width: var(--drawer-width);
-    min-width: 360px;
+    min-width: min(360px, 88vw);
     max-width: 88vw;
     height: 100%;
-    background: #fff;
-    border-left: 1px solid #d9d8d1;
-    box-shadow: -7px 0 22px #18201812;
-    color: #292d28;
-    font: 12px system-ui;
-    z-index: 5;
+    background: var(--rv-surface);
+    border-left: 1px solid var(--rv-line);
+    border-top: 4px double var(--rv-rule);
+    box-shadow: var(--rv-shadow);
+    color: var(--rv-text);
+    font: 12px var(--rv-sans);
+    z-index: 6;
   }
   .source-drawer.expanded {
     width: min(88vw, 1100px);
@@ -560,127 +597,146 @@
     bottom: 0;
     width: 8px;
     cursor: col-resize;
+    touch-action: none;
     z-index: 2;
   }
   .resize-handle:hover {
-    background: #73856a33;
+    background: color-mix(in srgb, var(--rv-rule) 25%, transparent);
   }
   .drawer-header {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
-    gap: 12px;
+    gap: 6px;
     min-height: 54px;
-    padding: 0 12px;
-    border-bottom: 1px solid #e5e4dd;
+    padding: 6px 10px;
+    border-bottom: 1px solid var(--rv-line);
   }
   .drawer-title {
     display: flex;
     flex-direction: column;
-    gap: 3px;
+    gap: 2px;
     min-width: 0;
     flex: 1;
   }
   .drawer-title small {
-    font-size: 9px;
-    color: #83877f;
-    text-transform: uppercase;
-    letter-spacing: 0.08em;
+    color: var(--rv-muted);
+    font: 500 17px var(--rv-display);
   }
   .drawer-title strong {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    font:
-      600 11px ui-monospace,
-      monospace;
+    font: 600 11px var(--rv-mono);
   }
   .lsp-pill {
-    border-radius: 99px;
-    background: #edf0ea;
-    padding: 5px 8px;
+    border-radius: 9px 2px;
+    background: var(--rv-surface-soft);
+    color: var(--rv-muted);
+    padding: 4px 6px;
     font-size: 10px;
     white-space: nowrap;
   }
+  .lsp-pill.ready {
+    background: var(--rv-accent-soft);
+    color: var(--rv-accent);
+  }
   .lsp-pill.warming {
-    background: #f8f0dd;
-    color: #87611a;
+    background: var(--rv-amber-bg);
+    color: var(--rv-amber);
   }
   .lsp-pill.unavailable {
-    background: #f3e9e6;
-    color: #984b3c;
+    background: var(--rv-danger-bg);
+    color: var(--rv-danger);
   }
   .drawer-controls {
     display: flex;
-    gap: 4px;
+    gap: 3px;
   }
   .drawer-controls button,
   .drawer-toolbar button {
-    border: 1px solid #deddd6;
-    background: #fff;
-    border-radius: 5px;
-    padding: 5px 8px;
+    display: grid;
+    place-items: center;
+    border: 1px solid var(--rv-line);
+    background: var(--rv-surface);
+    border-radius: var(--rv-radius);
+    padding: 4px 6px;
     color: inherit;
+    font: 600 11px var(--rv-sans);
     cursor: pointer;
+  }
+  .drawer-controls button:enabled:hover,
+  .drawer-toolbar button:enabled:hover,
+  .breadcrumbs button:hover,
+  .candidate-list button:hover {
+    background: var(--rv-accent-soft);
   }
   .drawer-controls button:disabled,
   .drawer-toolbar button:disabled {
-    opacity: 0.4;
+    opacity: 0.45;
     cursor: default;
   }
   .breadcrumbs {
     display: flex;
-    gap: 6px;
     align-items: center;
+    gap: 4px;
     min-height: 34px;
-    padding: 0 13px;
-    border-bottom: 1px solid #ecebe6;
+    padding: 3px 10px;
+    border-bottom: 1px solid var(--rv-line);
     overflow: auto;
     white-space: nowrap;
   }
+  .breadcrumbs > :global(svg) {
+    flex-shrink: 0;
+    color: var(--rv-muted);
+  }
   .breadcrumbs button {
+    flex-shrink: 0;
     border: 0;
+    border-radius: var(--rv-radius);
+    padding: 4px;
     background: transparent;
-    color: #686e65;
+    color: var(--rv-muted);
     cursor: pointer;
-    font: 10px system-ui;
+    font: 10px var(--rv-mono);
   }
   .breadcrumbs button.current {
-    font-weight: 700;
-    color: #3f603c;
+    background: var(--rv-accent-soft);
+    color: var(--rv-accent);
+    font-weight: 600;
   }
   .drawer-toolbar {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 5px;
-    padding: 8px 12px;
-    border-bottom: 1px solid #ecebe6;
-  }
-  .drawer-toolbar button {
-    font-size: 10px;
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--rv-line);
   }
   .drawer-toolbar span {
     margin-left: auto;
-    color: #83877f;
-    font-size: 10px;
+    color: var(--rv-muted);
+    font: 10px var(--rv-mono);
   }
   .offline,
   .notice {
-    padding: 8px 12px;
-    background: #f5f3e9;
-    color: #777049;
+    padding: 8px 10px;
+    background: var(--rv-amber-bg);
+    color: var(--rv-amber);
     font-size: 11px;
   }
   .notice {
-    background: #f7f6f2;
-    color: #6a7068;
+    background: var(--rv-surface-soft);
+    color: var(--rv-muted);
   }
   .hover-card {
     overflow: auto;
     max-height: 25vh;
-    margin: 8px 12px;
-    padding: 10px;
-    background: #f5f5f0;
-    border-radius: 7px;
+    margin: 8px 10px;
+    padding: 8px;
+    background: var(--rv-surface-soft);
+    border: 1px solid var(--rv-line);
+    border-radius: var(--rv-radius);
   }
   .hover-card :global(p) {
     margin: 4px 0;
@@ -689,50 +745,60 @@
     white-space: pre-wrap;
   }
   .hover-card :global(code) {
-    background: #ecebe5;
+    background: var(--rv-code);
     border-radius: 3px;
     padding: 1px 3px;
   }
   .candidate-list {
     display: grid;
     gap: 4px;
-    padding: 8px 12px;
-    border-bottom: 1px solid #ecebe6;
+    overflow: auto;
+    max-height: 25vh;
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--rv-line);
   }
   .candidate-list strong {
-    font-size: 10px;
+    font: 500 15px var(--rv-display);
   }
   .candidate-list button {
     display: flex;
     justify-content: space-between;
     gap: 8px;
-    border: 0;
-    border-radius: 5px;
-    background: #f5f5f1;
+    border: 1px solid var(--rv-line);
+    border-radius: var(--rv-radius);
+    background: var(--rv-surface-soft);
     padding: 6px;
     text-align: left;
     color: inherit;
     cursor: pointer;
-    font:
-      10px ui-monospace,
-      monospace;
+    font: 10px var(--rv-mono);
+    overflow-wrap: anywhere;
   }
   .candidate-list small {
     overflow: hidden;
     text-overflow: ellipsis;
-    color: #777;
-    font: 10px system-ui;
+    color: var(--rv-muted);
+    font: 10px var(--rv-sans);
   }
   .source-code {
     flex: 1;
+    min-height: 0;
     overflow: auto;
   }
   .loading,
   .error {
     padding: 15px;
-    color: #6a7068;
+    color: var(--rv-muted);
   }
   .error {
-    color: #a43c35;
+    color: var(--rv-danger);
+  }
+  @media (max-width: 480px) {
+    .lsp-pill {
+      order: 1;
+    }
+    .drawer-title {
+      flex-basis: 40%;
+    }
   }
 </style>

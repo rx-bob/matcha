@@ -3,6 +3,8 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const http = require('node:http');
+const { tmpdir } = require('node:os');
+const { pathToFileURL } = require('node:url');
 
 const root = path.resolve(__dirname, '../..');
 const client = path.join(root, 'client');
@@ -11,11 +13,34 @@ const smokeReview = structuredClone(review);
 smokeReview.diff.rawPatch = smokeReview.diff.rawPatch.replace('@@ -39,2 +39,5 @@', '@@ -39,1 +39,4 @@');
 smokeReview.reviews[0].findings[0].anchor.startLine = 39;
 smokeReview.reviews[0].findings[0].anchor.endLine = 41;
-const payload = JSON.stringify(smokeReview).replace(/</g, '\\u003c');
+const largeReview = structuredClone(smokeReview);
+largeReview.id += '-large';
+for (let index = 0; index < 100; index += 1) {
+  const filename = `src/generated/Module${index}.java`;
+  largeReview.diff.files.push({ oldPath: filename, newPath: filename, status: 'modified', additions: 1, deletions: 1 });
+  largeReview.diff.rawPatch += `\ndiff --git a/${filename} b/${filename}\n--- a/${filename}\n+++ b/${filename}\n@@ -1 +1 @@\n-old\n+new\n`;
+}
+for (let index = 0; index < 6; index += 1) {
+  largeReview.reviews.push({
+    ...smokeReview.reviews[0],
+    personaId: `extra-${index}`,
+    personaName: `Reviewer ${index + 1}`,
+    status: index % 2 ? 'timed_out' : 'failed',
+    findings: [],
+    summary: Array(5).fill(smokeReview.reviews[0].summary).join(' '),
+  });
+}
+const backends = ['codex', 'agy', 'cursor', 'droid', 'opencode'];
+const discussionRequests = [];
 
 function json(response, value) {
   response.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
   response.end(JSON.stringify(value));
+}
+
+function reviewHtml(data, assets = '/') {
+  const payload = JSON.stringify(data).replace(/</g, '\\u003c');
+  return `<!doctype html><html><head><meta charset="utf-8"><link rel="stylesheet" href="${assets}review.css"></head><body><div id="review-root"></div><script id="review-data" type="application/json">${payload}</script><script src="${assets}review.js"></script></body></html>`;
 }
 
 const sourceLines = Array.from({ length: 122 }, (_, index) => `  void placeholder${index + 1}() {}`);
@@ -29,14 +54,13 @@ const sources = {
 };
 const apiRequests = [];
 
-function makeServer() {
-  const html = `<!doctype html><html><head><meta charset="utf-8"><link rel="stylesheet" href="/review.css"></head><body><div id="review-root"></div><script id="review-data" type="application/json">${payload}</script><script src="/review.js"></script></body></html>`;
+function makeServer(firstDiscussion) {
   return http.createServer(async (request, response) => {
     const url = new URL(request.url, 'http://localhost');
     if (url.pathname.startsWith('/api/review/')) apiRequests.push(url);
     if (url.pathname.startsWith('/artifacts/')) {
       response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
-      response.end(html);
+      response.end(reviewHtml(url.pathname === '/artifacts/large' ? largeReview : smokeReview));
       return;
     }
     if (url.pathname === '/review.js' || url.pathname === '/review.css') {
@@ -75,13 +99,106 @@ function makeServer() {
       json(response, { state: 'ready', markdown: '```java\nvoid capture(Order order)\n```' });
       return;
     }
+    if (url.pathname === '/api/review/backends' && request.method === 'GET') {
+      json(response, { backends: backends.map((id) => ({ id, available: id !== 'agy', models: [{ id: `${id}-smoke`, name: `${id} test model` }] })) });
+      return;
+    }
+    if (url.pathname === '/api/review/discuss' && request.method === 'POST') {
+      const chunks = [];
+      for await (const chunk of request) chunks.push(chunk);
+      const discussion = JSON.parse(Buffer.concat(chunks).toString());
+      discussionRequests.push(discussion);
+      if (discussionRequests.length === 1) await firstDiscussion();
+      if (!response.destroyed) json(response, { reply: '**Validate ownership** before capturing the order.', backend: discussion.backend, model: discussion.model, sessionId: 'browser-smoke' });
+      return;
+    }
     response.writeHead(404);
     response.end();
   });
 }
 
+async function checkLayout(page, artifacts) {
+  await page.goto(`${artifacts}/large`);
+  const tree = page.locator('.tree-scroll');
+  const diff = page.locator('.diff-column');
+  const sidebar = page.locator('.review-sidebar');
+  const personas = sidebar.locator('.persona-menu');
+  const inspectorPanel = page.locator('.review-inspector');
+  for (const width of [1440, 1024, 390]) {
+    await page.setViewportSize({ width, height: 850 });
+    if (width <= 1024) {
+      await page.getByRole('button', { name: 'Changed files', exact: true }).click();
+    }
+    await sidebar.waitFor({ state: 'visible' });
+    assert.equal(await sidebar.evaluate((element) => element.offsetWidth), 256);
+    assert.equal((await page.locator('.review-header').boundingBox()).height, 56);
+    assert.equal(await sidebar.evaluate((element) => getComputedStyle(element).backgroundColor), 'rgb(237, 241, 226)');
+    assert.equal(await personas.locator('button').count(), 12);
+    assert(await personas.evaluate((element) => element.scrollHeight > element.clientHeight && element.scrollWidth <= element.clientWidth));
+    assert.equal(await tree.locator('.file-row').count(), largeReview.diff.files.length);
+    assert(await tree.evaluate((element) => element.scrollHeight > element.clientHeight), 'large file tree scrolls inside rail');
+    assert(await diff.evaluate((element) => element.scrollHeight > element.clientHeight), 'diff canvas scrolls independently');
+    const diffTop = await diff.evaluate((element) => element.scrollTop);
+    await tree.evaluate((element) => { element.scrollTop = 300; });
+    assert.equal(await diff.evaluate((element) => element.scrollTop), diffTop);
+    if (width === 1440) {
+      assert.equal((await inspectorPanel.boundingBox()).width, 340);
+      assert(await inspectorPanel.evaluate((element) => element.scrollHeight > element.clientHeight), 'reviewer summaries scroll inside inspector');
+      await inspectorPanel.evaluate((element) => { element.scrollTop = 250; });
+      assert.equal(await diff.evaluate((element) => element.scrollTop), diffTop);
+    }
+    assert(await page.locator('.diff-placeholder').count() > 0, 'off-screen diffs remain unmounted');
+    assert(await page.evaluate(() => [...document.querySelectorAll('.review-app, .tree-scroll, .diff-column, .review-inspector')].every((element) => element.scrollWidth <= element.clientWidth + 1)), `workspace fits viewport at ${width}px`);
+    if (width <= 1024) {
+      await page.getByRole('button', { name: 'Close changed files' }).click({ position: { x: width - 12, y: 10 } });
+      await sidebar.waitFor({ state: 'hidden' });
+    }
+  }
+  const inspector = page.getByRole('button', { name: 'Findings inspector', exact: true });
+  if ((await inspector.getAttribute('aria-expanded')) === 'true') await inspector.click();
+  await page.getByRole('button', { name: 'Open full file', exact: true }).first().click();
+  const drawer = page.locator('.source-drawer');
+  const bounds = await drawer.boundingBox();
+  assert(bounds.x >= 0 && bounds.x + bounds.width <= 390, 'source drawer fits mobile viewport');
+  await page.keyboard.press('Escape');
+  await drawer.waitFor({ state: 'hidden' });
+}
+
+async function checkOffline(page) {
+  const directory = await fs.mkdtemp(path.join(tmpdir(), 'matcha-review-browser-'));
+  const file = path.join(directory, 'review.html');
+  try {
+    await Promise.all([
+      fs.copyFile(path.join(client, 'dist/review.js'), path.join(directory, 'review.js')),
+      fs.copyFile(path.join(client, 'dist/review.css'), path.join(directory, 'review.css')),
+      fs.writeFile(file, reviewHtml({ ...smokeReview, id: 'offline-browser-smoke' }, './')),
+    ]);
+    await page.setViewportSize({ width: 1440, height: 850 });
+    await page.goto(pathToFileURL(file).href);
+    await page.locator('.offline-banner').waitFor();
+    await page.getByRole('button', { name: /All/ }).click();
+    const finding = page.locator('.finding-annotation .finding-card').first();
+    await finding.getByRole('button', { name: 'Discuss', exact: true }).click();
+    const thread = finding.locator('.finding-thread');
+    await thread.getByLabel('Discussion question').fill('Can you explain this offline?');
+    await thread.getByRole('button', { name: 'Send', exact: true }).click();
+    await thread.getByText('Can you explain this offline?', { exact: true }).waitFor();
+    await thread.getByRole('button', { name: /Copy prompt for/ }).click();
+    await page.locator('#toast', { hasText: 'Discussion prompt copied' }).waitFor();
+  } finally {
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+}
+
 (async () => {
-  server = makeServer();
+  let finishDiscussion;
+  let receiveDiscussion;
+  const discussionReply = new Promise((resolve) => { finishDiscussion = resolve; });
+  const discussionReceived = new Promise((resolve) => { receiveDiscussion = resolve; });
+  const server = makeServer(() => {
+    receiveDiscussion();
+    return discussionReply;
+  });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const address = server.address();
   const browser = await chromium.launch({ headless: true });
@@ -92,11 +209,33 @@ function makeServer() {
   page.on('pageerror', (error) => errors.push(error.message));
   page.on('console', (message) => { if (message.type() === 'error') consoleErrors.push(message.text()); });
   try {
-    await page.goto(`http://127.0.0.1:${address.port}/artifacts/smoke`);
+    const artifacts = `http://127.0.0.1:${address.port}/artifacts`;
+    await page.goto(`${artifacts}/smoke`);
     await page.getByRole('heading', { name: review.title }).waitFor();
     assert.equal(await page.locator('.review-error').count(), 0);
     assert.equal(await page.locator('.finding-card').count(), 0);
+    assert.equal(await page.locator('.thread-composer').count(), 0);
+    assert(await page.locator('.persona-name').evaluateAll((names) =>
+      names.every((name) => name.scrollHeight <= Math.ceil(parseFloat(getComputedStyle(name).lineHeight))),
+    ), 'common reviewer names fit on one line');
+    assert.equal(apiRequests.filter((request) => request.pathname === '/api/review/backends').length, 0);
+    const fileRow = page.locator('.file-row[title="src/DiscountPolicy.java"]');
+    assert.match(await fileRow.textContent(), /\+8\s*−2/);
+    const fileSearch = page.getByRole('searchbox', { name: 'Search changed files' });
+    await fileSearch.fill('DiscountPolicy');
+    assert.equal(await page.locator('.file-row').count(), 1);
+    assert.equal(await page.getByRole('progressbar', { name: 'Files viewed' }).getAttribute('max'), String(smokeReview.diff.files.length));
+    await fileSearch.clear();
+    await fileSearch.evaluate((element) => element.blur());
+    await page.keyboard.press('1');
+    await page.getByRole('button', { name: /Security/, pressed: true }).waitFor();
+    await page.keyboard.press('0');
+    await page.getByRole('button', { name: 'Clean diff', pressed: true }).waitFor();
     await page.getByRole('button', { name: /All/ }).click();
+    const findingsOnly = page.getByLabel('Only files with findings');
+    await findingsOnly.check();
+    assert.equal(await page.locator('.file-row').count(), 1);
+    await findingsOnly.uncheck();
     await page.locator('.finding-card').first().waitFor();
     assert((await page.locator('.finding-card').count()) > 0);
     const inlineDiff = page.locator('.diff-card .pierre-host').first();
@@ -111,10 +250,10 @@ function makeServer() {
     });
     const inlineLine = await inlineDiff.evaluate((element) => {
       const line = element.shadowRoot.querySelector('[data-line="39"]');
-      return { text: line?.textContent, highlight: line?.style.boxShadow };
+      return { text: line?.textContent, highlight: line && getComputedStyle(line).boxShadow };
     });
     assert.match(inlineLine.text, /discountPolicy/);
-    assert.match(inlineLine.highlight, /3px 0px inset/);
+    assert.match(inlineLine.highlight, /3px 0px 0px 0px inset/);
     const clickedSymbol = await inlineDiff.evaluate((host) => {
       const token = [...host.shadowRoot.querySelectorAll('[data-line="39"] span')].find((span) => span.textContent.includes('discountPolicy'));
       if (!token) return false;
@@ -167,7 +306,8 @@ function makeServer() {
     const viewed = page.locator('label.viewed input').first();
     await viewed.check();
     assert.equal(await viewed.isChecked(), true);
-    const flag = page.locator('.findings-rail .finding-actions button', { hasText: 'Flag' }).first();
+    assert.equal(await page.getByRole('progressbar', { name: 'Files viewed' }).getAttribute('value'), '1');
+    const flag = page.locator('.findings-rail').getByRole('button', { name: 'Flag', exact: true }).first();
     await flag.click();
     const stored = await page.evaluate((key) => localStorage.getItem(key), `matcha-review-triage:v1:${review.id}`);
     assert(stored, 'triage persisted to localStorage');
@@ -205,11 +345,81 @@ function makeServer() {
     assert.match(await page.locator('.drawer-title strong').textContent(), /OrderController\.java/);
     await page.keyboard.press('Escape');
     assert.equal(await drawer.count(), 0);
+
+    await page.getByRole('button', { name: /All/ }).click();
+    const inspector = page.locator('.findings-rail');
+    const buckets = inspector.locator('.lifecycle-bucket');
+    assert.equal(await buckets.count(), 4);
+    const labels = await buckets.locator('summary').allTextContents();
+    assert.deepEqual(labels.map((value) => value.trim().replace(/\s*\d+$/, '')), ['In Progress', 'Not Started', 'Resolved', 'Dismissed']);
+    assert.equal(await inspector.locator('.triage-progress span').count(), 4);
+    assert.equal(await inspector.locator('.lifecycle-bucket.resolved').getAttribute('open'), null);
+    assert.equal(await inspector.locator('.lifecycle-bucket.dismissed').getAttribute('open'), null);
+    await inspector.locator('.lifecycle-bucket.in_progress').getByRole('button', { name: 'Flag', exact: true }).click();
+    const threadFinding = inlineDiff.locator('.finding-annotation .finding-card').first();
+    await threadFinding.getByRole('button', { name: 'Discuss', exact: true }).click();
+    const thread = threadFinding.locator('.finding-thread');
+    await thread.waitFor();
+    assert.deepEqual(await thread.getByLabel('Backend', { exact: true }).locator('option').evaluateAll((options) => options.map((option) => option.value)), backends);
+    await thread.getByLabel('Model', { exact: true }).locator('option[value="codex-smoke"]').waitFor({ state: 'attached' });
+    await thread.getByLabel('Model', { exact: true }).selectOption('codex-smoke');
+    assert.equal(apiRequests.filter((request) => request.pathname === '/api/review/backends').length, 1);
+    await thread.getByLabel('Discussion question').fill('How should I address this finding?');
+    await thread.getByRole('button', { name: 'Send', exact: true }).click();
+    await thread.getByText(/Thinking with codex/).waitFor();
+    await Promise.race([
+      discussionReceived,
+      new Promise((_, reject) => setTimeout(() => reject(new Error('Discussion request did not reach mock server')), 5000).unref()),
+    ]);
+    await thread.getByRole('button', { name: 'Stop', exact: true }).click();
+    await thread.getByText('Discussion stopped.').waitFor();
+    assert.match(await thread.locator('.thread-message.user').textContent(), /How should I address/);
+    await thread.getByRole('button', { name: 'Retry', exact: true }).click();
+    await thread.locator('.thread-markdown strong', { hasText: 'Validate ownership' }).waitFor();
+    finishDiscussion();
+    const discussion = discussionRequests.at(-1);
+    assert.equal(discussion.backend, 'codex');
+    assert.equal(discussion.model, 'codex-smoke');
+    assert.deepEqual(discussion.messages, [{ role: 'user', text: 'How should I address this finding?' }]);
+    assert.equal(discussion.anchor.file, 'src/OrderService.java');
+    assert.match(await inspector.locator('.lifecycle-bucket.in_progress .finding-row').textContent(), /Order ownership is not checked/);
+    const companion = page.locator('.diff-card .finding-card').filter({ hasText: 'Include order identifier in validation error' });
+    await companion.getByRole('button', { name: 'Discuss', exact: true }).click();
+    await companion.locator('.thread-composer').waitFor();
+    assert.equal(apiRequests.filter((request) => request.pathname === '/api/review/backends').length, 1);
+    await page.getByRole('button', { name: 'Collapse all threads', exact: true }).click();
+    const summary = threadFinding.locator('.collapsed-thread');
+    await summary.waitFor();
+    await companion.locator('.collapsed-thread').waitFor();
+    assert.equal((await threadFinding.boundingBox()).height, 34);
+    assert.equal(await threadFinding.locator('textarea').count(), 0);
+    await summary.getByRole('button', { name: 'Expand', exact: true }).click();
+    await threadFinding.getByRole('button', { name: 'Resolve', exact: true }).click();
+    await summary.waitFor();
+    assert.match(await summary.textContent(), /Resolved.*2 msgs/);
+    assert.equal(await inspector.locator('.lifecycle-bucket.resolved').getAttribute('open'), null);
+    assert.match(await inspector.locator('.lifecycle-bucket.resolved summary').textContent(), /Resolved\s*1/);
+    await companion.getByRole('button', { name: 'Expand', exact: true }).click();
+    await companion.getByRole('button', { name: 'Dismiss', exact: true }).click();
+    await companion.waitFor({ state: 'hidden' });
+    const dismissed = inspector.locator('.lifecycle-bucket.dismissed');
+    assert.match(await dismissed.locator('summary').textContent(), /Dismissed\s*1/);
+    await dismissed.locator('summary').click();
+    await companion.waitFor({ state: 'visible' });
+    await page.getByRole('heading', { name: review.title }).click();
+    await page.keyboard.press('0');
+    assert.equal(await page.locator('.finding-card').count(), 0);
+
+    await checkLayout(page, artifacts);
+    const apiRequestCount = apiRequests.length;
+    await checkOffline(page);
+    assert.equal(apiRequests.length, apiRequestCount, 'file artifact makes no live review calls');
     assert.deepEqual(errors, []);
     assert.deepEqual(consoleErrors, []);
-    console.log('PASS review browser smoke: diff annotations, clean/All, j navigation, triage persistence, related locations, drawer resize/expand/Escape/breadcrumbs/multiple targets');
+    console.log('PASS review browser smoke: responsive Uji layout, lazy diffs, file filtering, triage lifecycle, agent discussion, LSP navigation and source drawer');
   } finally {
-    if (server?.listening) await new Promise((resolve) => server.close(resolve));
+    finishDiscussion();
     await browser.close();
+    if (server.listening) await new Promise((resolve) => server.close(resolve));
   }
 })().catch((error) => { console.error(error); process.exit(1); });

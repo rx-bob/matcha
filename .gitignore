@@ -25,6 +25,13 @@ dist/
 
 plan.js
 map.js
+/assets/client/review.js
+/assets/client/review.css
 
-docs/
+/docs/*
+!/docs/review_design.md
 desktop/
+.gemini/
+.impeccable/
+PRODUCT.md
+docs

@@ -101,6 +101,7 @@ pub fn build(b: *std.Build) void {
         .filters = &.{
             "handleConnection answers a normal request with headers",
             "handleConnection drains request headers",
+            "handleConnection bounds and validates review POST framing",
         },
     });
     const run_serve_http_tests = b.addRunArtifact(serve_http_tests);

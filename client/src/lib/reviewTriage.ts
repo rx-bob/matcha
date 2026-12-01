@@ -1,8 +1,11 @@
 import type { ReviewFinding } from "./reviewTypes"
 
+export type FindingTriageStatus = "flagged" | "resolved" | "dismissed"
+export type FindingLifecycleState = "in_progress" | "open" | "resolved" | "dismissed"
+
 export interface ReviewTriage {
   viewedFiles: Record<string, boolean>
-  findingStatus: Record<string, "flagged" | "dismissed">
+  findingStatus: Record<string, FindingTriageStatus>
 }
 
 const memory = new Map<string, ReviewTriage>()
@@ -27,7 +30,7 @@ export function loadTriage(reviewId: string, storage?: Storage | null): ReviewTr
     if (!parsed || typeof parsed !== "object" || !parsed.viewedFiles || !parsed.findingStatus) return emptyTriage()
     const triage = {
       viewedFiles: Object.fromEntries(Object.entries(parsed.viewedFiles).filter(([, value]) => typeof value === "boolean")),
-      findingStatus: Object.fromEntries(Object.entries(parsed.findingStatus).filter(([, value]) => value === "flagged" || value === "dismissed")) as ReviewTriage["findingStatus"],
+      findingStatus: Object.fromEntries(Object.entries(parsed.findingStatus).filter(([, value]) => value === "flagged" || value === "resolved" || value === "dismissed")) as ReviewTriage["findingStatus"],
     }
     memory.set(reviewId, triage)
     return structuredClone(triage)
@@ -47,11 +50,31 @@ export function setFileViewed(triage: ReviewTriage, file: string, viewed: boolea
   return { ...triage, viewedFiles: { ...triage.viewedFiles, [file]: viewed } }
 }
 
-export function setFindingStatus(triage: ReviewTriage, id: string, status: "flagged" | "dismissed" | null): ReviewTriage {
+export function setFindingStatus(triage: ReviewTriage, id: string, status: FindingTriageStatus | null): ReviewTriage {
   const findingStatus = { ...triage.findingStatus }
   if (status === null) delete findingStatus[id]
   else findingStatus[id] = status
   return { ...triage, findingStatus }
+}
+
+export function findingLifecycleState(status: FindingTriageStatus | undefined, messageCount = 0): FindingLifecycleState {
+  if (status === "dismissed") return "dismissed"
+  if (status === "resolved") return "resolved"
+  if (status === "flagged" || messageCount > 0) return "in_progress"
+  return "open"
+}
+
+export function countLifecycleStates(
+  findings: readonly Pick<ReviewFinding, "id">[],
+  statuses: Readonly<Record<string, FindingTriageStatus>>,
+  messageCounts: Readonly<Record<string, number>> = {},
+) {
+  const counts = { inProgress: 0, open: 0, resolved: 0, dismissed: 0, total: findings.length }
+  for (const { id } of findings) {
+    const state = findingLifecycleState(statuses[id], messageCounts[id])
+    counts[state === "in_progress" ? "inProgress" : state]++
+  }
+  return counts
 }
 
 export function formatFindingMarkdown(finding: ReviewFinding, personaName?: string): string {

@@ -20,8 +20,14 @@ const Harness = struct {
 
         var write_buffer: [512]u8 = undefined;
         var stream_writer = stream.writer(self.io, &write_buffer);
-        try stream_writer.interface.writeAll(self.request);
+        var request = std.mem.splitSequence(u8, self.request, "<port>");
+        try stream_writer.interface.writeAll(request.first());
+        while (request.next()) |part| {
+            try stream_writer.interface.print("{d}", .{self.port});
+            try stream_writer.interface.writeAll(part);
+        }
         try stream_writer.interface.flush();
+        try stream.shutdown(self.io, .send);
 
         var read_buffer: [4096]u8 = undefined;
         var stream_reader = stream.reader(self.io, &read_buffer);
@@ -93,4 +99,28 @@ test "handleConnection drains request headers" {
     var status_buffer: [64]u8 = undefined;
     const status = try requestStatus(io, &scanner, &request_buffer, &status_buffer);
     try std.testing.expect(std.mem.indexOf(u8, status, "HTTP/1.1 400 Bad Request") != null);
+}
+
+test "handleConnection bounds and validates review POST framing" {
+    const io = std.testing.io;
+    var scanner = matcha.serve_catalog.Scanner.init(io, "/", 5, matcha.serve_catalog.scan);
+    defer scanner.stop(std.testing.allocator);
+    var buffer: [64]u8 = undefined;
+    const requests = .{
+        .{ "POST /api/review/discuss?artifact=review.html HTTP/1.1\r\nHost: localhost:<port>\r\ncOnTeNt-LeNgTh: 2\r\nContent-Type: application/json; charset=utf-8\r\n\r\n{}", "HTTP/1.1 404 Not Found" },
+        .{ "POST /api/review/discuss?artifact=review.html HTTP/1.1\r\nHost: localhost:<port>\r\nContent-Type: application/json\r\nContent-Length: 262145\r\n\r\n", "HTTP/1.1 413 Content Too Large" },
+        .{ "POST /api/review/discuss?artifact=review.html HTTP/1.1\r\nHost: localhost:<port>\r\nContent-Type: application/json\r\nContent-Length: +2\r\n\r\n{}", "HTTP/1.1 400 Bad Request" },
+        .{ "POST /api/review/discuss?artifact=review.html HTTP/1.1\r\nHost: localhost:<port>\r\nContent-Type: application/json\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\n{}", "HTTP/1.1 400 Bad Request" },
+        .{ "POST /api/review/discuss?artifact=review.html HTTP/1.1\r\nHost: localhost:<port>\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nContent-Length: 2\r\n\r\n{}", "HTTP/1.1 400 Bad Request" },
+        .{ "POST /api/review/discuss?artifact=review.html HTTP/1.1\r\nHost: localhost:<port>\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\n{}", "HTTP/1.1 400 Bad Request" },
+        .{ "POST /api/review/discuss?artifact=review.html HTTP/1.1\r\nHost: localhost:<port>\r\nContent-Type: application/json\r\nContent-Length: 3\r\n\r\n{}", "HTTP/1.1 400 Bad Request" },
+        .{ "POST /api/review/discuss?artifact=review.html HTTP/1.1\r\nHost: 127.0.0.1:<port>\r\nOrigin: http://127.0.0.1:<port>\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}", "HTTP/1.1 404 Not Found" },
+        .{ "POST /api/review/discuss?artifact=review.html HTTP/1.1\r\nHost: rebinding.example:<port>\r\nOrigin: http://rebinding.example:<port>\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}", "HTTP/1.1 403 Forbidden" },
+        .{ "POST /api/review/discuss?artifact=review.html HTTP/1.1\r\nHost: 127.0.0.1:<port>\r\nOrigin: http://unrelated.example\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}", "HTTP/1.1 403 Forbidden" },
+        .{ "POST / HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}", "HTTP/1.1 405 Method Not Allowed" },
+    };
+    inline for (requests) |request| {
+        const status = try requestStatus(io, &scanner, request[0], &buffer);
+        try std.testing.expect(std.mem.startsWith(u8, status, request[1]));
+    }
 }

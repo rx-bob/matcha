@@ -27,6 +27,7 @@ test {
     _ = @import("review/review_schema_test.zig");
     _ = @import("review/review_personas_test.zig");
     _ = @import("review/review_git_test.zig");
+    _ = @import("review/review_discuss_test.zig");
     _ = @import("review/review_runner_test.zig");
     _ = @import("review/review_options_test.zig");
     _ = @import("review/review_progress_test.zig");

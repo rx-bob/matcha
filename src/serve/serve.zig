@@ -9,6 +9,8 @@ const serve_routes = @import("serve_routes.zig");
 
 pub const net = std.Io.net;
 
+pub const max_post_body_bytes: usize = 256 * 1024;
+
 var shutdown_requested: std.atomic.Value(bool) = .init(false);
 
 fn signalHandler(sig: std.posix.SIG) callconv(.c) void {
@@ -74,11 +76,14 @@ pub fn run(
     installShutdownHandler();
 
     const bound_port = server.socket.address.getPort();
+    const allow_remote_discussion = !std.mem.eql(u8, options.host, "0.0.0.0");
     std.debug.assert(options.port == 0 or bound_port == options.port);
     if (options.on_listening) |callback| try callback(options.on_listening_context, bound_port);
     try writeStartupReport(stdout, options, bound_port, &scanner);
     try stdout.flush();
 
+    var discussion_cache: serve_review_api.BackendCache = .{};
+    defer discussion_cache.deinit(allocator);
     var connections: std.Io.Group = .init;
     defer connections.cancel(io);
     var active_connections: std.atomic.Value(u32) = .init(0);
@@ -99,7 +104,7 @@ pub fn run(
             continue;
         }
         _ = active_connections.fetchAdd(1, .acq_rel);
-        connections.concurrent(io, handleAcceptedConnection, .{ allocator, io, stream, &scanner, &sessions, &active_connections }) catch {
+        connections.concurrent(io, handleAcceptedConnection, .{ allocator, io, stream, &scanner, &sessions, &active_connections, allow_remote_discussion, &discussion_cache }) catch {
             _ = active_connections.fetchSub(1, .acq_rel);
             stream.close(io);
         };
@@ -114,10 +119,12 @@ fn handleAcceptedConnection(
     scanner: *serve_catalog.Scanner,
     sessions: *lsp.Manager,
     active_connections: *std.atomic.Value(u32),
+    allow_remote_discussion: bool,
+    discussion_cache: *serve_review_api.BackendCache,
 ) void {
     defer _ = active_connections.fetchSub(1, .acq_rel);
     defer stream.close(io);
-    handleConnectionWithReviews(allocator, io, stream, scanner, sessions) catch {};
+    handleConnectionWithReviews(allocator, io, stream, scanner, sessions, allow_remote_discussion, discussion_cache) catch {};
 }
 
 pub fn resolveAddress(host: []const u8, port: u16) !net.IpAddress {
@@ -183,7 +190,7 @@ pub fn handleConnection(
     stream: net.Stream,
     scanner: *serve_catalog.Scanner,
 ) !void {
-    return handleConnectionWithReviews(allocator, io, stream, scanner, null);
+    return handleConnectionWithReviews(allocator, io, stream, scanner, null, false, null);
 }
 
 fn handleConnectionWithReviews(
@@ -192,6 +199,8 @@ fn handleConnectionWithReviews(
     stream: net.Stream,
     scanner: *serve_catalog.Scanner,
     manager: ?*lsp.Manager,
+    allow_remote_discussion: bool,
+    discussion_cache: ?*serve_review_api.BackendCache,
 ) !void {
     std.debug.assert(scanner.root.len > 0);
     var read_buffer: [4096]u8 = undefined;
@@ -228,8 +237,49 @@ fn handleConnectionWithReviews(
         return;
     }
 
-    if (!try drainRequestHeaders(reader, writer)) return;
-    try dispatchRequest(allocator, io, writer, scanner, manager, method, path);
+    const review = std.mem.startsWith(u8, path, serve_review_api.prefix);
+    const post = review and std.mem.eql(u8, method, "POST");
+    const target = path[0 .. std.mem.indexOfScalar(u8, path, '?') orelse path.len];
+    const catalog = std.mem.eql(u8, target, serve_review_api.prefix ++ "backends");
+    const headers = drainRequestHeaders(reader) catch |err| switch (err) {
+        error.StreamTooLong, error.InvalidHeaders => {
+            try writeRequestError(writer, review, .bad_request, "Invalid request headers");
+            try writer.flush();
+            return;
+        },
+        else => return err,
+    };
+    const body_length = if (post) headers.content_length orelse 0 else 0;
+    if (body_length > max_post_body_bytes) {
+        try writeRequestError(writer, review, .content_too_large, "Request body too large");
+        try writer.flush();
+        return;
+    }
+    if (post and (headers.content_length == null or !headers.is_json)) {
+        try writeRequestError(writer, review, .bad_request, "Expected a JSON request body with Content-Length");
+        try writer.flush();
+        return;
+    }
+    if ((post or catalog) and !allowedDiscussionOrigin(stream, &headers, allow_remote_discussion)) {
+        try writeRequestError(writer, true, .forbidden, "Open the review using the matcha serve IP address or localhost");
+        try writer.flush();
+        return;
+    }
+    std.debug.assert(body_length <= max_post_body_bytes);
+    const body = try allocator.alloc(u8, body_length);
+    defer allocator.free(body);
+    reader.readSliceAll(body) catch |err| switch (err) {
+        error.EndOfStream => {
+            try writeRequestError(writer, review, .bad_request, "Incomplete request body");
+            try writer.flush();
+            return;
+        },
+        else => return err,
+    };
+    try dispatchRequest(allocator, io, writer, scanner, manager, method, path, body, .{
+        .cache = discussion_cache,
+        .cancel_socket = if (headers.origin_len != null) stream.socket.handle else null,
+    });
     try writer.flush();
 }
 
@@ -251,28 +301,87 @@ fn readRequestLine(reader: *std.Io.Reader, writer: *std.Io.Writer) !?[]const u8 
     return line;
 }
 
-fn drainRequestHeaders(reader: *std.Io.Reader, writer: *std.Io.Writer) !bool {
-    for (0..128) |_| {
-        const header = reader.takeDelimiter('\n') catch |err| switch (err) {
-            error.StreamTooLong => {
-                try writeStatus(
-                    writer,
-                    .bad_request,
-                    "text/plain; charset=utf-8",
-                    "headers too large",
-                );
-                try writer.flush();
-                return false;
-            },
-            else => return err,
-        } orelse return true;
-        const header_trimmed = std.mem.trim(u8, header, " \t\r");
-        std.debug.assert(header_trimmed.len <= header.len);
-        if (header_trimmed.len == 0) return true;
+const RequestHeaders = struct {
+    content_length: ?usize = null,
+    is_json: bool = false,
+    host: [256]u8 = undefined,
+    host_len: ?usize = null,
+    origin: [256]u8 = undefined,
+    origin_len: ?usize = null,
+};
+
+fn drainRequestHeaders(reader: *std.Io.Reader) !RequestHeaders {
+    var headers: RequestHeaders = .{};
+    var saw_content_type = false;
+    for (0..129) |index| {
+        const raw = try reader.takeDelimiter('\n') orelse return error.InvalidHeaders;
+        const header = std.mem.trimEnd(u8, raw, "\r");
+        if (header.len == 0) return headers;
+        if (index == 128) return error.InvalidHeaders;
+        const separator = std.mem.indexOfScalar(u8, header, ':') orelse return error.InvalidHeaders;
+        const name = header[0..separator];
+        if (name.len == 0 or std.mem.indexOfAny(u8, name, " \t") != null) return error.InvalidHeaders;
+        const value = std.mem.trim(u8, header[separator + 1 ..], " \t");
+        if (std.ascii.eqlIgnoreCase(name, "Transfer-Encoding")) return error.InvalidHeaders;
+        if (std.ascii.eqlIgnoreCase(name, "Host")) {
+            if (headers.host_len != null or value.len > headers.host.len) return error.InvalidHeaders;
+            @memcpy(headers.host[0..value.len], value);
+            headers.host_len = value.len;
+        }
+        if (std.ascii.eqlIgnoreCase(name, "Origin")) {
+            if (headers.origin_len != null or value.len > headers.origin.len) return error.InvalidHeaders;
+            @memcpy(headers.origin[0..value.len], value);
+            headers.origin_len = value.len;
+        }
+        if (std.ascii.eqlIgnoreCase(name, "Content-Length")) {
+            for (value) |byte| if (!std.ascii.isDigit(byte)) return error.InvalidHeaders;
+            const length = std.fmt.parseUnsigned(usize, value, 10) catch return error.InvalidHeaders;
+            if (headers.content_length) |previous| {
+                if (previous != length) return error.InvalidHeaders;
+            }
+            headers.content_length = length;
+        }
+        if (std.ascii.eqlIgnoreCase(name, "Content-Type")) {
+            if (saw_content_type) return error.InvalidHeaders;
+            saw_content_type = true;
+            const media_end = std.mem.indexOfScalar(u8, value, ';') orelse value.len;
+            headers.is_json = std.ascii.eqlIgnoreCase(std.mem.trimEnd(u8, value[0..media_end], " \t"), "application/json");
+        }
     }
-    try writeStatus(writer, .bad_request, "text/plain; charset=utf-8", "too many request headers");
-    try writer.flush();
-    return false;
+    unreachable;
+}
+
+fn allowedDiscussionOrigin(stream: net.Stream, headers: *const RequestHeaders, allow_remote: bool) bool {
+    const host = headers.host[0 .. headers.host_len orelse return false];
+    if (headers.origin_len) |len| {
+        const origin = headers.origin[0..len];
+        const scheme = "http://";
+        if (!std.mem.startsWith(u8, origin, scheme)) return false;
+        if (!std.ascii.eqlIgnoreCase(origin[scheme.len..], host)) return false;
+    }
+    var address: std.c.sockaddr.in = undefined;
+    var length: std.c.socklen_t = @sizeOf(std.c.sockaddr.in);
+    if (std.c.getsockname(stream.socket.handle, @ptrCast(&address), &length) != 0) return false;
+    if (length != @sizeOf(std.c.sockaddr.in) or address.family != std.c.AF.INET) return false;
+    const local_address: [4]u8 = @bitCast(address.addr);
+    if (!allow_remote and local_address[0] != 127) return false;
+    if (!allow_remote and (stream.socket.address != .ip4 or stream.socket.address.ip4.bytes[0] != 127)) return false;
+
+    const host_end = std.mem.indexOfScalar(u8, host, ':') orelse host.len;
+    const port = if (host_end == host.len) 80 else serve_options.parsePort(host[host_end + 1 ..]) catch return false;
+    if (port != std.mem.bigToNative(u16, address.port)) return false;
+    const hostname = host[0..host_end];
+    if (std.ascii.eqlIgnoreCase(hostname, "localhost")) return local_address[0] == 127;
+    const claimed = net.Ip4Address.parse(hostname, port) catch return false;
+    return std.mem.eql(u8, &claimed.bytes, &local_address);
+}
+
+fn writeRequestError(writer: *std.Io.Writer, review: bool, status: StatusCode, message: []const u8) !void {
+    if (!review) return writeStatus(writer, status, "text/plain; charset=utf-8", message);
+    var buffer: [256]u8 = undefined;
+    var reply: std.Io.Writer = .fixed(&buffer);
+    try std.json.Stringify.value(.{ .message = message }, .{}, &reply);
+    try writeStatus(writer, status, "application/json; charset=utf-8", reply.buffered());
 }
 
 fn dispatchRequest(
@@ -283,10 +392,15 @@ fn dispatchRequest(
     manager: ?*lsp.Manager,
     method: []const u8,
     path: []const u8,
+    body: []const u8,
+    discussion_services: serve_review_api.DiscussionServices,
 ) !void {
     std.debug.assert(method.len > 0);
     std.debug.assert(path.len > 0);
-    if (!std.mem.eql(u8, method, "GET") and !std.mem.eql(u8, method, "HEAD")) {
+    const is_review = std.mem.startsWith(u8, path, serve_review_api.prefix);
+    const head = std.mem.eql(u8, method, "HEAD");
+    const allows_post = is_review and std.mem.eql(u8, method, "POST");
+    if (!std.mem.eql(u8, method, "GET") and !head and !allows_post) {
         try writeStatus(
             writer,
             .method_not_allowed,
@@ -295,10 +409,10 @@ fn dispatchRequest(
         );
         return;
     }
-    if (std.mem.startsWith(u8, path, serve_review_api.prefix)) {
-        const response = try serve_review_api.handle(allocator, io, scanner, manager, path);
+    if (is_review) {
+        const response = try serve_review_api.handleWithDiscussion(allocator, io, scanner, manager, method, path, body, discussion_services);
         defer response.deinit(allocator);
-        try serve_review_api.writeResponse(writer, response, std.mem.eql(u8, method, "HEAD"));
+        try serve_review_api.writeResponse(writer, response, head);
         return;
     }
     if (std.mem.eql(u8, path, "/api/catalog")) {
@@ -479,6 +593,8 @@ const StatusCode = enum {
     not_found,
     method_not_allowed,
     bad_request,
+    content_too_large,
+    forbidden,
 
     fn reason(self: StatusCode) []const u8 {
         return switch (self) {
@@ -486,6 +602,8 @@ const StatusCode = enum {
             .not_found => "404 Not Found",
             .method_not_allowed => "405 Method Not Allowed",
             .bad_request => "400 Bad Request",
+            .content_too_large => "413 Content Too Large",
+            .forbidden => "403 Forbidden",
         };
     }
 };

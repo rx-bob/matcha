@@ -27,6 +27,7 @@ pub const ArtifactMetadata = struct {
     diagram_kind: ?[]const u8 = null,
     checkout_root: ?[]const u8 = null,
     review_head_sha: ?[]const u8 = null,
+    review_base_sha: ?[]const u8 = null,
     review_language: ?[]const u8 = null,
     review_language_path: ?[]const u8 = null,
     pr_number: ?u32 = null,
@@ -376,6 +377,7 @@ fn parseReviewInternals(
         source: ?struct {
             checkoutRoot: ?[]const u8 = null,
             headSha: ?[]const u8 = null,
+            baseSha: ?[]const u8 = null,
             prNumber: ?u32 = null,
         } = null,
         diff: ?struct {
@@ -404,6 +406,7 @@ fn parseReviewInternals(
             }
         }
         if (source.headSha) |sha| entry.metadata.review_head_sha = try allocator.dupe(u8, sha);
+        if (source.baseSha) |sha| entry.metadata.review_base_sha = try allocator.dupe(u8, sha);
         entry.metadata.pr_number = source.prNumber;
     }
     const files = if (probe.diff) |diff| diff.files orelse &.{} else &.{};
@@ -882,6 +885,7 @@ pub fn freeEntryMetadata(allocator: std.mem.Allocator, entry: CatalogEntry) void
     if (entry.metadata.diagram_kind) |s| allocator.free(s);
     if (entry.metadata.checkout_root) |s| allocator.free(s);
     if (entry.metadata.review_head_sha) |s| allocator.free(s);
+    if (entry.metadata.review_base_sha) |s| allocator.free(s);
     if (entry.metadata.review_language) |s| allocator.free(s);
     if (entry.metadata.review_language_path) |s| allocator.free(s);
 }

@@ -1,5 +1,7 @@
 <script lang="ts">
   import { mount, onMount, onDestroy, unmount } from "svelte";
+  import { derived, writable } from "svelte/store";
+  import { ChevronDown, ChevronRight, FileText } from "@lucide/svelte";
   import {
     FileDiff,
     preloadHighlighter,
@@ -7,6 +9,9 @@
     type FileDiffMetadata,
   } from "@pierre/diffs";
   import FindingCard from "./FindingCard.svelte";
+  import type { BackendCatalogEntry, createReviewApi } from "../../lib/reviewNav.ts";
+  import type { FindingThread, ReviewThreads } from "../../lib/reviewThreads.ts";
+  import type { FindingTriageStatus } from "../../lib/reviewTriage.ts";
   import type { ReviewFinding, ReviewFileDiff } from "../../lib/reviewTypes.ts";
 
   export let file: ReviewFileDiff;
@@ -17,7 +22,14 @@
   export let reveal = 0;
   export let inspectMode = false;
   export let onRendered: (file: string) => void = () => {};
-  export let statuses: Record<string, "flagged" | "dismissed"> = {};
+  export let statuses: Record<string, FindingTriageStatus> = {};
+  export let threads: ReviewThreads = {};
+  export let catalog: BackendCatalogEntry[] = [];
+  export let api: ReturnType<typeof createReviewApi> | undefined = undefined;
+  export let onDiscuss: (finding: ReviewFinding) => void = () => {};
+  export let onCollapse: (finding: ReviewFinding) => void = () => {};
+  export let onExpand: (finding: ReviewFinding) => void = () => {};
+  export let onThreadChange: (finding: ReviewFinding, patch: Partial<FindingThread>) => void = () => {};
   export let showDismissed = false;
   export let allMode = false;
   export let onViewedChange: (file: string, viewed: boolean) => void = () => {};
@@ -35,14 +47,12 @@
   ) => void = () => {};
   export let onStatusChange: (
     id: string,
-    status: "flagged" | "dismissed" | null,
+    status: FindingTriageStatus | null,
   ) => void = () => {};
 
   type AnnotationMeta = {
     finding: ReviewFinding;
     personaName: string;
-    status: "flagged" | "dismissed" | undefined;
-    allMode: boolean;
   };
 
   let host: HTMLElement;
@@ -53,6 +63,8 @@
   let error = "";
   let annotationComponents = new Map<HTMLElement, Record<string, unknown>>();
   let renderedKey = "";
+  const annotationState = writable({ statuses, threads, catalog, allMode });
+  $: annotationState.set({ statuses, threads, catalog, allMode });
 
   $: activeFindings = findings.filter(
     (finding) =>
@@ -65,24 +77,45 @@
       ? activeFindings
       : activeFindings.filter((finding) => statuses[finding.id] !== "dismissed")
   );
-  $: annotations = visibleFindings.filter((finding) => finding.anchor?.side !== "file").map((finding) => ({
-    side:
-      finding.anchor?.side === "old"
-        ? ("deletions" as const)
-        : ("additions" as const),
-    lineNumber: finding.anchor?.endLine ?? 0,
-    metadata: {
-      finding,
-      personaName: finding.personaName ?? "",
-      status: statuses[finding.id],
-      allMode,
-    },
-  }));
+  $: annotationTargets = findAnnotationTargets(visibleFindings, file.parsed as FileDiffMetadata | undefined);
+  $: annotations = annotationTargets.annotations;
+  $: fileFindings = annotationTargets.fileFindings;
+
+  function findAnnotationTargets(items: ReviewFinding[], parsed: FileDiffMetadata | undefined) {
+    const annotations: DiffLineAnnotation<AnnotationMeta>[] = [];
+    const fileFindings: ReviewFinding[] = [];
+    for (const finding of items) {
+      const anchor = finding.anchor;
+      if (!anchor || anchor.side === "file" || !parsed) {
+        fileFindings.push(finding);
+        continue;
+      }
+      const old = anchor.side === "old";
+      let lineNumber = 0;
+      for (const hunk of parsed.hunks) {
+        const start = old ? hunk.deletionStart : hunk.additionStart;
+        const count = old ? hunk.deletionCount : hunk.additionCount;
+        const first = Math.max(anchor.startLine, start);
+        const last = Math.min(anchor.endLine, start + count - 1);
+        if (first <= last) lineNumber = Math.max(lineNumber, last);
+      }
+      if (!lineNumber) {
+        fileFindings.push(finding);
+        continue;
+      }
+      annotations.push({
+        side: old ? "deletions" : "additions",
+        lineNumber,
+        metadata: { finding, personaName: finding.personaName ?? "" },
+      });
+    }
+    return { annotations, fileFindings };
+  }
 
   function renderAnnotation(
     annotation: DiffLineAnnotation<AnnotationMeta>,
   ): HTMLElement {
-    const { finding, personaName, status, allMode } = annotation.metadata;
+    const { finding, personaName } = annotation.metadata;
     const container = document.createElement("div");
     container.className = "finding-annotation";
     const component = mount(FindingCard, {
@@ -90,11 +123,20 @@
       props: {
         finding,
         personaName,
-        allMode,
-        status,
+        api,
+        annotationState: derived(annotationState, ({ statuses, threads, catalog, allMode }) => ({
+          status: statuses[finding.id],
+          thread: threads[finding.id],
+          catalog,
+          allMode,
+        })),
         showActions: true,
         onOpenLocation,
-        onStatusChange: (status: "flagged" | "dismissed" | null) =>
+        onDiscuss: () => onDiscuss(finding),
+        onCollapse: () => onCollapse(finding),
+        onExpand: () => onExpand(finding),
+        onThreadChange: (patch: Partial<FindingThread>) => onThreadChange(finding, patch),
+        onStatusChange: (status: FindingTriageStatus | null) =>
           onStatusChange(finding.id, status),
       },
     });
@@ -145,14 +187,14 @@
       }
       const color =
         match.severity === "critical"
-          ? "#c93635"
+          ? "var(--rv-danger)"
           : match.severity === "warning"
-            ? "#c17919"
+            ? "var(--rv-amber)"
             : match.severity === "suggestion"
-              ? "#5279bd"
-              : "#858980";
+              ? "var(--rv-info)"
+              : "var(--rv-faint)";
       row.style.boxShadow = `inset 3px 0 ${color}`;
-      row.style.backgroundColor = `${color}12`;
+      row.style.backgroundColor = `color-mix(in srgb, ${color} 7%, transparent)`;
     }
   }
 
@@ -190,8 +232,6 @@
       renderedKey = JSON.stringify({
         diffStyle,
         annotations,
-        statuses,
-        allMode,
       });
       mounted = true;
       requestAnimationFrame(() => onRendered(file.path));
@@ -230,8 +270,6 @@
     const nextKey = JSON.stringify({
       diffStyle,
       annotations,
-      statuses,
-      allMode,
     });
     if (nextKey !== renderedKey) {
       renderedKey = nextKey;
@@ -272,14 +310,22 @@
       class="collapse"
       type="button"
       aria-expanded={expanded}
+      aria-label={expanded ? "Collapse diff" : "Expand diff"}
       onclick={() => (expanded = !expanded)}
     >
-      {expanded ? "▾" : "▸"}
+      {#if expanded}
+        <ChevronDown size={15} strokeWidth={1.75} aria-hidden="true" />
+      {:else}
+        <ChevronRight size={15} strokeWidth={1.75} aria-hidden="true" />
+      {/if}
     </button>
     <strong title={file.path}>{file.path}</strong>
     <span class="stats">
       <i>+{file.summary.additions}</i><b>−{file.summary.deletions}</b>
     </span>
+    {#if visibleFindings.length}
+      <span class="finding-count" title="Active findings">{visibleFindings.length}</span>
+    {/if}
     <label>
       <input
         type="checkbox"
@@ -289,11 +335,14 @@
             file.path,
             (event.currentTarget as HTMLInputElement).checked,
           )}
-      /> Viewed
+        aria-label="Viewed"
+      /><span>Viewed</span>
     </label>
     <button
       type="button"
       class="open-file"
+      aria-label="Open full file"
+      title="Open full file"
       onclick={() =>
         onOpenLocation({
           file: file.path,
@@ -302,19 +351,27 @@
           label: "Full file",
         })}
     >
-      Open full file
+      <FileText size={14} strokeWidth={1.75} aria-hidden="true" />
+      <span>Open full file</span>
     </button>
   </header>
   {#if expanded}
     {#if error}<p class="error">{error}</p>{/if}
   {/if}
   {#if expanded}
-    {#each visibleFindings.filter((finding) => finding.anchor?.side === "file") as finding (finding.id)}
+    {#each fileFindings as finding (finding.id)}
       <FindingCard
         {finding}
         personaName={finding.personaName ?? ""}
         {allMode}
         status={statuses[finding.id]}
+        thread={threads[finding.id]}
+        {catalog}
+        {api}
+        onDiscuss={() => onDiscuss(finding)}
+        onCollapse={() => onCollapse(finding)}
+        onExpand={() => onExpand(finding)}
+        onThreadChange={(patch) => onThreadChange(finding, patch)}
         {onOpenLocation}
         onStatusChange={(status) => onStatusChange(finding.id, status)}
       />
@@ -337,64 +394,99 @@
 
 <style>
   .diff-card {
-    border: 1px solid var(--review-line, #dedbd1);
-    border-radius: 9px;
-    background: #fff;
-    overflow: hidden;
-    margin: 0 0 15px;
-    color: #252822;
-    font: 12px system-ui;
+    min-width: 0;
+    border: 1px solid var(--rv-line);
+    border-radius: var(--rv-radius);
+    background: var(--rv-surface);
+    overflow: clip;
+    margin: 0 0 12px;
+    color: var(--rv-text);
+    font: 12px var(--rv-sans);
+    container-type: inline-size;
   }
   .file-header {
+    position: sticky;
+    top: 0;
+    z-index: 1;
     height: 42px;
     display: flex;
-    gap: 9px;
+    gap: 8px;
     align-items: center;
-    padding: 0 12px;
-    background: #f4f3ef;
-    border-bottom: 1px solid #dedbd1;
+    padding: 0 9px;
+    background: var(--rv-surface-soft);
+    border-bottom: 1px solid var(--rv-line);
   }
   .file-header strong {
     flex: 1;
+    min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    font:
-      600 12px ui-monospace,
-      monospace;
+    font: 600 12px var(--rv-mono);
   }
   .collapse,
   .open-file {
-    border: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    flex-shrink: 0;
+    border: 1px solid transparent;
+    border-radius: var(--rv-radius);
     background: transparent;
     color: inherit;
+    padding: 4px;
     cursor: pointer;
+  }
+  .collapse:hover,
+  .open-file:hover {
+    background: var(--rv-accent-soft);
   }
   .stats {
     display: flex;
     gap: 5px;
-    font:
-      10px ui-monospace,
-      monospace;
+    font: 10px var(--rv-mono);
+    font-variant-numeric: tabular-nums;
   }
   .stats i {
-    color: #32804e;
+    color: var(--rv-accent);
     font-style: normal;
   }
   .stats b {
-    color: #a84a49;
+    color: var(--rv-danger);
     font-weight: 500;
   }
+  .finding-count {
+    border-radius: 9px 2px;
+    background: var(--rv-accent-soft);
+    color: var(--rv-accent);
+    padding: 2px 5px;
+    font: 10px var(--rv-mono);
+    font-variant-numeric: tabular-nums;
+  }
   .file-header label {
+    display: flex;
+    align-items: center;
+    gap: 3px;
     font-size: 10px;
-    color: #6a7068;
+    color: var(--rv-muted);
     white-space: nowrap;
   }
+  .file-header input {
+    margin: 0;
+    accent-color: var(--rv-accent);
+  }
   .open-file {
-    font: 600 10px system-ui;
-    padding: 5px 7px;
-    border: 1px solid #d9d8d1;
-    border-radius: 5px;
+    font: 600 11px var(--rv-sans);
+    padding: 4px 6px;
+    border-color: var(--rv-line);
+    background: var(--rv-surface);
+  }
+  @container (max-width: 390px) {
+    .file-header label span,
+    .open-file span {
+      display: none;
+    }
   }
   .pierre-host {
     min-height: 20px;
@@ -405,11 +497,11 @@
   .diff-placeholder {
     padding: 18px;
     text-align: center;
-    color: #858980;
-    background: #faf9f6;
+    color: var(--rv-muted);
+    background: var(--rv-bg);
   }
   .error {
     padding: 12px;
-    color: #a43c35;
+    color: var(--rv-danger);
   }
 </style>

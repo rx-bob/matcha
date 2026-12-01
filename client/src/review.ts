@@ -1,4 +1,5 @@
 import { mount } from "svelte"
+import "./reviewTokens.css"
 import ReviewApp from "./ReviewApp.svelte"
 
 const dataElement = document.getElementById("review-data")

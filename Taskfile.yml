@@ -66,6 +66,7 @@ tasks:
       - vite.config.ts
       - src/**/*
       - ../assets/*.png
+      - ../assets/mascot.svg
     generates:
       - ../assets/client/plan.js
       - ../assets/client/plan-components.css

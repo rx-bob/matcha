@@ -1,3 +1,6 @@
+import type { AgentBackend } from "./reviewThreads.ts"
+import type { ReviewFinding } from "./reviewTypes.ts"
+
 export type LspState = "idle" | "warming_up" | "ready" | "unavailable"
 
 export interface ReviewStatusResponse {
@@ -34,6 +37,40 @@ export interface LocationsResponse {
 export interface HoverResponse {
   state: LspState
   markdown?: string
+  message?: string
+}
+
+export interface DiscussRequest {
+  findingId: string
+  title: string
+  reason: string
+  severity?: ReviewFinding["severity"]
+  suggestedFix?: string | null
+  anchor?: Omit<NonNullable<ReviewFinding["anchor"]>, "side"> & { side?: NonNullable<ReviewFinding["anchor"]>["side"] } | null
+  backend: AgentBackend
+  model: string
+  sessionId?: string
+  messages: Array<{ role: "user" | "assistant"; text: string }>
+}
+
+export interface DiscussResponse {
+  available: boolean
+  reply?: string
+  backend?: AgentBackend
+  model?: string
+  sessionId?: string | null
+  message?: string
+}
+
+export interface BackendCatalogEntry {
+  id: AgentBackend
+  available: boolean
+  models: Array<{ id: string; name: string }>
+}
+
+export interface BackendCatalogResponse {
+  available: boolean
+  backends: BackendCatalogEntry[]
   message?: string
 }
 
@@ -120,6 +157,8 @@ export function createReviewApi(artifact: string | null, baseUrl = ""): {
   fetchDefinition(path: string | null, line: number, col: number, signal?: AbortSignal, token?: string): Promise<LocationsResponse>
   fetchReferences(path: string | null, line: number, col: number, signal?: AbortSignal, token?: string): Promise<LocationsResponse>
   fetchHover(path: string | null, line: number, col: number, signal?: AbortSignal, token?: string): Promise<HoverResponse>
+  fetchBackends(signal?: AbortSignal): Promise<BackendCatalogResponse>
+  discussFinding(payload: DiscussRequest, signal?: AbortSignal): Promise<DiscussResponse>
 } {
   const online = typeof window !== "undefined" && window.location.protocol !== "file:" && artifact !== null
   const url = (route: string, params: Record<string, string | undefined>) => {
@@ -176,5 +215,55 @@ export function createReviewApi(artifact: string | null, baseUrl = ""): {
     fetchHover: (path, line, col, signal, token) => online
       ? poll(() => get<HoverResponse>(url("hover", { path: token ? undefined : path ?? undefined, token, line: String(line), col: String(col) }), signal), signal)
       : Promise.resolve({ state: "unavailable", message: "Serve with matcha serve for live source & LSP navigation" }),
+    fetchBackends: async (signal) => {
+      if (!online) return { available: false, backends: [] }
+      try {
+        const { backends } = await get<{ backends: BackendCatalogEntry[] }>(url("backends", {}), signal)
+        if (!Array.isArray(backends)) throw new Error("Invalid review backend catalog.")
+        return { available: true, backends }
+      } catch (reason) {
+        if (signal?.aborted || (reason as DOMException)?.name === "AbortError") throw reason
+        return { available: false, backends: [], message: reason instanceof Error ? reason.message : "Unable to load review backends." }
+      }
+    },
+    discussFinding: async (payload, signal) => {
+      if (!online) {
+        return {
+          available: false,
+          message: `Offline artifact — run \`matcha serve\` to send directly to ${payload.backend} (${payload.model}), or copy the thread prompt below.`,
+        }
+      }
+      try {
+        const response = await fetch(url("discuss", {}), {
+          method: "POST",
+          headers: { Accept: "application/json", "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+          signal,
+        })
+        if (!response.ok) {
+          const problem = await response.json().catch(() => null)
+          return {
+            available: false,
+            message: typeof problem?.message === "string"
+              ? problem.message
+              : `Live agent discussion returned HTTP ${response.status}.`,
+          }
+        }
+        const body = await response.json() as Omit<DiscussResponse, "available">
+        if (typeof body?.reply === "string" && body.reply.trim()) {
+          return { ...body, available: true, reply: body.reply }
+        }
+        return {
+          available: false,
+          message: body?.message || `No reply returned from ${payload.backend} (${payload.model}).`,
+        }
+      } catch (reason) {
+        if (signal?.aborted || (reason as DOMException)?.name === "AbortError") throw reason
+        return {
+          available: false,
+          message: reason instanceof Error ? reason.message : "Unable to reach the review discussion server.",
+        }
+      }
+    },
   }
 }

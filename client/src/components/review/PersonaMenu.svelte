@@ -9,6 +9,7 @@
   export let reviews: PersonaReview[] = [];
   export let mode: ReviewMode = "clean";
   export let onSelect: (mode: ReviewMode) => void = () => {};
+
   $: allCount = findingsForReviews(reviews, "all").length;
 </script>
 
@@ -25,104 +26,130 @@
     type="button"
     class:active={mode === "all"}
     aria-pressed={mode === "all"}
+    aria-label={`All ${allCount}`}
     onclick={() => onSelect("all")}
   >
-    All <span class="count">{allCount}</span>
+    <span>All</span><span class="count">{allCount}</span>
   </button>
-  {#each reviews as review, index}
+  {#each reviews as review (review.personaId)}
     {@const count = review.findings.length}
     {@const severity = highestSeverity(review.findings)}
     <button
       type="button"
+      class="reviewer"
       class:active={mode === review.personaId}
       aria-pressed={mode === review.personaId}
+      aria-label={`${review.personaName} ${count}`}
       title={review.status === "ok"
         ? review.description
         : review.errorMessage || `${review.status}: ${review.personaName}`}
       onclick={() => onSelect(review.personaId)}
     >
-      <span
-        class="severity-dot"
-        class:critical={severity === "critical"}
-        class:warning={severity === "warning"}
-        class:suggestion={severity === "suggestion"}
-        class:nit={severity === "nit"}
-      ></span>
-      {review.personaName} <span class="count">{count}</span>
-      {#if review.status !== "ok"}<span
-          class="state"
-          aria-label={review.status}
-        >
-          {review.status === "timed_out" ? "TIME" : review.status.toUpperCase()}
-        </span>{/if}
-      <span class="sr-only">{index + 1}</span>
+      {#if severity}
+        <span class={`severity-dot ${severity}`} aria-hidden="true"></span>
+      {/if}
+      <span class="persona-name">{review.personaName}</span>
+      <span class="count">{count}</span>
+      {#if review.status !== "ok"}
+        <span class="state">
+          {review.status === "timed_out" ? "TIME" : review.status === "failed" ? "ERR" : "SKIP"}
+        </span>
+      {/if}
     </button>
   {/each}
 </nav>
 
 <style>
   .persona-menu {
-    display: flex;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 5px;
-    align-items: center;
-    overflow-x: auto;
+    max-height: 180px;
+    overflow-y: auto;
+    padding: 3px;
+    flex-shrink: 0;
   }
   .persona-menu button {
-    white-space: nowrap;
-    border: 1px solid transparent;
-    border-radius: 7px;
-    background: transparent;
-    padding: 8px 10px;
-    color: inherit;
-    font: 600 12px system-ui;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+    min-height: 28px;
+    border: 1px solid var(--rv-line);
+    border-radius: var(--rv-radius);
+    background: var(--rv-surface);
+    padding: 3px 5px;
+    color: var(--rv-rail-text);
+    font: 600 12px / 1.1 var(--rv-sans);
+    text-align: left;
     cursor: pointer;
   }
-  .persona-menu button:hover,
-  .persona-menu button.active {
-    background: #e9eee5;
-    border-color: #d7dfd1;
+  .persona-menu button:hover {
+    background: var(--rv-accent-soft);
   }
-  .count {
+  .persona-menu button.active {
+    background: var(--rv-accent);
+    border-color: var(--rv-accent);
+    color: var(--rv-surface);
+  }
+  .persona-menu button.reviewer {
+    display: grid;
+    grid-template-columns: 5px minmax(0, 1fr) auto;
+    column-gap: 3px;
+    row-gap: 2px;
+  }
+  .persona-name {
+    grid-column: 2;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .count,
+  .state {
     display: inline-grid;
     place-items: center;
-    min-width: 19px;
-    height: 19px;
-    margin-left: 3px;
-    border-radius: 99px;
-    background: #f0efe9;
-    font-size: 10px;
+    flex-shrink: 0;
+    padding: 2px 4px;
+    border-radius: 9px 2px;
+    background: var(--rv-surface-soft);
+    color: var(--rv-rail-text);
+    font: 600 10px / 1 var(--rv-mono);
+    font-variant-numeric: tabular-nums;
+  }
+  .count {
+    min-width: 13px;
+    margin-inline-start: auto;
+  }
+  .reviewer .count {
+    grid-column: 3;
+    padding-inline: 3px;
+  }
+  .active .count {
+    background: var(--rv-accent-soft);
+    color: var(--rv-accent);
   }
   .state {
-    font-size: 9px;
-    color: #a04b34;
-    margin-left: 3px;
+    grid-column: 2 / 4;
+    justify-self: start;
+    background: var(--rv-danger-bg);
+    color: var(--rv-danger);
   }
   .severity-dot {
-    display: inline-block;
-    width: 7px;
-    height: 7px;
+    grid-column: 1;
+    width: 5px;
+    height: 5px;
     border-radius: 50%;
-    background: #a0a29f;
-    margin-right: 4px;
+    background: var(--rv-faint);
   }
   .severity-dot.critical {
-    background: #c93635;
+    background: var(--rv-danger);
   }
   .severity-dot.warning {
-    background: #c17919;
+    background: var(--rv-amber);
   }
   .severity-dot.suggestion {
-    background: #5279bd;
+    background: var(--rv-info);
   }
-  .sr-only {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    padding: 0;
-    margin: -1px;
-    overflow: hidden;
-    clip: rect(0, 0, 0, 0);
-    white-space: nowrap;
-    border: 0;
+  .active .severity-dot {
+    box-shadow: 0 0 0 1px var(--rv-surface);
   }
 </style>
