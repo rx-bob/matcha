@@ -37,6 +37,7 @@
     ReviewSignalCategory,
     ReviewSignals,
   } from "../../lib/reviewTypes.ts";
+  import { findingKey } from "../../lib/reviewTypes.ts";
 
   export let data: ReviewDocument;
   export let signals: ReviewSignals | null = null;
@@ -103,9 +104,9 @@
   $: groups = groupItems(active, statuses, messageCounts);
   $: categoryCounts = signalCategoryCounts(signals?.items ?? [], statuses);
   $: signalById = new Map((signals?.items ?? []).map((item) => [item.id, item]));
-  $: findingById = new Map(findings.map((finding) => [finding.id, finding]));
+  $: findingById = new Map(findings.map((finding) => [findingKey(finding), finding]));
   $: discussionFindings = findings.filter((finding) => {
-    const thread = threads[finding.id];
+    const thread = threads[findingKey(finding)];
     return Boolean(thread && (thread.open || thread.collapsed));
   });
   $: if (currentId) void revealItem(currentId);
@@ -443,21 +444,21 @@
     <section class="block discussions" aria-labelledby="signals-discussions">
       <h2 id="signals-discussions">AI Discussions</h2>
       <div class="discussion-cards">
-        {#each discussionFindings as finding (finding.id)}
+        {#each discussionFindings as finding (findingKey(finding))}
           <FindingCard
             {finding}
             personaName={finding.personaName || ""}
             allMode={false}
-            status={statuses[finding.id]}
-            thread={threads[finding.id]}
+            status={statuses[findingKey(finding)]}
+            thread={threads[findingKey(finding)]}
             {api}
             {catalog}
             {onOpenLocation}
-            onStatusChange={(status) => onStatusChange(finding.id, status)}
+            onStatusChange={(status) => onStatusChange(findingKey(finding), status)}
             onDiscuss={() => onDiscuss(finding)}
-            onCollapse={() => onCollapse(finding.id)}
-            onExpand={() => onExpand(finding.id)}
-            onThreadChange={(patch) => onThreadChange(finding.id, patch)}
+            onCollapse={() => onCollapse(findingKey(finding))}
+            onExpand={() => onExpand(findingKey(finding))}
+            onThreadChange={(patch) => onThreadChange(findingKey(finding), patch)}
           />
         {/each}
       </div>

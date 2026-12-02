@@ -27,7 +27,7 @@
     ReviewFileDiff,
     ReviewSignalCategory,
   } from "./lib/reviewTypes.ts";
-  import { parseReviewData, parsePatchReviewFiles } from "./lib/reviewTypes.ts";
+  import { findingKey, parseReviewData, parsePatchReviewFiles } from "./lib/reviewTypes.ts";
   import {
     activeFindings,
     defaultReviewView,
@@ -159,7 +159,7 @@
     const counts: Record<string, number> = Object.create(null);
     for (const finding of items) {
       const path = finding.anchor?.file;
-      if (path && statuses[finding.id] !== "dismissed") counts[path] = (counts[path] ?? 0) + 1;
+      if (path && statuses[findingKey(finding)] !== "dismissed") counts[path] = (counts[path] ?? 0) + 1;
     }
     return counts;
   }
@@ -572,6 +572,7 @@
           counts={railCounts}
           viewedFiles={triage.viewedFiles}
           fileSignals={signalRecords}
+          hasSignals={Boolean(signals?.files.length)}
           {sortMode}
           {selectedPath}
           {onlyWithFindings}
@@ -692,10 +693,10 @@
                 {threads}
                 {api}
                 {catalog}
-                onDiscuss={(finding) => openThread(finding.id)}
-                onCollapse={(finding) => updateThread(finding.id, { collapsed: true })}
-                onExpand={(finding) => collapseThread(finding.id)}
-                onThreadChange={(finding, patch) => updateThread(finding.id, patch)}
+                onDiscuss={(finding) => openThread(findingKey(finding))}
+                onCollapse={(finding) => updateThread(findingKey(finding), { collapsed: true })}
+                onExpand={(finding) => collapseThread(findingKey(finding))}
+                onThreadChange={(finding, patch) => updateThread(findingKey(finding), patch)}
                 onViewedChange={setViewed}
                 onOpenLocation={openLocation}
                 onSymbolClick={(path, line, col, kind) => symbolClick(path, line, col, kind === "old" ? "base" : "head")}
@@ -746,7 +747,7 @@
             onStep={stepItem}
             onStatusChange={setStatus}
             onShowDismissedChange={(value) => (showDismissed = value)}
-            onDiscuss={(finding) => openThread(finding.id)}
+            onDiscuss={(finding) => openThread(findingKey(finding))}
             onCollapse={(id) => updateThread(id, { collapsed: true })}
             onExpand={(id) => collapseThread(id)}
             onThreadChange={(id, patch) => updateThread(id, patch)}

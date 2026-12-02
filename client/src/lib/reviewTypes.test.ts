@@ -122,6 +122,22 @@ describe("parseReviewData", () => {
     expect(() => parseReviewData(bad)).toThrow("Invalid review document")
   })
 
+  it("rejects duplicate finding ids inside one review", () => {
+    const duplicated = structuredClone(review)
+    duplicated.reviews[0].findings.push(structuredClone(review.reviews[0].findings[0]))
+    expect(() => parseReviewData(duplicated)).toThrow('Invalid review document: duplicate finding id "f1" in review "security"')
+  })
+
+  it("accepts the same finding id from separate personas", () => {
+    const duplicated = structuredClone(review)
+    duplicated.reviews.push({
+      ...structuredClone(review.reviews[0]),
+      personaId: "correctness",
+      personaName: "Correctness",
+    })
+    expect(parseReviewData(duplicated).reviews).toHaveLength(2)
+  })
+
   it("maps patch files to canonical file summaries", () => {
     const parsed = parseReviewData(review)
     const files = parsePatchReviewFiles(parsed.diff.rawPatch, parsed.diff.files)

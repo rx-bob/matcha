@@ -1,5 +1,6 @@
 const std = @import("std");
 const subject = @import("../../src/review/review.zig");
+const cli = @import("../../src/cli.zig");
 const schema = @import("../../src/review/review_schema.zig");
 const signals_schema = @import("../../src/review/signals/schema.zig");
 const nav_slice = @import("../../src/nav/nav_slice.zig");
@@ -1444,3 +1445,80 @@ test "invalid review config fails with a diagnostic and zero backend turns" {
         try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, std.fs.path.basename(output), .{}));
     }
 }
+
+test "review reports duplicate finding ids without writing an artifact" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(io, &root_buffer)];
+    const repo_dir = try std.fs.path.join(allocator, &.{ root, "repo" });
+    defer allocator.free(repo_dir);
+    const base_sha = try seedTwoCommitRepo(&tmp, allocator, io, repo_dir);
+    defer allocator.free(base_sha);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo/.matcha.json",
+        .data = "{\"schema_version\":1,\"loop\":{},\"review\":{\"auto\":true,\"history\":{\"days\":90}}}",
+    });
+    const nav_cache = try std.fs.path.join(allocator, &.{ root, "nav-cache" });
+    defer allocator.free(nav_cache);
+    const output = try std.fs.path.join(allocator, &.{ root, "review-duplicate.html" });
+    defer allocator.free(output);
+
+    var mock: DuplicateFindingReviewer = .{};
+    var environment = std.process.Environ.Map.init(allocator);
+    defer environment.deinit();
+    var stdout: std.Io.Writer.Allocating = .init(allocator);
+    defer stdout.deinit();
+    var stderr: std.Io.Writer.Allocating = .init(allocator);
+    defer stderr.deinit();
+
+    const result = subject.runWithServices(
+        allocator,
+        io,
+        &.{ base_sha, "--no-index", "--quiet", "-o", output },
+        &stdout.writer,
+        &stderr.writer,
+        &environment,
+        .{ .context = &mock, .runTurnFn = DuplicateFindingReviewer.turn },
+        .{ .cwd = repo_dir, .nav_cache_root = nav_cache, .user_config_path = absent_user_config_path },
+    );
+    try std.testing.expectError(error.DuplicateFindingId, result);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "review-duplicate.html", .{}));
+
+    var message: std.Io.Writer.Allocating = .init(allocator);
+    defer message.deinit();
+    const code = try cli.writeRunError(&message.writer, error.DuplicateFindingId);
+    try std.testing.expectEqual(cli.ExitCode.failure, code);
+    try std.testing.expectEqualStrings(
+        "Invalid review document: duplicate finding id within a review\n",
+        message.written(),
+    );
+    try std.testing.expect(std.mem.indexOf(u8, stderr.written(), "Internal error:") == null);
+}
+
+const DuplicateFindingReviewer = struct {
+    fn turn(_: *anyopaque, request: backend.TurnRequest) !backend.TurnExecutionResult {
+        const response = try request.allocator.dupe(
+            u8,
+            "{\"summary\":\"Reviewed\",\"findings\":[" ++
+                "{\"id\":\"ai-1\",\"severity\":\"warning\",\"title\":\"First\",\"reason\":\"r\"," ++
+                "\"anchor\":{\"file\":\"src/App.java\",\"side\":\"new\",\"startLine\":1,\"endLine\":1}," ++
+                "\"relatedLocations\":[]}," ++
+                "{\"id\":\"ai-1\",\"severity\":\"warning\",\"title\":\"Second\",\"reason\":\"r2\"," ++
+                "\"anchor\":{\"file\":\"src/App.java\",\"side\":\"new\",\"startLine\":1,\"endLine\":1}," ++
+                "\"relatedLocations\":[]}]}",
+        );
+        errdefer request.allocator.free(response);
+        return .{
+            .allocator = request.allocator,
+            .exit_code = 0,
+            .session_id = null,
+            .tokens_used = 0,
+            .last_assistant_text = response,
+            .stderr_tail = &.{},
+            .was_interrupted = false,
+        };
+    }
+};

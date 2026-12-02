@@ -17,6 +17,7 @@
   export let totalViewed = 0;
   export let totalFiles: number | undefined = undefined;
   export let fileSignals: Record<string, FileSignals> = {};
+  export let hasSignals = false;
   export let sortMode: ReviewSortMode = "risk";
   export let onSelect: (file: string) => void = () => {};
   export let onViewedChange: (file: string, viewed: boolean) => void = () => {};
@@ -63,20 +64,22 @@
 <section class="file-tree" aria-label="Changed files">
   <div class="tree-heading">
     <strong>Changed Files</strong>
-    <div class="sort-toggle" role="group" aria-label="File sorting">
-      <button
-        type="button"
-        aria-pressed={sortMode === "risk"}
-        class:active={sortMode === "risk"}
-        onclick={() => onSortModeChange("risk")}>Risk</button
-      >
-      <button
-        type="button"
-        aria-pressed={sortMode === "tree"}
-        class:active={sortMode === "tree"}
-        onclick={() => onSortModeChange("tree")}>Tree</button
-      >
-    </div>
+    {#if hasSignals}
+      <div class="sort-toggle" role="group" aria-label="File sorting">
+        <button
+          type="button"
+          aria-pressed={sortMode === "risk"}
+          class:active={sortMode === "risk"}
+          onclick={() => onSortModeChange("risk")}>Risk</button
+        >
+        <button
+          type="button"
+          aria-pressed={sortMode === "tree"}
+          class:active={sortMode === "tree"}
+          onclick={() => onSortModeChange("tree")}>Tree</button
+        >
+      </div>
+    {/if}
   </div>
   <div class="tree-progress">
     <progress aria-label="Files viewed" value={totalViewed} max={Math.max(fileCount, 1)}></progress>
@@ -100,7 +103,7 @@
     /> Only files with findings
   </label>
   <div class="tree-scroll">
-    {#if sortMode === "risk"}
+    {#if sortMode === "risk" && hasSignals}
       <ul class="risk-list">{@render riskRows(substantiveFiles)}</ul>
     {:else}
       {@render children(tree, 0)}
@@ -145,11 +148,13 @@
         class="file-row risk-row"
         class:selected={selectedPath === path}
         aria-current={selectedPath === path ? "true" : undefined}
-        title={`${path} · ${formatRiskTooltip(signals) || "no threshold breaches"}`}
+        title={hasSignals ? `${path} · ${formatRiskTooltip(signals) || "no threshold breaches"}` : path}
         onclick={() => onSelect(path)}
       >
         <span class="risk-line">
-          <span class="risk-pill {tier}" title={`${tier} risk`}>{riskTierBadge[tier]}</span>
+          {#if hasSignals}
+            <span class="risk-pill {tier}" title={`${tier} risk`}>{riskTierBadge[tier]}</span>
+          {/if}
           <span class="file-name">{baseName(path)}</span>
           {#if count}<span class="finding-count" title="Active signals and findings">{count}</span>{/if}
         </span>
@@ -199,10 +204,12 @@
           class:selected={selectedPath === path}
           class="file-row"
           aria-current={selectedPath === path ? "true" : undefined}
-          title={`${path} · ${formatRiskTooltip(signalsFor(file)) || "no threshold breaches"}`}
+          title={hasSignals ? `${path} · ${formatRiskTooltip(signalsFor(file)) || "no threshold breaches"}` : path}
           onclick={() => onSelect(path)}
         >
-          <span class="risk-pill {tier}" title={`${tier} risk`}>{riskTierBadge[tier]}</span>
+          {#if hasSignals}
+            <span class="risk-pill {tier}" title={`${tier} risk`}>{riskTierBadge[tier]}</span>
+          {/if}
           <File size={12} strokeWidth={1.75} aria-hidden="true" />
           <span class="file-name">{baseName(path)}</span>
           <span class="file-stats"><i>+{file.additions}</i><b>−{file.deletions}</b></span>

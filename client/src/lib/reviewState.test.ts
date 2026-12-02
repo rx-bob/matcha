@@ -102,7 +102,7 @@ describe("reviewState", () => {
 
   it("mixes deterministic signals and AI findings into one severity-ordered list", () => {
     const items = unifiedReviewItems(signals, activeFindings(reviews, "all"))
-    expect(items.map((item) => item.id)).toEqual(["crit", "sig-complexity", "sig-nesting", "warn", "sig-hotspot"])
+    expect(items.map((item) => item.id)).toEqual(["security:crit", "sig-complexity", "sig-nesting", "security:warn", "sig-hotspot"])
     expect(items.map((item) => item.kind)).toEqual(["finding", "signal", "signal", "finding", "signal"])
     expect(items[1].category).toBe("complexity")
     expect(items[0].personaName).toBe("Security")
@@ -112,9 +112,9 @@ describe("reviewState", () => {
 
   it("filters the unified list by source and category", () => {
     const items = unifiedReviewItems(signals, activeFindings(reviews, "all"))
-    expect(filterUnifiedItems(items, { source: "all" }).map((item) => item.id)).toEqual(["crit", "sig-complexity", "sig-nesting", "warn", "sig-hotspot"])
+    expect(filterUnifiedItems(items, { source: "all" }).map((item) => item.id)).toEqual(["security:crit", "sig-complexity", "sig-nesting", "security:warn", "sig-hotspot"])
     expect(filterUnifiedItems(items, { source: "signals" }).map((item) => item.id)).toEqual(["sig-complexity", "sig-nesting", "sig-hotspot"])
-    expect(filterUnifiedItems(items, { source: "ai" }).map((item) => item.id)).toEqual(["crit", "warn"])
+    expect(filterUnifiedItems(items, { source: "ai" }).map((item) => item.id)).toEqual(["security:crit", "security:warn"])
     expect(filterUnifiedItems(items, { category: "complexity" }).map((item) => item.id)).toEqual(["sig-complexity"])
     expect(filterUnifiedItems(items, { source: "ai", category: "complexity" })).toEqual([])
     expect(filterUnifiedItems(items, { source: "signals", category: "hotspot" }).map((item) => item.id)).toEqual(["sig-hotspot"])
@@ -122,14 +122,14 @@ describe("reviewState", () => {
 
   it("hides dismissed items unless dismissed items are requested", () => {
     const items = unifiedReviewItems(signals, activeFindings(reviews, "all"))
-    const statuses = { "sig-complexity": "dismissed" as const, warn: "resolved" as const }
-    expect(filterUnifiedItems(items, { statuses }).map((item) => item.id)).toEqual(["crit", "sig-nesting", "warn", "sig-hotspot"])
-    expect(filterUnifiedItems(items, { statuses, showDismissed: true }).map((item) => item.id)).toEqual(["crit", "sig-complexity", "sig-nesting", "warn", "sig-hotspot"])
+    const statuses = { "sig-complexity": "dismissed" as const, "security:warn": "resolved" as const }
+    expect(filterUnifiedItems(items, { statuses }).map((item) => item.id)).toEqual(["security:crit", "sig-nesting", "security:warn", "sig-hotspot"])
+    expect(filterUnifiedItems(items, { statuses, showDismissed: true }).map((item) => item.id)).toEqual(["security:crit", "sig-complexity", "sig-nesting", "security:warn", "sig-hotspot"])
   })
 
   it("counts lifecycle states across the mixed list", () => {
     const items = unifiedReviewItems(signals, activeFindings(reviews, "all"))
-    const statuses = { "sig-complexity": "dismissed" as const, "sig-nesting": "flagged" as const, warn: "resolved" as const }
+    const statuses = { "sig-complexity": "dismissed" as const, "sig-nesting": "flagged" as const, "security:warn": "resolved" as const }
     expect(countUnifiedLifecycle(items, statuses)).toEqual({
       inProgress: 1,
       open: 2,
@@ -147,22 +147,46 @@ describe("reviewState", () => {
     expect(countUnifiedLifecycle([], {})).toEqual({ inProgress: 0, open: 0, resolved: 0, dismissed: 0, total: 0 })
   })
 
+  it("keys duplicate finding ids from separate personas independently", () => {
+    const duplicated: PersonaReview[] = [
+      { ...reviews[0], personaId: "alpha", personaName: "Alpha", findings: [finding("ai-1", "warning", "src/A.java", 3)] },
+      { ...reviews[0], personaId: "beta", personaName: "Beta", findings: [finding("ai-1", "warning", "src/A.java", 3)] },
+    ]
+    const all = activeFindings(duplicated, "all")
+    const items = unifiedReviewItems(null, all)
+    expect(items.map((item) => item.id)).toEqual(["alpha:ai-1", "beta:ai-1"])
+    expect(items.map((item) => item.personaName)).toEqual(["Alpha", "Beta"])
+
+    const statuses = { "alpha:ai-1": "flagged" as const }
+    expect(countUnifiedLifecycle(items, statuses).inProgress).toBe(1)
+    expect(countUnifiedLifecycle(items, statuses).open).toBe(1)
+    expect(countUnifiedLifecycle(items, { ...statuses, "beta:ai-1": "dismissed" as const }).dismissed).toBe(1)
+
+    const pool = unifiedSteppingPool(null, all)
+    expect(nextFinding(pool, null)?.id).toBe("alpha:ai-1")
+    expect(nextFinding(pool, "alpha:ai-1")?.id).toBe("beta:ai-1")
+    expect(prevFinding(pool, "alpha:ai-1")?.id).toBe("beta:ai-1")
+
+    const dismissed = filterUnifiedItems(items, { statuses: { "alpha:ai-1": "dismissed" as const } })
+    expect(dismissed.map((item) => item.id)).toEqual(["beta:ai-1"])
+  })
+
   it("steps next and previous across the mixed signal and finding list", () => {
     const items = filterUnifiedItems(unifiedReviewItems(signals, activeFindings(reviews, "all")), { source: "all" })
-    expect(nextFinding(items, null)?.id).toBe("crit")
-    expect(nextFinding(items, "crit")?.id).toBe("sig-complexity")
-    expect(nextFinding(items, "sig-hotspot")?.id).toBe("crit")
-    expect(prevFinding(items, "crit")?.id).toBe("sig-hotspot")
-    expect(prevFinding(items, "sig-complexity")?.id).toBe("crit")
+    expect(nextFinding(items, null)?.id).toBe("security:crit")
+    expect(nextFinding(items, "security:crit")?.id).toBe("sig-complexity")
+    expect(nextFinding(items, "sig-hotspot")?.id).toBe("security:crit")
+    expect(prevFinding(items, "security:crit")?.id).toBe("sig-hotspot")
+    expect(prevFinding(items, "sig-complexity")?.id).toBe("security:crit")
     expect(nextFinding(filterUnifiedItems(items, { source: "signals" }), "sig-hotspot")?.id).toBe("sig-complexity")
     expect(nextFinding([], null)).toBeNull()
   })
 
   it("derives the stepping pool from the active source and category filters", () => {
     const all = activeFindings(reviews, "all")
-    expect(unifiedSteppingPool(signals, all).map((item) => item.id)).toEqual(["crit", "sig-complexity", "sig-nesting", "warn", "sig-hotspot"])
+    expect(unifiedSteppingPool(signals, all).map((item) => item.id)).toEqual(["security:crit", "sig-complexity", "sig-nesting", "security:warn", "sig-hotspot"])
     expect(unifiedSteppingPool(signals, all, { source: "signals" }).map((item) => item.id)).toEqual(["sig-complexity", "sig-nesting", "sig-hotspot"])
-    expect(unifiedSteppingPool(signals, all, { source: "ai" }).map((item) => item.id)).toEqual(["crit", "warn"])
+    expect(unifiedSteppingPool(signals, all, { source: "ai" }).map((item) => item.id)).toEqual(["security:crit", "security:warn"])
     expect(unifiedSteppingPool(signals, all, { source: "signals", category: "nesting" }).map((item) => item.id)).toEqual(["sig-nesting"])
     expect(unifiedSteppingPool(signals, all, { category: "complexity" }).map((item) => item.id)).toEqual(["sig-complexity"])
   })
@@ -170,15 +194,15 @@ describe("reviewState", () => {
   it("keeps only navigable anchors in the diff stepping pool", () => {
     const all = activeFindings(reviews, "all")
     const steps = unifiedSteppingPool(signals, all, { anchorPaths: new Set(["src/A.java"]) })
-    expect(steps.map((item) => item.id)).toEqual(["crit", "sig-complexity", "sig-hotspot"])
+    expect(steps.map((item) => item.id)).toEqual(["security:crit", "sig-complexity", "sig-hotspot"])
     expect(unifiedSteppingPool(signals, all, { anchorPaths: new Set<never>() })).toEqual([])
-    expect(unifiedSteppingPool(signals, all, { anchorPaths: new Set(["src/Z.java"]) }).map((item) => item.id)).toEqual(["warn"])
+    expect(unifiedSteppingPool(signals, all, { anchorPaths: new Set(["src/Z.java"]) }).map((item) => item.id)).toEqual(["security:warn"])
   })
 
   it("drops dismissed items from the stepping pool unless dismissed items are shown", () => {
     const all = activeFindings(reviews, "all")
-    const statuses = { "sig-nesting": "dismissed" as const, crit: "resolved" as const }
-    expect(unifiedSteppingPool(signals, all, { statuses }).map((item) => item.id)).toEqual(["crit", "sig-complexity", "warn", "sig-hotspot"])
-    expect(unifiedSteppingPool(signals, all, { statuses, showDismissed: true }).map((item) => item.id)).toEqual(["crit", "sig-complexity", "sig-nesting", "warn", "sig-hotspot"])
+    const statuses = { "sig-nesting": "dismissed" as const, "security:crit": "resolved" as const }
+    expect(unifiedSteppingPool(signals, all, { statuses }).map((item) => item.id)).toEqual(["security:crit", "sig-complexity", "security:warn", "sig-hotspot"])
+    expect(unifiedSteppingPool(signals, all, { statuses, showDismissed: true }).map((item) => item.id)).toEqual(["security:crit", "sig-complexity", "sig-nesting", "security:warn", "sig-hotspot"])
   })
 })

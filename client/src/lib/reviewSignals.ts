@@ -159,11 +159,11 @@ export function recommendedStartFile(
 ): DiffFileSummary | null {
   if (!files.length) return null
   const { substantive } = partitionNoiseFiles(files, signalsMap)
-  const candidates = substantive.length ? substantive : files
-  const riskiest = sortFilesByRisk(candidates, signalsMap)[0]
+  if (!substantive.length) return null
+  const riskiest = sortFilesByRisk(substantive, signalsMap)[0]
   const tier = signalsFor(riskiest, signalsMap)?.riskTier
   if (tier === "high" || tier === "medium") return riskiest
-  return [...candidates].sort((a, b) => {
+  return [...substantive].sort((a, b) => {
     const size = b.additions + b.deletions - (a.additions + a.deletions)
     if (size !== 0) return size
     return diffFilePath(a).localeCompare(diffFilePath(b))

@@ -253,13 +253,23 @@ fn applyThresholds(
         } else if (std.mem.eql(u8, key, "nesting_min")) {
             thresholds.nesting_min = try readU32(value, source, "review.thresholds.nesting_min", diagnostic);
         } else if (std.mem.eql(u8, key, "function_lines_max")) {
-            thresholds.function_lines_max = try readU32(value, source, "review.thresholds.function_lines_max", diagnostic);
+            thresholds.function_lines_max = try readU32(
+                value,
+                source,
+                "review.thresholds.function_lines_max",
+                diagnostic,
+            );
         } else if (std.mem.eql(u8, key, "hotspot_touches")) {
             thresholds.hotspot_touches = try readU32(value, source, "review.thresholds.hotspot_touches", diagnostic);
         } else if (std.mem.eql(u8, key, "co_change_min_confidence_pct")) {
             thresholds.co_change_min_confidence_pct = try readPercentage(value, source, diagnostic);
         } else if (std.mem.eql(u8, key, "co_change_min_commits")) {
-            thresholds.co_change_min_commits = try readU32(value, source, "review.thresholds.co_change_min_commits", diagnostic);
+            thresholds.co_change_min_commits = try readU32(
+                value,
+                source,
+                "review.thresholds.co_change_min_commits",
+                diagnostic,
+            );
         } else if (std.mem.eql(u8, key, "fan_in_high")) {
             thresholds.fan_in_high = try readU32(value, source, "review.thresholds.fan_in_high", diagnostic);
         } else {

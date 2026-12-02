@@ -129,6 +129,7 @@ const ReviewDocumentWire = struct {
 pub const ReviewError = error{
     InvalidJson,
     InvalidDocument,
+    DuplicateFindingId,
     OutOfMemory,
     DocumentTooLarge,
 };
@@ -158,7 +159,7 @@ pub fn parseAndValidate(allocator: std.mem.Allocator, bytes: []const u8) ReviewE
         .reviews = wire.reviews,
         .signals = wire.signals,
     };
-    try validate(&document);
+    try validate(arena.allocator(), &document);
     if (document.signals) |signals| {
         try signals_schema.validateUniqueIds(arena.allocator(), signals.items);
     }
@@ -167,14 +168,14 @@ pub fn parseAndValidate(allocator: std.mem.Allocator, bytes: []const u8) ReviewE
 }
 
 pub fn serializeAlloc(allocator: std.mem.Allocator, document: ReviewDocument) ReviewError![]u8 {
-    validateConst(&document) catch return error.InvalidDocument;
+    try validateConst(allocator, &document);
     if (document.signals) |signals| {
         try signals_schema.validateUniqueIds(allocator, signals.items);
     }
     return std.json.Stringify.valueAlloc(allocator, document, .{ .emit_null_optional_fields = true }) catch error.OutOfMemory;
 }
 
-fn validateConst(document: *const ReviewDocument) ReviewError!void {
+fn validateConst(allocator: std.mem.Allocator, document: *const ReviewDocument) ReviewError!void {
     if (document.schemaVersion != 1 and document.schemaVersion != 2) return error.InvalidDocument;
     try requireText(document.id);
     try requireText(document.title);
@@ -205,8 +206,12 @@ fn validateConst(document: *const ReviewDocument) ReviewError!void {
         try requireText(review.backend);
         try requireText(review.model);
         try requireCount(review.findings.len);
+        var finding_ids: std.StringHashMapUnmanaged(void) = .empty;
+        defer finding_ids.deinit(allocator);
         for (review.findings) |finding| {
             try requireText(finding.id);
+            const entry = try finding_ids.getOrPut(allocator, finding.id);
+            if (entry.found_existing) return error.DuplicateFindingId;
             try requireText(finding.title);
             try requireText(finding.reason);
             try requireCount(finding.relatedLocations.len);
@@ -226,8 +231,8 @@ fn validateConst(document: *const ReviewDocument) ReviewError!void {
     }
 }
 
-fn validate(document: *const ReviewDocument) ReviewError!void {
-    try validateConst(document);
+fn validate(allocator: std.mem.Allocator, document: *const ReviewDocument) ReviewError!void {
+    try validateConst(allocator, document);
 }
 
 fn requireText(value: []const u8) ReviewError!void {

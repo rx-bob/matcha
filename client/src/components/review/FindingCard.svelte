@@ -8,6 +8,7 @@
   import type { BackendCatalogEntry, createReviewApi } from "../../lib/reviewNav.ts";
   import type { FindingThread } from "../../lib/reviewThreads.ts";
   import type { ReviewFinding } from "../../lib/reviewTypes.ts";
+  import { findingKey } from "../../lib/reviewTypes.ts";
 
   export let finding: ReviewFinding;
   export let personaName = "";
@@ -52,7 +53,7 @@
   }
 </script>
 
-<article class="finding-card severity-{finding.severity} lifecycle-{state}" class:collapsed={currentThread?.collapsed} class:discussing={currentThread?.open} class:dimmed={state === "dismissed"} data-finding-id={finding.id}>
+<article class="finding-card severity-{finding.severity} lifecycle-{state}" class:collapsed={currentThread?.collapsed} class:discussing={currentThread?.open} class:dimmed={state === "dismissed"} data-finding-id={findingKey(finding)}>
   {#if currentThread?.collapsed}
     <div class="thread-summary collapsed-thread">
       <svelte:component this={StatusIcon} size={15} strokeWidth={1.75} />

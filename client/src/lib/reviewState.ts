@@ -1,4 +1,4 @@
-import { findingsForReviews, type DiffFileSummary, type PersonaReview, type ReviewAnchor, type ReviewFinding, type ReviewMode, type ReviewSignalCategory, type ReviewSeverity, type ReviewSignals } from "./reviewTypes"
+import { findingKey, findingsForReviews, type DiffFileSummary, type PersonaReview, type ReviewAnchor, type ReviewFinding, type ReviewMode, type ReviewSignalCategory, type ReviewSeverity, type ReviewSignals } from "./reviewTypes"
 import { countLifecycleStates, type FindingTriageStatus } from "./reviewTriage"
 
 export const severityRank = { critical: 0, warning: 1, suggestion: 2, nit: 3 } as const
@@ -113,7 +113,7 @@ export function unifiedReviewItems(signals: ReviewSignals | null | undefined, fi
   }
   for (const finding of findings) {
     items.push({
-      id: finding.id,
+      id: findingKey(finding),
       kind: "finding",
       severity: finding.severity,
       category: null,

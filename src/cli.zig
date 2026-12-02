@@ -62,16 +62,22 @@ pub fn run(init: std.process.Init) !void {
         null,
         init.environ_map,
         null,
-    ) catch |err| blk: {
-        try stderr.print("Internal error: {s}\n", .{@errorName(err)});
-        break :blk ExitCode.failure;
-    };
+    ) catch |err| try writeRunError(stderr, err);
     try stdout.flush();
     try stderr.flush();
 
     if (exit_code != .ok) {
         std.process.exit(@backingInt(exit_code));
     }
+}
+
+pub fn writeRunError(stderr: *std.Io.Writer, err: anyerror) !ExitCode {
+    if (err == error.DuplicateFindingId) {
+        try stderr.print("Invalid review document: duplicate finding id within a review\n", .{});
+        return .failure;
+    }
+    try stderr.print("Internal error: {s}\n", .{@errorName(err)});
+    return .failure;
 }
 
 pub fn runArgs(

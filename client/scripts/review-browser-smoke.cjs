@@ -324,6 +324,21 @@ emptySignalsReview.signals.summary = {
   escapeHatches: 0,
 };
 
+const duplicateFinding = (personaName, line) => ({
+  id: 'ai-1',
+  severity: 'warning',
+  title: `${personaName} duplicate finding`,
+  reason: `${personaName} reports the same finding id.`,
+  anchor: { file: 'src/OrderService.java', side: 'new', startLine: line, endLine: line },
+  relatedLocations: [],
+});
+const duplicateReview = structuredClone(smokeReview);
+duplicateReview.id = 'review-duplicate-ids-smoke';
+duplicateReview.reviews = [
+  { ...smokeReview.reviews[0], personaId: 'alpha', personaName: 'Alpha', findings: [duplicateFinding('Alpha', 40)] },
+  { ...smokeReview.reviews[0], personaId: 'beta', personaName: 'Beta', findings: [duplicateFinding('Beta', 40)] },
+];
+
 const longPath = 'client/src/components/review/deeply/nested/directory/structure/ExtremelyLongComponentNameForTesting.ts';
 const longPathReview = structuredClone(v2Review);
 longPathReview.id = 'review-long-path-smoke';
@@ -371,7 +386,9 @@ function makeServer(firstDiscussion) {
                 ? emptySignalsReview
                 : url.pathname === '/artifacts/long-path'
                   ? longPathReview
-                  : url.pathname === '/artifacts/clean'
+                  : url.pathname === '/artifacts/duplicate'
+                    ? duplicateReview
+                    : url.pathname === '/artifacts/clean'
                     ? cleanReview
                     : url.pathname === '/artifacts/mixed'
                       ? mixedReview
@@ -440,6 +457,8 @@ function makeServer(firstDiscussion) {
 async function checkLayout(page, artifacts) {
   await page.goto(`${artifacts}/large`);
   assert.equal(await page.locator('.review-error').count(), 0, `large artifact loads: ${await page.locator('body').textContent()}`);
+  assert.equal(await page.locator('.review-sidebar .risk-pill').count(), 0, 'v1 rail shows no risk pills');
+  assert.equal(await page.locator('.review-sidebar .sort-toggle').count(), 0, 'v1 rail shows no risk ordering chrome');
   const tree = page.locator('.tree-scroll');
   const diff = page.locator('.diff-column');
   const sidebar = page.locator('.review-sidebar');
@@ -655,6 +674,64 @@ async function pressKey(page, key) {
   await page.evaluate((value) => {
     document.body.dispatchEvent(new KeyboardEvent('keydown', { key: value, bubbles: true, cancelable: true }));
   }, key);
+}
+
+async function checkDuplicateIds(page, artifacts) {
+  const storageKey = `matcha-review-triage:v1:${duplicateReview.id}`;
+  const alphaId = 'alpha:ai-1';
+  const betaId = 'beta:ai-1';
+  const row = (id) => page.locator(`[data-unified-id="${id}"]`);
+  const pressed = (id, name) => row(id).getByRole('button', { name, exact: true }).getAttribute('aria-pressed');
+  const current = () => page.evaluate(() => document.querySelector('.item-row.current')?.dataset.unifiedId ?? null);
+
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto(`${artifacts}/duplicate`);
+  await page.evaluate((key) => localStorage.removeItem(key), storageKey);
+  await page.goto(`${artifacts}/duplicate#signals`);
+  await page.getByRole('heading', { name: 'Signals & Findings', exact: true }).waitFor();
+  assert.equal(await page.locator('.review-app').count(), 1, 'duplicate finding ids still render the app');
+  assert.equal(await page.locator('.item-row').count(), 2, 'both duplicate finding rows render');
+  assert.equal(await row(alphaId).count(), 1, 'the persona prefix keys the first duplicate');
+  assert.equal(await row(betaId).count(), 1, 'the persona prefix keys the second duplicate');
+
+  await row(alphaId).getByRole('button', { name: 'Flag', exact: true }).click();
+  assert.equal(await pressed(alphaId, 'Flag'), 'true', 'flagging one duplicate marks only that row');
+  assert.equal(await pressed(betaId, 'Flag'), 'false', 'the other duplicate stays untouched');
+  await row(betaId).getByRole('button', { name: 'Resolve', exact: true }).click();
+  const stored = JSON.parse(await page.evaluate((key) => localStorage.getItem(key), storageKey));
+  assert.equal(stored.findingStatus[alphaId], 'flagged');
+  assert.equal(stored.findingStatus[betaId], 'resolved');
+
+  await page.reload();
+  await page.getByRole('heading', { name: 'Signals & Findings', exact: true }).waitFor();
+  assert.equal(await pressed(alphaId, 'Flag'), 'true', 'triage persists per persona key');
+  await page.locator('.lifecycle-bucket.resolved summary').click();
+  assert.equal(await pressed(betaId, 'Resolve'), 'true', 'the second persona keeps its own status');
+
+  const stepped = [];
+  for (let press = 0; press < 2; press += 1) {
+    const previous = stepped.at(-1) ?? null;
+    await pressKey(page, 'j');
+    await page.waitForFunction((before) => {
+      const value = document.querySelector('.item-row.current')?.dataset.unifiedId;
+      return Boolean(value) && value !== before;
+    }, previous);
+    stepped.push(await current());
+  }
+  assert.deepEqual([...stepped].sort(), [alphaId, betaId].sort(), 'J steps through both duplicate findings');
+  await pressKey(page, 'k');
+  await page.waitForFunction((before) => {
+    const value = document.querySelector('.item-row.current')?.dataset.unifiedId;
+    return Boolean(value) && value !== before;
+  }, stepped[1]);
+
+  await page.goto(`${artifacts}/duplicate#diff/src%2FOrderService.java`);
+  await page.getByRole('button', { name: /All/ }).click();
+  await page.waitForFunction(() => document.querySelectorAll('.finding-card[data-finding-id]').length === 2);
+  const anchors = await page
+    .locator('.finding-card[data-finding-id]')
+    .evaluateAll((cards) => cards.map((card) => card.getAttribute('data-finding-id')));
+  assert.deepEqual([...anchors].sort(), [alphaId, betaId].sort(), 'diff cards carry distinct composite anchors');
 }
 
 async function checkSignals(page, artifacts) {
@@ -1030,7 +1107,7 @@ async function checkSignals(page, artifacts) {
   assert.equal(await page.locator('.leaf-badge.persona').count(), 3, 'v1 AI findings render as triage rows');
   assert.equal(await page.locator('[data-unified-id]').count(), 3);
   assert.match(await page.locator('.signals-view .lede').innerText(), /AI findings are triaged here/);
-  await page.locator('[data-unified-id="sec-1"]').getByRole('button', { name: 'Flag', exact: true }).click();
+  await page.locator('[data-unified-id="security:sec-1"]').getByRole('button', { name: 'Flag', exact: true }).click();
   assert.deepEqual(await legendText(), ['Resolved 0', 'In Progress 1', 'Not Started 2', 'Dismissed 0'], 'v1 AI findings triage');
 
   await page.goto(`${artifacts}/clean-cochange#signals`);
@@ -1683,13 +1760,14 @@ async function checkOffline(page) {
     await checkLayout(page, artifacts);
     await checkV2(page, artifacts);
     await checkSignals(page, artifacts);
+    await checkDuplicateIds(page, artifacts);
     await checkFiles(page, artifacts);
     const apiRequestCount = apiRequests.length;
     await checkOffline(page);
     assert.equal(apiRequests.length, apiRequestCount, 'file artifact makes no live review calls');
     assert.deepEqual(errors, []);
     assert.deepEqual(consoleErrors, []);
-    console.log('PASS review browser smoke: wide 2-column diff, 2-line risk switcher, noise fold, inline metric bars with hunk clamping, signal cards, full-width signals triage workbench with source and category filters, all-dismissed recovery and diff show-dismissed, filtered and collapsed-bucket J/K stepping, button-focus keys, missing-file jump notices, v1 AI triage, co-change all-clear suppression, full-width files risk and complexity matrix with live tier chips, shared viewed state, noise fold and tree nesting, measured row-jump landings for mid-list and lazy-mounted noise cards with Back restoration, patchless row notices, empty-signals tree fallback, long-path tree and table wrap, v1 tree defaults, 768/390 overflow budgets, canonical hash fallback, triage persistence, responsive Uji layout, lazy diffs, triage lifecycle, agent discussion, LSP navigation and source drawer');
+    console.log('PASS review browser smoke: wide 2-column diff, 2-line risk switcher, noise fold, inline metric bars with hunk clamping, signal cards, full-width signals triage workbench with source and category filters, duplicate AI finding keys with independent triage and stepping, all-dismissed recovery and diff show-dismissed, filtered and collapsed-bucket J/K stepping, button-focus keys, missing-file jump notices, v1 AI triage, co-change all-clear suppression, full-width files risk and complexity matrix with live tier chips, shared viewed state, noise fold and tree nesting, measured row-jump landings for mid-list and lazy-mounted noise cards with Back restoration, patchless row notices, empty-signals tree fallback, long-path tree and table wrap, v1 tree defaults and suppressed rail risk chrome, 768/390 overflow budgets, canonical hash fallback, triage persistence, responsive Uji layout, lazy diffs, triage lifecycle, agent discussion, LSP navigation and source drawer');
   } finally {
     finishDiscussion();
     await browser.close();

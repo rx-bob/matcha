@@ -676,6 +676,43 @@ test "ts metrics parses changed new lines from a patch" {
     try std.testing.expectEqual(@as(u32, 5), changed[2].lines[0]);
 }
 
+test "ts metrics decodes unicode patch paths so unchanged functions keep deltas" {
+    const allocator = std.testing.allocator;
+    const path = "src/ünïcode-文件.ts";
+    const patch =
+        "diff --git \"a/src/\\303\\274n\\303\\257code-\\346\\226\\207\\344\\273\\266.ts\"" ++
+        " \"b/src/\\303\\274n\\303\\257code-\\346\\226\\207\\344\\273\\266.ts\"\n" ++
+        "--- \"a/src/\\303\\274n\\303\\257code-\\346\\226\\207\\344\\273\\266.ts\"\n" ++
+        "+++ \"b/src/\\303\\274n\\303\\257code-\\346\\226\\207\\344\\273\\266.ts\"\n" ++
+        "@@ -2,2 +2,2 @@\n" ++
+        " const keep = 1;\n" ++
+        "-const value = 2;\n" ++
+        "+const value = 3;\n";
+    const changed = try ts_metrics.parseChangedLinesAlloc(allocator, patch);
+    defer ts_metrics.freeChangedLines(allocator, changed);
+    try std.testing.expectEqual(@as(usize, 1), changed.len);
+    try std.testing.expectEqualStrings(path, changed[0].path);
+    try std.testing.expectEqualSlices(u32, &.{3}, changed[0].lines);
+
+    const before_source = "export function keep(a: number) {\n  const value = 2;\n  return value;\n}\n";
+    const after_source = "export function keep(a: number) {\n  const value = 3;\n  return value;\n}\n";
+    const before = try ts_metrics.extractFunctionsAlloc(allocator, .typescript, before_source);
+    defer ts_metrics.freeFunctions(allocator, before);
+    const after = try ts_metrics.extractFunctionsAlloc(allocator, .typescript, after_source);
+    defer ts_metrics.freeFunctions(allocator, after);
+
+    const with_lines = try ts_metrics.diffFunctionsAlloc(allocator, before, after, changed[0].lines);
+    defer ts_metrics.freeDeltas(allocator, with_lines);
+    try std.testing.expectEqual(@as(usize, 1), with_lines.len);
+    try std.testing.expectEqualStrings("keep", with_lines[0].name);
+    try std.testing.expectEqual(@as(u32, 1), with_lines[0].cyclomaticBefore);
+    try std.testing.expectEqual(@as(u32, 1), with_lines[0].cyclomaticAfter);
+
+    const without_lines = try ts_metrics.diffFunctionsAlloc(allocator, before, after, &.{});
+    defer ts_metrics.freeDeltas(allocator, without_lines);
+    try std.testing.expectEqual(@as(usize, 0), without_lines.len);
+}
+
 const patch_fixture =
     \\diff --git a/src/a.ts b/src/a.ts
     \\index 1111111..2222222 100644

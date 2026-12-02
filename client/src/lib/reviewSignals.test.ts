@@ -194,6 +194,17 @@ describe("reviewSignals", () => {
     expect(recommendedStartFile([], map)).toBeNull()
   })
 
+  it("recommends nothing when every changed file is noise", () => {
+    const map = fileSignalsMap(signals([
+      fileSignals("dist/bundle.js", { riskTier: "noise", riskScore: 0 }),
+      fileSignals("pkg/package-lock.json", { riskTier: "noise", riskScore: 0 }),
+    ]))
+    expect(recommendedStartFile([
+      summary("dist/bundle.js", 900, 900),
+      summary("pkg/package-lock.json", 400, 120),
+    ], map)).toBeNull()
+  })
+
   it("orders structural spikes by complexity, nesting, line growth, then path and line", () => {
     const risky = signals([
       fileSignals("src/b.ts", {

@@ -81,6 +81,25 @@ test "review parser rejects unsupported version and empty identifiers" {
     try std.testing.expectError(error.InvalidDocument, subject.parseAndValidate(allocator, empty_id));
 }
 
+test "review parser rejects duplicate finding ids inside one review" {
+    const allocator = std.testing.allocator;
+    const input =
+        \\{"schemaVersion":1,"id":"x","title":"x","project":"x","generatedAt":"x","source":{"kind":"commit_range","repoRoot":"/r","checkoutRoot":"/r","baseRef":"b","baseSha":"a","headRef":"h","headSha":"z","prUrl":null,"prNumber":null,"commits":[]},"diff":{"rawPatch":"","files":[]},"reviews":[{"personaId":"p","personaName":"P","description":"d","backend":"b","model":"m","status":"ok","errorMessage":null,"durationMs":0,"summary":"","findings":[{"id":"ai-1","severity":"warning","title":"t","reason":"r","anchor":null,"suggestedFix":null,"relatedLocations":[]},{"id":"ai-1","severity":"warning","title":"t2","reason":"r2","anchor":null,"suggestedFix":null,"relatedLocations":[]}]}]}
+    ;
+    try std.testing.expectError(error.DuplicateFindingId, subject.parseAndValidate(allocator, input));
+}
+
+test "review parser accepts the same finding id from separate personas" {
+    const allocator = std.testing.allocator;
+    const input =
+        \\{"schemaVersion":1,"id":"x","title":"x","project":"x","generatedAt":"x","source":{"kind":"commit_range","repoRoot":"/r","checkoutRoot":"/r","baseRef":"b","baseSha":"a","headRef":"h","headSha":"z","prUrl":null,"prNumber":null,"commits":[]},"diff":{"rawPatch":"","files":[]},"reviews":[{"personaId":"p","personaName":"P","description":"d","backend":"b","model":"m","status":"ok","errorMessage":null,"durationMs":0,"summary":"","findings":[{"id":"ai-1","severity":"warning","title":"t","reason":"r","anchor":null,"suggestedFix":null,"relatedLocations":[]}]},{"personaId":"q","personaName":"Q","description":"d","backend":"b","model":"m","status":"ok","errorMessage":null,"durationMs":0,"summary":"","findings":[{"id":"ai-1","severity":"warning","title":"t","reason":"r","anchor":null,"suggestedFix":null,"relatedLocations":[]}]}]}
+    ;
+    var document = try subject.parseAndValidate(allocator, input);
+    defer document.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 2), document.reviews.len);
+    try std.testing.expectEqualStrings("ai-1", document.reviews[1].findings[0].id);
+}
+
 test "review parser rejects unrecognized internal arena field" {
     const allocator = std.testing.allocator;
     const sample = @embedFile("../../examples/sample_review.json");

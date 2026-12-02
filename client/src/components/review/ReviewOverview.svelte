@@ -148,7 +148,11 @@
           <ArrowRight size={15} strokeWidth={1.75} aria-hidden="true" />
         </button>
       {:else}
-        <p class="quiet-state">No changed files to review.</p>
+        <p class="quiet-state">
+          {data.diff.files.length
+            ? "No substantive files: every change here is noise."
+            : "No changed files to review."}
+        </p>
       {/if}
     </section>
   </div>

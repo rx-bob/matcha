@@ -1,6 +1,7 @@
 const std = @import("std");
 const review_git = @import("../review_git.zig");
 const review_schema = @import("../review_schema.zig");
+const diff_heuristics = @import("diff_heuristics.zig");
 const scorer = @import("scorer.zig");
 const ts_runtime = @import("ts_runtime.zig");
 
@@ -1053,7 +1054,8 @@ pub fn parseChangedLinesAlloc(
     errdefer freeChangedLineSlices(allocator, files.items);
     var lines: std.ArrayList(u32) = .empty;
     errdefer lines.deinit(allocator);
-    var path: []const u8 = "";
+    var path: ?[]u8 = null;
+    errdefer if (path) |owned| allocator.free(owned);
     var hunk_new_line: u32 = 0;
     var hunk_start: u32 = 0;
     var hunk_added: u32 = 0;
@@ -1063,15 +1065,18 @@ pub fn parseChangedLinesAlloc(
         if (std.mem.startsWith(u8, line, "diff --git ")) {
             try flushHunk(allocator, &lines, in_hunk, hunk_added, hunk_start);
             in_hunk = false;
-            try flushChangedFile(allocator, &files, &lines, path);
-            path = "";
+            try flushChangedFile(allocator, &files, &lines, &path);
             continue;
         }
         if (std.mem.startsWith(u8, line, "+++ ")) {
             try flushHunk(allocator, &lines, in_hunk, hunk_added, hunk_start);
             in_hunk = false;
-            path = patchFilePath(line[4..]);
-            if (path.len == 0) lines.clearRetainingCapacity();
+            if (path) |owned| {
+                allocator.free(owned);
+                path = null;
+            }
+            path = try patchFilePathAlloc(allocator, line[4..]);
+            if (path.?.len == 0) lines.clearRetainingCapacity();
             continue;
         }
         if (std.mem.startsWith(u8, line, "@@ ")) {
@@ -1094,7 +1099,7 @@ pub fn parseChangedLinesAlloc(
         }
         switch (line[0]) {
             '+' => {
-                if (path.len > 0 and lines.items.len < max_changed_lines) {
+                if (path != null and path.?.len > 0 and lines.items.len < max_changed_lines) {
                     try lines.append(allocator, hunk_new_line);
                 }
                 hunk_new_line +|= 1;
@@ -1109,7 +1114,8 @@ pub fn parseChangedLinesAlloc(
         }
     }
     try flushHunk(allocator, &lines, in_hunk, hunk_added, hunk_start);
-    try flushChangedFile(allocator, &files, &lines, path);
+    try flushChangedFile(allocator, &files, &lines, &path);
+    std.debug.assert(path == null);
     std.debug.assert(lines.items.len == 0);
     std.debug.assert(files.items.len <= max_changed_files);
     return files.toOwnedSlice(allocator);
@@ -1135,18 +1141,26 @@ fn flushChangedFile(
     allocator: std.mem.Allocator,
     files: *std.ArrayList(FileChangedLines),
     lines: *std.ArrayList(u32),
-    path: []const u8,
+    path: *?[]u8,
 ) !void {
     std.debug.assert(files.items.len <= max_changed_files);
-    std.debug.assert(path.len <= max_file_bytes);
-    if (path.len == 0) {
+    const owned_path = path.* orelse {
+        lines.clearRetainingCapacity();
+        return;
+    };
+    path.* = null;
+    if (owned_path.len == 0) {
+        allocator.free(owned_path);
         lines.clearRetainingCapacity();
         return;
     }
+    std.debug.assert(owned_path.len <= max_file_bytes);
     if (files.items.len >= max_changed_files) {
+        allocator.free(owned_path);
         lines.clearRetainingCapacity();
         return;
     }
+    errdefer allocator.free(owned_path);
     std.mem.sort(u32, lines.items, {}, std.sort.asc(u32));
     var write: usize = 0;
     for (lines.items, 0..) |value, index| {
@@ -1158,18 +1172,16 @@ fn flushChangedFile(
     const owned = try lines.toOwnedSlice(allocator);
     lines.* = .empty;
     errdefer allocator.free(owned);
-    try files.append(allocator, .{ .path = path, .lines = owned });
+    try files.append(allocator, .{ .path = owned_path, .lines = owned });
 }
 
-fn patchFilePath(raw: []const u8) []const u8 {
+fn patchFilePathAlloc(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
     std.debug.assert(std.mem.indexOfScalar(u8, raw, '\n') == null);
-    var text = std.mem.trim(u8, raw, " \t\r\n");
-    if (std.mem.startsWith(u8, text, "\"")) {
-        text = std.mem.trim(u8, text, "\"");
-    }
-    if (std.mem.eql(u8, text, "/dev/null")) return "";
-    if (std.mem.startsWith(u8, text, "b/")) return text[2..];
-    return text;
+    const text = std.mem.trim(u8, raw, " \t\r\n");
+    const scratch = try allocator.alloc(u8, text.len);
+    defer allocator.free(scratch);
+    const decoded = diff_heuristics.decodePatchPath(text, scratch);
+    return allocator.dupe(u8, decoded);
 }
 
 fn parseHunkHeader(line: []const u8) ?struct { new_start: u32 } {
@@ -1203,6 +1215,8 @@ pub fn freeChangedLines(allocator: std.mem.Allocator, files: []const FileChanged
 fn freeChangedLineSlices(allocator: std.mem.Allocator, files: []const FileChangedLines) void {
     std.debug.assert(files.len <= max_changed_files);
     for (files) |file| {
+        std.debug.assert(file.path.len > 0);
+        allocator.free(file.path);
         if (file.lines.len > 0) allocator.free(file.lines);
     }
 }

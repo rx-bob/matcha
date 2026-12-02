@@ -553,7 +553,7 @@ fn trimCarriageReturn(line: []const u8) []const u8 {
     return line[0 .. line.len - 1];
 }
 
-fn decodePatchPath(value: []const u8, buffer: []u8) []const u8 {
+pub fn decodePatchPath(value: []const u8, buffer: []u8) []const u8 {
     if (value.len == 0) return "";
     if (std.mem.eql(u8, value, "/dev/null")) return "";
     if (value[0] != '"') return stripPatchPrefix(value);

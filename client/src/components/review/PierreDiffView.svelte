@@ -21,6 +21,7 @@
     ReviewFileDiff,
     SignalItem,
   } from "../../lib/reviewTypes.ts";
+  import { findingKey } from "../../lib/reviewTypes.ts";
   import {
     functionMetricBars,
     riskTierBadge,
@@ -109,7 +110,7 @@
   $: visibleFindings = (
     showDismissed
       ? activeFindings
-      : activeFindings.filter((finding) => statuses[finding.id] !== "dismissed")
+      : activeFindings.filter((finding) => statuses[findingKey(finding)] !== "dismissed")
   );
   $: visibleSignals = (
     showDismissed
@@ -261,8 +262,8 @@
         personaName,
         api,
         annotationState: derived(annotationState, ({ statuses, threads, catalog, allMode }) => ({
-          status: statuses[finding.id],
-          thread: threads[finding.id],
+          status: statuses[findingKey(finding)],
+          thread: threads[findingKey(finding)],
           catalog,
           allMode,
         })),
@@ -273,7 +274,7 @@
         onExpand: () => onExpand(finding),
         onThreadChange: (patch: Partial<FindingThread>) => onThreadChange(finding, patch),
         onStatusChange: (status: FindingTriageStatus | null) =>
-          onStatusChange(finding.id, status),
+          onStatusChange(findingKey(finding), status),
       },
     });
     annotationComponents.set(container, component);
@@ -551,13 +552,13 @@
         />
       </div>
     {/each}
-    {#each fileFindings as finding (finding.id)}
+    {#each fileFindings as finding (findingKey(finding))}
       <FindingCard
         {finding}
         personaName={finding.personaName ?? ""}
         {allMode}
-        status={statuses[finding.id]}
-        thread={threads[finding.id]}
+        status={statuses[findingKey(finding)]}
+        thread={threads[findingKey(finding)]}
         {catalog}
         {api}
         onDiscuss={() => onDiscuss(finding)}
@@ -565,7 +566,7 @@
         onExpand={() => onExpand(finding)}
         onThreadChange={(patch) => onThreadChange(finding, patch)}
         {onOpenLocation}
-        onStatusChange={(status) => onStatusChange(finding.id, status)}
+        onStatusChange={(status) => onStatusChange(findingKey(finding), status)}
       />
     {/each}
   {/if}

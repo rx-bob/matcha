@@ -362,6 +362,15 @@ function uniqueSignalIds(items: SignalItem[]): boolean {
   return true
 }
 
+function duplicateFindingId(review: PersonaReview): string | null {
+  const seen = new Set<string>()
+  for (const finding of review.findings) {
+    if (seen.has(finding.id)) return finding.id
+    seen.add(finding.id)
+  }
+  return null
+}
+
 function validSignals(value: unknown): value is ReviewSignals {
   if (!record(value) || !onlyKeys(value, reviewSignalsKeys) || !validSignalsSummary(value.summary) ||
       !listOf(value.files, maxSignalRecords, validFileSignals) ||
@@ -391,6 +400,12 @@ export function parseReviewData(raw: unknown): ReviewDocument {
     Array.isArray(review.findings) && review.findings.every(validFinding))
   const validSignalPayload = absentOr(value.signals, validSignals)
   if (!validFiles || !validReviews || !validSignalPayload) throw new Error("Invalid review document")
+  for (const review of value.reviews as PersonaReview[]) {
+    const duplicate = duplicateFindingId(review)
+    if (duplicate) {
+      throw new Error(`Invalid review document: duplicate finding id "${duplicate}" in review "${review.personaId}"`)
+    }
+  }
   return value as unknown as ReviewDocument
 }
 
@@ -400,6 +415,10 @@ export function loadReviewData(): ReviewDocument {
   if (embedded?.trim()) return parseReviewData(embedded)
   if (globalValue) return parseReviewData(globalValue)
   throw new Error("Review data is missing")
+}
+
+export function findingKey(finding: Pick<ReviewFinding, "id" | "personaId">): string {
+  return `${finding.personaId ?? ""}:${finding.id}`
 }
 
 export function findingsForReviews(reviews: PersonaReview[], mode: ReviewMode): ReviewFinding[] {
