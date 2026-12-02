@@ -1,5 +1,49 @@
 const std = @import("std");
 
+const tree_sitter_include_dirs = [_][]const u8{
+    "vendor/tree-sitter/grammars/typescript/src",
+    "vendor/tree-sitter/grammars/tsx/src",
+    "vendor/tree-sitter/grammars/javascript/src",
+    "vendor/tree-sitter/grammars/java/src",
+    "vendor/tree-sitter/grammars/ruby/src",
+    "vendor/tree-sitter/grammars/zig/src",
+    "vendor/tree-sitter/grammars/goose/src",
+    "vendor/tree-sitter/runtime/lib/src",
+    "vendor/tree-sitter/runtime/lib/include",
+};
+
+const tree_sitter_source_files = [_][]const u8{
+    "vendor/tree-sitter/runtime/lib/src/lib.c",
+    "vendor/tree-sitter/grammars/typescript/src/parser.c",
+    "vendor/tree-sitter/grammars/typescript/src/scanner.c",
+    "vendor/tree-sitter/grammars/tsx/src/parser.c",
+    "vendor/tree-sitter/grammars/tsx/src/scanner.c",
+    "vendor/tree-sitter/grammars/javascript/src/parser.c",
+    "vendor/tree-sitter/grammars/javascript/src/scanner.c",
+    "vendor/tree-sitter/grammars/java/src/parser.c",
+    "vendor/tree-sitter/grammars/ruby/src/parser.c",
+    "vendor/tree-sitter/grammars/ruby/src/scanner.c",
+    "vendor/tree-sitter/grammars/zig/src/parser.c",
+    "vendor/tree-sitter/grammars/goose/src/parser.c",
+    "vendor/tree-sitter/grammars/goose/src/scanner.c",
+};
+
+const tree_sitter_c_flags = [_][]const u8{
+    "-std=c11",
+    "-D_POSIX_C_SOURCE=200112L",
+    "-D_DEFAULT_SOURCE",
+};
+
+fn attachTreeSitter(b: *std.Build, mod: *std.Build.Module) void {
+    for (tree_sitter_include_dirs) |dir| {
+        mod.addIncludePath(b.path(dir));
+    }
+    mod.addCSourceFiles(.{
+        .files = &tree_sitter_source_files,
+        .flags = &tree_sitter_c_flags,
+    });
+}
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -10,6 +54,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
+    attachTreeSitter(b, matcha_module);
     const exe = b.addExecutable(.{
         .name = "matcha",
         .root_module = b.createModule(.{
@@ -29,6 +74,7 @@ pub fn build(b: *std.Build) void {
         .optimize = .ReleaseSafe,
         .link_libc = true,
     });
+    attachTreeSitter(b, release_module);
 
     const release_exe = b.addExecutable(.{
         .name = "matcha",
@@ -54,13 +100,15 @@ pub fn build(b: *std.Build) void {
     run_cmd.addPassthruArgs();
     run_step.dependOn(&run_cmd.step);
 
+    const cli_loop_test_module = b.createModule(.{
+        .root_source_file = b.path("test_cli_root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    attachTreeSitter(b, cli_loop_test_module);
     const cli_loop_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("test_cli_root.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        }),
+        .root_module = cli_loop_test_module,
         .filters = &.{
             "usage includes embedded plan and map format instructions",
             "plan read fixture output is stable and stdout-only",
@@ -126,13 +174,15 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_serve_http_tests.step);
     test_step.dependOn(&run_workflow_tests.step);
 
+    const grouped_test_module = b.createModule(.{
+        .root_source_file = b.path("test_root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    attachTreeSitter(b, grouped_test_module);
     const grouped_module_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("test_root.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        }),
+        .root_module = grouped_test_module,
     });
     const run_grouped_module_tests = b.addRunArtifact(grouped_module_tests);
     test_step.dependOn(&run_grouped_module_tests.step);

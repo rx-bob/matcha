@@ -188,6 +188,7 @@ fn runReview(
         .git_program = services.git_program,
         .head_nav = head_nav,
         .base_nav = base_nav,
+        .ast = .{ .git_program = services.git_program },
     });
 
     var no_reviews: [0]schema.PersonaReview = .{};
