@@ -58,6 +58,11 @@ pub const SymbolFanIn = struct {
     signatureOrDefChanged: bool,
 };
 
+pub const FanInSymbol = struct {
+    symbol: SymbolFanIn,
+    side: review_schema.AnchorSide = .new,
+};
+
 pub const FileSignals = struct {
     path: []const u8,
     riskTier: RiskTier,

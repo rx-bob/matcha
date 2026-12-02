@@ -8,9 +8,18 @@ pub const max_patch_bytes: usize = review_schema.max_raw_patch_bytes;
 pub const max_path_bytes: usize = 1024;
 pub const marker_probe_lines: u32 = 20;
 pub const max_entries_per_file: usize = 256;
+pub const max_hunk_ranges: usize = review_schema.max_records;
 pub const truncated_kind: []const u8 = "truncated";
 pub const deleted_test_kind: []const u8 = "test-file-deleted";
 pub const deleted_test_reason: []const u8 = "test file deleted";
+
+pub const HunkRange = struct {
+    path: []const u8,
+    oldStart: u32,
+    oldCount: u32,
+    newStart: u32,
+    newCount: u32,
+};
 
 pub const FileAnalysis = struct {
     path: []const u8,
@@ -35,7 +44,43 @@ pub const HeuristicsResult = struct {
     }
 };
 
+pub const PatchAnalysis = struct {
+    files: []const FileAnalysis = &.{},
+    hunk_ranges: []const HunkRange = &.{},
+
+    pub fn deinit(self: *PatchAnalysis, allocator: std.mem.Allocator) void {
+        for (self.files) |file| {
+            std.debug.assert(file.path.len > 0);
+            if (file.escapeHatches.len > 0) allocator.free(file.escapeHatches);
+            if (file.weakenedTests.len > 0) allocator.free(file.weakenedTests);
+        }
+        if (self.files.len > 0) allocator.free(self.files);
+        if (self.hunk_ranges.len > 0) allocator.free(self.hunk_ranges);
+        self.files = &.{};
+        self.hunk_ranges = &.{};
+    }
+};
+
 pub fn analyze(allocator: std.mem.Allocator, document: review_git.DiffDocument) !HeuristicsResult {
+    var analysis = try analyzePatch(allocator, document);
+    const files = analysis.files;
+    analysis.files = &.{};
+    analysis.deinit(allocator);
+    return .{ .files = files };
+}
+
+pub fn hunkRangesAlloc(
+    allocator: std.mem.Allocator,
+    document: review_git.DiffDocument,
+) std.mem.Allocator.Error![]const HunkRange {
+    var analysis = try analyzePatch(allocator, document);
+    const hunk_ranges = analysis.hunk_ranges;
+    analysis.hunk_ranges = &.{};
+    analysis.deinit(allocator);
+    return hunk_ranges;
+}
+
+pub fn analyzePatch(allocator: std.mem.Allocator, document: review_git.DiffDocument) !PatchAnalysis {
     std.debug.assert(document.files.len <= std.math.maxInt(u32));
     if (document.files.len == 0) return .{};
 
@@ -52,12 +97,22 @@ pub fn analyze(allocator: std.mem.Allocator, document: review_git.DiffDocument) 
         .allocator = allocator,
         .patch = boundedPatch(document.rawPatch),
         .path_index = &path_index,
+        .files = document.files,
         .scans = scans,
     };
     defer scan.deinit();
     try scan.run();
 
-    return .{ .files = try finalize(allocator, document, &path_index, scans) };
+    const files = try finalize(allocator, document, &path_index, scans);
+    errdefer {
+        for (files) |file| {
+            if (file.escapeHatches.len > 0) allocator.free(file.escapeHatches);
+            if (file.weakenedTests.len > 0) allocator.free(file.weakenedTests);
+        }
+        allocator.free(files);
+    }
+    const hunk_ranges = try scan.hunk_ranges.toOwnedSlice(allocator);
+    return .{ .files = files, .hunk_ranges = hunk_ranges };
 }
 
 fn boundedPatch(patch: []const u8) []const u8 {
@@ -171,7 +226,9 @@ const FileScan = struct {
 
 const HunkHeader = struct {
     old_start: u32,
+    old_count: u32,
     new_start: u32,
+    new_count: u32,
 };
 
 const Range = struct {
@@ -198,16 +255,19 @@ const Scan = struct {
     allocator: std.mem.Allocator,
     patch: []const u8,
     path_index: *const std.StringHashMapUnmanaged(u32),
+    files: []const review_git.DiffFileSummary,
     scans: []FileScan,
     old_path_buffer: [max_path_bytes]u8 = undefined,
     new_path_buffer: [max_path_bytes]u8 = undefined,
     removed: std.ArrayList([]const u8) = .empty,
     added: std.ArrayList([]const u8) = .empty,
+    hunk_ranges: std.ArrayList(HunkRange) = .empty,
     state: BlockState = .{},
 
     fn deinit(self: *Scan) void {
         self.removed.deinit(self.allocator);
         self.added.deinit(self.allocator);
+        self.hunk_ranges.deinit(self.allocator);
         self.* = undefined;
     }
 
@@ -227,7 +287,7 @@ const Scan = struct {
             if (!self.state.in_block) continue;
             if (std.mem.startsWith(u8, line, "@@ ")) {
                 try self.finishHunk();
-                self.beginHunk(line);
+                try self.beginHunk(line);
                 continue;
             }
             if (self.state.in_hunk) {
@@ -264,7 +324,7 @@ const Scan = struct {
         }
     }
 
-    fn beginHunk(self: *Scan, line: []const u8) void {
+    fn beginHunk(self: *Scan, line: []const u8) !void {
         std.debug.assert(self.state.in_block);
         const header = parseHunkHeader(line) orelse {
             self.state.in_hunk = false;
@@ -279,6 +339,23 @@ const Scan = struct {
         self.state.removed_assertions = 0;
         self.state.added_assertions = 0;
         self.state.stripped_overflow = false;
+        try self.appendHunkRange(header);
+    }
+
+    fn appendHunkRange(self: *Scan, header: HunkHeader) !void {
+        std.debug.assert(self.state.in_hunk);
+        if (self.hunk_ranges.items.len >= max_hunk_ranges) return;
+        const position = self.state.file_index orelse return;
+        std.debug.assert(position < self.files.len);
+        const path = diffPath(self.files[position]);
+        std.debug.assert(path.len > 0);
+        try self.hunk_ranges.append(self.allocator, .{
+            .path = path,
+            .oldStart = header.old_start,
+            .oldCount = header.old_count,
+            .newStart = header.new_start,
+            .newCount = header.new_count,
+        });
     }
 
     fn hunkLine(self: *Scan, line: []const u8) !void {
@@ -545,7 +622,12 @@ fn parseHunkHeader(line: []const u8) ?HunkHeader {
     const new = parseRange(line, &index) orelse return null;
     if (index >= line.len or line[index] != ' ') return null;
     if (!std.mem.startsWith(u8, line[index..], " @@")) return null;
-    return .{ .old_start = old.start, .new_start = new.start };
+    return .{
+        .old_start = old.start,
+        .old_count = old.count,
+        .new_start = new.start,
+        .new_count = new.count,
+    };
 }
 
 const max_hunk_header_bytes: usize = 512;

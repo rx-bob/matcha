@@ -23,6 +23,7 @@ pub const review_signals_scorer = @import("review/signals/scorer.zig");
 pub const review_signals_diff_heuristics = @import("review/signals/diff_heuristics.zig");
 pub const review_signals_git_history = @import("review/signals/git_history.zig");
 pub const review_signals_pipeline = @import("review/signals/pipeline.zig");
+pub const review_signals_scip_fanin = @import("review/signals/scip_fanin.zig");
 pub const review_personas = @import("review/review_personas.zig");
 pub const review_git = @import("review/review_git.zig");
 pub const review_runner = @import("review/review_runner.zig");

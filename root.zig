@@ -35,6 +35,7 @@ pub const review_schema = root.review_schema;
 pub const review_signals_schema = root.review_signals_schema;
 pub const review_signals_scorer = root.review_signals_scorer;
 pub const review_signals_pipeline = root.review_signals_pipeline;
+pub const review_signals_scip_fanin = root.review_signals_scip_fanin;
 pub const review_options = root.review_options;
 pub const review_personas = root.review_personas;
 pub const review_git = root.review_git;

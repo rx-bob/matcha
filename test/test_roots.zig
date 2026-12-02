@@ -31,6 +31,7 @@ test {
     _ = @import("review/signals/diff_heuristics_test.zig");
     _ = @import("review/signals/git_history_test.zig");
     _ = @import("review/signals/pipeline_test.zig");
+    _ = @import("review/signals/scip_fanin_test.zig");
     _ = @import("review/review_personas_test.zig");
     _ = @import("review/review_git_test.zig");
     _ = @import("review/review_discuss_test.zig");

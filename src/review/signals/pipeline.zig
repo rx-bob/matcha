@@ -6,6 +6,7 @@ const diff_heuristics = @import("diff_heuristics.zig");
 const git_history = @import("git_history.zig");
 const signals_config = @import("config.zig");
 const signals_schema = @import("schema.zig");
+const scip_fanin = @import("scip_fanin.zig");
 const scorer = @import("scorer.zig");
 
 pub const ChurnEntry = git_history.ChurnEntry;
@@ -64,12 +65,23 @@ pub fn analyze(
         };
     }
 
-    var computed_heuristics: ?diff_heuristics.HeuristicsResult = null;
+    var computed_heuristics: ?diff_heuristics.PatchAnalysis = null;
     defer if (computed_heuristics) |*result| result.deinit(allocator);
-    const heuristics: []const FileHeuristic = if (request.heuristics.len > 0)
-        request.heuristics
-    else blk: {
-        computed_heuristics = try diff_heuristics.analyze(allocator, request.diff);
+    var owned_hunk_ranges: ?[]const diff_heuristics.HunkRange = null;
+    defer if (owned_hunk_ranges) |ranges| {
+        if (ranges.len > 0) allocator.free(ranges);
+    };
+    var hunk_ranges: []const diff_heuristics.HunkRange = &.{};
+    const has_nav = request.head_nav != null or request.base_nav != null;
+    const heuristics: []const FileHeuristic = if (request.heuristics.len > 0) blk: {
+        if (has_nav) {
+            owned_hunk_ranges = try diff_heuristics.hunkRangesAlloc(allocator, request.diff);
+            hunk_ranges = owned_hunk_ranges.?;
+        }
+        break :blk request.heuristics;
+    } else blk: {
+        computed_heuristics = try diff_heuristics.analyzePatch(allocator, request.diff);
+        hunk_ranges = computed_heuristics.?.hunk_ranges;
         break :blk computed_heuristics.?.files;
     };
 
@@ -108,6 +120,25 @@ pub fn analyze(
     defer metrics_index.deinit(allocator);
     try indexPaths(allocator, &metrics_index, request.function_metrics);
 
+    var computed_fan_in: ?scip_fanin.Result = null;
+    defer if (computed_fan_in) |*result| result.deinit(allocator);
+    if (has_nav) {
+        const function_deltas = try functionDeltasAlloc(allocator, request.function_metrics);
+        defer if (function_deltas.len > 0) allocator.free(function_deltas);
+        computed_fan_in = try scip_fanin.analyze(
+            allocator,
+            request.head_nav,
+            request.base_nav,
+            request.diff.files,
+            hunk_ranges,
+            function_deltas,
+        );
+    }
+
+    var fan_in_index: std.StringHashMapUnmanaged(u32) = .empty;
+    defer fan_in_index.deinit(allocator);
+    if (computed_fan_in) |result| try indexPaths(allocator, &fan_in_index, result.files);
+
     applyIndexes(
         raw_files,
         request,
@@ -117,6 +148,7 @@ pub fn analyze(
         heuristic_index,
         metrics_index,
     );
+    applyFanIn(raw_files, computed_fan_in, fan_in_index);
 
     return scorer.scoreAndPromote(allocator, .{
         .files = raw_files,
@@ -137,6 +169,54 @@ fn changedPathsAlloc(
         path.* = diffPath(file);
     }
     return paths;
+}
+
+fn applyFanIn(
+    raw_files: []scorer.RawFile,
+    computed_fan_in: ?scip_fanin.Result,
+    fan_in_index: std.StringHashMapUnmanaged(u32),
+) void {
+    std.debug.assert(raw_files.len <= std.math.maxInt(u32));
+    const result = computed_fan_in orelse return;
+    std.debug.assert(fan_in_index.count() <= result.files.len);
+    for (raw_files) |*raw| {
+        const position = fan_in_index.get(raw.path) orelse continue;
+        const fan_in = result.files[position];
+        raw.maxFanIn = fan_in.maxFanIn;
+        raw.changedSymbols = fan_in.changedSymbols;
+    }
+}
+
+fn functionDeltasAlloc(
+    allocator: std.mem.Allocator,
+    metrics: []const FunctionMetrics,
+) std.mem.Allocator.Error![]const scip_fanin.FunctionDelta {
+    std.debug.assert(metrics.len <= review_schema.max_records);
+    var total: usize = 0;
+    for (metrics) |entry| {
+        if (entry.functions.len > review_schema.max_records - total) {
+            total = review_schema.max_records;
+            break;
+        }
+        total += entry.functions.len;
+    }
+    if (total == 0) return &.{};
+    const deltas = try allocator.alloc(scip_fanin.FunctionDelta, total);
+    var filled: usize = 0;
+    outer: for (metrics) |entry| {
+        for (entry.functions) |function| {
+            if (filled == deltas.len) break :outer;
+            deltas[filled] = .{
+                .path = entry.path,
+                .startLine = function.startLine,
+                .endLine = function.endLine,
+                .signatureChanged = function.signatureChanged,
+            };
+            filled += 1;
+        }
+    }
+    std.debug.assert(filled == deltas.len);
+    return deltas;
 }
 
 fn applyIndexes(

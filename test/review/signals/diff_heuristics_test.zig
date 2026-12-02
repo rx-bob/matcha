@@ -969,6 +969,49 @@ fn allocationProbe(allocator: std.mem.Allocator) !void {
     try std.testing.expectEqual(schema.NoiseKind.lockfile, result.files[0].noiseKind.?);
 }
 
+test "hunkRangesAlloc keeps hunks and file attribution across lookalike content lines" {
+    const allocator = std.testing.allocator;
+    var diff_files = [_]review_git.DiffFileSummary{
+        file("src/A.java", "src/A.java", .modified, 2, 2),
+        file("src/B.java", "src/B.java", .modified, 2, 0),
+    };
+    const patch = "diff --git a/src/A.java b/src/A.java\n" ++
+        "--- a/src/A.java\n" ++
+        "+++ b/src/A.java\n" ++
+        "@@ -4,3 +4,3 @@\n" ++
+        "--- stale separator note\n" ++
+        "+++ src/B.java\n" ++
+        " keep\n" ++
+        "@@ -40,3 +40,3 @@\n" ++
+        "--- another note\n" ++
+        "+// other note\n" ++
+        " keep\n" ++
+        "diff --git a/src/B.java b/src/B.java\n" ++
+        "--- a/src/B.java\n" ++
+        "+++ b/src/B.java\n" ++
+        "@@ -7,2 +7,3 @@\n" ++
+        "--- src/A.java\n" ++
+        "+// added\n" ++
+        " keep\n";
+
+    const ranges = try diff_heuristics.hunkRangesAlloc(allocator, .{
+        .rawPatch = patch,
+        .files = &diff_files,
+    });
+    defer if (ranges.len > 0) allocator.free(ranges);
+
+    try std.testing.expectEqual(@as(usize, 3), ranges.len);
+    try std.testing.expectEqualStrings("src/A.java", ranges[0].path);
+    try std.testing.expectEqual(@as(u32, 4), ranges[0].oldStart);
+    try std.testing.expectEqual(@as(u32, 4), ranges[0].newStart);
+    try std.testing.expectEqualStrings("src/A.java", ranges[1].path);
+    try std.testing.expectEqual(@as(u32, 40), ranges[1].oldStart);
+    try std.testing.expectEqual(@as(u32, 40), ranges[1].newStart);
+    try std.testing.expectEqualStrings("src/B.java", ranges[2].path);
+    try std.testing.expectEqual(@as(u32, 7), ranges[2].oldStart);
+    try std.testing.expectEqual(@as(u32, 3), ranges[2].newCount);
+}
+
 test "diff heuristics release every allocation at each failure index" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, allocationProbe, .{});
 }
