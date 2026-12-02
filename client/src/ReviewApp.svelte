@@ -1,24 +1,48 @@
 <script lang="ts">
-  import { tick } from "svelte";
-  import { ChevronDown, ChevronUp, ListCollapse, ListTree, PanelRight, ScanLine } from "@lucide/svelte";
+  import { onMount, tick } from "svelte";
+  import {
+    Activity,
+    ChevronDown,
+    ChevronUp,
+    Eye,
+    EyeOff,
+    FileDiff,
+    Files,
+    LayoutGrid,
+    ListCollapse,
+    ListTree,
+    ScanLine,
+    X,
+  } from "@lucide/svelte";
   import mascot from "../../assets/mascot.svg?inline";
   import { createFindingThread, loadAgentPreference, loadThreads, saveThreads } from "./lib/reviewThreads.ts";
   import type { FindingThread, ReviewThreads } from "./lib/reviewThreads.ts";
   import type { BackendCatalogEntry, NavSide } from "./lib/reviewNav.ts";
   import type { FindingTriageStatus } from "./lib/reviewTriage.ts";
   import type {
+    FileSignals,
     ReviewDocument,
     ReviewFinding,
     ReviewMode,
     ReviewFileDiff,
+    ReviewSignalCategory,
   } from "./lib/reviewTypes.ts";
   import { parseReviewData, parsePatchReviewFiles } from "./lib/reviewTypes.ts";
   import {
     activeFindings,
+    defaultReviewView,
     filterReviewFiles,
+    filterUnifiedItems,
     nextFinding,
+    parseReviewHash,
     prevFinding,
+    serializeReviewHash,
+    unifiedReviewItems,
+    unifiedSteppingPool,
   } from "./lib/reviewState.ts";
+  import type { ReviewRoute, ReviewSourceFilter, ReviewViewId } from "./lib/reviewState.ts";
+  import { fileSignalsMap, orderFilesForMode, orderReviewFileDiffs, signalItemsForPath } from "./lib/reviewSignals.ts";
+  import type { ReviewSortMode } from "./lib/reviewSignals.ts";
   import {
     loadTriage,
     saveTriage,
@@ -28,8 +52,10 @@
   import { createReviewApi, reviewArtifactFromPath } from "./lib/reviewNav.ts";
   import CopyDialog from "./components/dialogs/CopyDialog.svelte";
   import PersonaMenu from "./components/review/PersonaMenu.svelte";
-  import FindingsRail from "./components/review/FindingsRail.svelte";
   import ReviewFileTree from "./components/review/ReviewFileTree.svelte";
+  import ReviewOverview from "./components/review/ReviewOverview.svelte";
+  import ReviewSignalsView from "./components/review/ReviewSignalsView.svelte";
+  import ReviewFilesView from "./components/review/ReviewFilesView.svelte";
   import PierreDiffView from "./components/review/PierreDiffView.svelte";
   import SourceDrawer from "./components/review/SourceDrawer.svelte";
 
@@ -52,13 +78,15 @@
   let onlyWithFindings = false;
   let search = "";
   let selectedPath = "";
-  let currentFindingId: string | null = null;
+  let selectedLine = 0;
+  let currentItemId: string | null = null;
   let showDismissed = false;
   let inspectMode = false;
   let drawerOpen = false;
   let drawer: SourceDrawer;
   let filesOpen = false;
-  let inspectorOpen = !window.matchMedia("(max-width: 760px)").matches;
+  let sortMode: ReviewSortMode = data?.signals?.files.length ? "risk" : "tree";
+  let routeNotice = "";
   let threads: ReviewThreads = Object.create(null);
   if (data) {
     for (const [id, thread] of Object.entries(loadThreads(data.id))) {
@@ -67,6 +95,23 @@
   }
   let catalog: BackendCatalogEntry[] = [];
   let catalogRequested = false;
+
+  const initialRoute = parseReviewHash(
+    typeof location === "undefined" ? "" : location.hash,
+    defaultReviewView(Boolean(data?.signals)),
+  );
+  let route: ReviewRoute = initialRoute;
+  let view: ReviewViewId = initialRoute.view;
+  let signalCategory: ReviewSignalCategory | null = initialRoute.category;
+  let workbenchSource: ReviewSourceFilter = "all";
+  let lastAppliedHash = typeof location === "undefined" ? "" : location.hash;
+
+  $: signals = data?.signals ?? null;
+  $: signalsMap = fileSignalsMap(signals);
+  $: hasReviews = Boolean(data?.reviews.length);
+  $: activeSignalCount = (signals?.items ?? []).filter(
+    (item) => triage.findingStatus[item.id] !== "dismissed",
+  ).length;
   $: threadIds = mode === "clean" ? [] : Object.keys(threads).filter((id) => {
     const thread = threads[id];
     return thread.open || thread.collapsed;
@@ -81,9 +126,33 @@
     }
   }
   $: findings = data ? activeFindings(data.reviews, mode) : [];
-  $: visibleFindings = findings.filter(
-    (finding) => showDismissed || triage.findingStatus[finding.id] !== "dismissed",
+  $: unifiedItems = unifiedReviewItems(signals, findings);
+  $: activeItems = filterUnifiedItems(unifiedItems, {
+    statuses: triage.findingStatus,
+    showDismissed,
+  });
+  $: dismissedCount = unifiedItems.filter(
+    (item) => triage.findingStatus[item.id] === "dismissed",
+  ).length;
+  $: if (!hasReviews && workbenchSource !== "all") workbenchSource = "all";
+  $: workbenchFindings = data ? activeFindings(data.reviews, "all") : [];
+  $: workbenchActive = unifiedSteppingPool(signals, workbenchFindings, {
+    source: workbenchSource,
+    category: signalCategory,
+    statuses: triage.findingStatus,
+    showDismissed,
+  });
+  $: navigablePaths = files.length
+    ? new Set(files.flatMap((file) => [file.path, file.summary.oldPath]).filter(Boolean))
+    : new Set((data?.diff.files ?? []).flatMap((file) => [file.newPath, file.oldPath]).filter(Boolean));
+  $: inlineDiffPaths = new Set(
+    files.flatMap((file) => [file.path, file.summary.oldPath]).filter(Boolean),
   );
+  $: diffStepPool = unifiedSteppingPool(signals, findings, {
+    statuses: triage.findingStatus,
+    showDismissed,
+    anchorPaths: navigablePaths,
+  });
   $: activeCounts = countActiveFiles(findings, triage.findingStatus);
 
   function countActiveFiles(items: ReviewFinding[], statuses: Record<string, FindingTriageStatus>) {
@@ -94,15 +163,33 @@
     }
     return counts;
   }
+
+  $: signalCounts = (signals?.items ?? []).reduce<Record<string, number>>((counts, item) => {
+    const path = item.anchor?.file;
+    if (path && triage.findingStatus[item.id] !== "dismissed") counts[path] = (counts[path] ?? 0) + 1;
+    return counts;
+  }, Object.create(null));
+  $: railCounts = Object.entries(signalCounts).reduce<Record<string, number>>((counts, [path, count]) => {
+    counts[path] = (counts[path] ?? 0) + count;
+    return counts;
+  }, { ...activeCounts });
+  $: signalRecords = Object.fromEntries(signalsMap) as Record<string, FileSignals>;
   $: filteredSummaries = filterReviewFiles(data?.diff.files ?? [], activeCounts, { onlyWithFindings, search });
+  $: railFiles = orderFilesForMode(filteredSummaries, signalsMap, sortMode);
   $: visiblePaths = new Set(filteredSummaries.map((summary) => summary.newPath || summary.oldPath));
-  $: visibleFiles = files.filter((file) => visiblePaths.has(file.path));
-  $: diffPaths = new Set(files.flatMap((file) => [file.path, file.summary.oldPath]).filter(Boolean));
+  $: visibleFiles = orderReviewFileDiffs(
+    files.filter((file) => visiblePaths.has(file.path)),
+    signalsMap,
+    sortMode,
+  );
   $: viewedCount = (data?.diff.files ?? []).filter((file) => triage.viewedFiles[file.newPath || file.oldPath] ?? triage.viewedFiles[file.oldPath]).length;
   $: findingsByFile = findings.reduce<Record<string, ReviewFinding[]>>((groups, finding) => {
     if (finding.anchor) (groups[finding.anchor.file] ??= []).push(finding);
     return groups;
   }, Object.create(null));
+  $: visibleSignalItems = (signals?.items ?? []).filter(
+    (item) => showDismissed || triage.findingStatus[item.id] !== "dismissed",
+  );
   $: api = createReviewApi(
     typeof window === "undefined"
       ? null
@@ -111,6 +198,7 @@
   $: sourceLabel = data?.source.prUrl
     ? `PR #${data.source.prNumber ?? ""}`
     : `${data?.source.baseRef ?? ""} → ${data?.source.headRef ?? ""}`;
+  $: sectionTitle = view === "overview" ? "Overview" : view === "signals" ? "Signals" : view === "files" ? "Files" : "Diff";
 
   function persist() {
     if (data) saveTriage(data.id, triage);
@@ -170,43 +258,148 @@
   }
 
   let revealSequence = 0;
+  let pendingFocus = "";
+  const settleDelays = [0, 60, 140, 260, 450, 750, 1100, 1600, 2200];
 
-  function selectFile(path: string) {
+  function findFile(path: string) {
+    return files.find((item) => item.path === path || item.summary.oldPath === path);
+  }
+
+  function selectFile(path: string, line = 0) {
     selectedPath = path;
+    selectedLine = line;
     filesOpen = false;
     revealSequence += 1;
-    document
-      .getElementById(`diff-${encodeURIComponent(path)}`)
-      ?.scrollIntoView({ behavior: "smooth", block: "start" });
-  }
-
-  function diffRendered(path: string) {
-    const finding = findings.find((item) => item.id === currentFindingId);
-    if (!finding || selectedPath !== path) return;
-    const card = document.getElementById(`diff-${encodeURIComponent(path)}`);
-    card
-      ?.querySelector(`[data-finding-id="${CSS.escape(finding.id)}"]`)
-      ?.scrollIntoView({ behavior: "smooth", block: "center" });
-  }
-
-  async function jumpToFinding(finding: ReviewFinding, closeInspector = false) {
-    currentFindingId = finding.id;
-    const path = finding.anchor?.file;
-    const file = path ? files.find((item) => item.path === path || item.summary.oldPath === path) : undefined;
-    if (!file) {
-      inspectorOpen = true;
-      await tick();
-      document.querySelector(`#review-inspector [data-finding-id="${CSS.escape(finding.id)}"]`)
-        ?.scrollIntoView({ behavior: "smooth", block: "nearest" });
-      return;
+    const hash = serializeReviewHash({ view: "diff", file: path, line, category: null });
+    if (typeof location !== "undefined" && location.hash !== hash) {
+      history.pushState(null, "", hash);
+      lastAppliedHash = hash;
     }
-    if (closeInspector && window.matchMedia("(max-width: 760px)").matches) inspectorOpen = false;
+    focusCard(path);
+  }
+
+  function focusCard(path: string) {
+    pendingFocus = path;
+    void tick().then(() => settleCard(path, 0));
+  }
+
+  function settleCard(path: string, attempt: number) {
+    if (pendingFocus !== path) return;
+    const card = document.getElementById(`diff-${encodeURIComponent(path)}`);
+    const column = card?.closest(".diff-column");
+    if (!card || !column) return;
+    const box = card.getBoundingClientRect();
+    const columnBox = column.getBoundingClientRect();
+    const atTop = Math.abs(box.top - columnBox.top) <= 4;
+    const fullyVisible = box.top >= columnBox.top - 4 && box.bottom <= columnBox.bottom - 4;
+    if (!atTop && !fullyVisible) card.scrollIntoView({ behavior: "auto", block: "start" });
+    const next = settleDelays[attempt + 1];
+    if (next === undefined) return;
+    setTimeout(() => settleCard(path, attempt + 1), next);
+  }
+
+  async function revealFile(path: string, line: number) {
+    if (!files.length) await tick();
+    const file = findFile(path);
+    if (!file) return false;
     if (!visiblePaths.has(file.path)) {
       search = "";
       onlyWithFindings = false;
       await tick();
     }
-    selectFile(file.path);
+    selectFile(file.path, line);
+    return true;
+  }
+
+  function applyRoute(next: ReviewRoute) {
+    view = next.view;
+    signalCategory = next.view === "signals" ? next.category : null;
+    filesOpen = false;
+    if (next.view === "diff" && next.file) void revealFile(next.file, next.line);
+  }
+
+  function navigate(next: Partial<ReviewRoute>) {
+    const full: ReviewRoute = { view: "overview", file: "", line: 0, category: null, ...next };
+    const hash = serializeReviewHash(full);
+    if (typeof location !== "undefined" && location.hash !== hash) {
+      history.pushState(null, "", hash);
+      lastAppliedHash = hash;
+    }
+    applyRoute(full);
+  }
+
+  function openFile(path: string, line = 0, category: ReviewSignalCategory | null = null): boolean {
+    if (!findFile(path)) {
+      routeNotice = `${path} has no inline diff in this review; showing its anchored signals instead.`;
+      navigate({ view: "signals", category });
+      return false;
+    }
+    navigate({ view: "diff", file: path, line });
+    return true;
+  }
+
+  function canonicalizeRoute(next: ReviewRoute) {
+    if (typeof location === "undefined") return;
+    const hash = serializeReviewHash(next);
+    if (location.hash === hash) return;
+    history.replaceState(null, "", hash);
+    lastAppliedHash = hash;
+  }
+
+  function syncFromLocation() {
+    if (typeof location === "undefined" || location.hash === lastAppliedHash) return;
+    lastAppliedHash = location.hash;
+    const next = parseReviewHash(location.hash, defaultReviewView(Boolean(signals)));
+    applyRoute(next);
+    canonicalizeRoute(next);
+  }
+
+  function releaseFocus() {
+    pendingFocus = "";
+  }
+
+  onMount(() => {
+    if (typeof location !== "undefined" && !location.hash) {
+      const hash = serializeReviewHash(route);
+      history.replaceState(null, "", hash);
+      lastAppliedHash = hash;
+    }
+    applyRoute(route);
+    canonicalizeRoute(route);
+    window.addEventListener("hashchange", syncFromLocation);
+    window.addEventListener("popstate", syncFromLocation);
+    window.addEventListener("wheel", releaseFocus, { passive: true });
+    window.addEventListener("pointerdown", releaseFocus, { passive: true });
+    return () => {
+      window.removeEventListener("hashchange", syncFromLocation);
+      window.removeEventListener("popstate", syncFromLocation);
+      window.removeEventListener("wheel", releaseFocus);
+      window.removeEventListener("pointerdown", releaseFocus);
+    };
+  });
+
+  function diffRendered(path: string) {
+    if (pendingFocus) settleCard(pendingFocus, 0);
+    if (!currentItemId || selectedPath !== path) return;
+    const card = document.getElementById(`diff-${encodeURIComponent(path)}`);
+    card
+      ?.querySelector(
+        `[data-finding-id="${CSS.escape(currentItemId)}"], [data-signal-id="${CSS.escape(currentItemId)}"]`,
+      )
+      ?.scrollIntoView({ behavior: "smooth", block: "center" });
+  }
+
+  async function jumpToItem(item: { id: string; anchor: { file: string; startLine: number } | null }) {
+    currentItemId = item.id;
+    const path = item.anchor?.file;
+    const file = path ? files.find((entry) => entry.path === path || entry.summary.oldPath === path) : undefined;
+    if (!file) return;
+    if (!visiblePaths.has(file.path)) {
+      search = "";
+      onlyWithFindings = false;
+      await tick();
+    }
+    selectFile(file.path, item.anchor?.startLine ?? 0);
     await tick();
     requestAnimationFrame(() => diffRendered(file.path));
   }
@@ -232,12 +425,18 @@
     void tick().then(() => drawer?.openSymbol(path, line, col, side));
   }
 
-  function stepFinding(direction: "next" | "prev") {
-    const finding =
+  function stepItem(direction: "next" | "prev") {
+    const pool = view === "diff" ? diffStepPool : workbenchActive;
+    const item =
       direction === "next"
-        ? nextFinding(visibleFindings, currentFindingId)
-        : prevFinding(visibleFindings, currentFindingId);
-    if (finding) void jumpToFinding(finding);
+        ? nextFinding(pool, currentItemId)
+        : prevFinding(pool, currentItemId);
+    if (!item) return;
+    if (view === "signals") {
+      currentItemId = item.id;
+      return;
+    }
+    void jumpToItem(item);
   }
 
   function onKeydown(event: KeyboardEvent) {
@@ -247,11 +446,12 @@
       document.querySelector<HTMLButtonElement>(".files-toggle")?.focus();
       return;
     }
-    if (event.defaultPrevented || !data || !target || target.isContentEditable || target.closest("input,textarea,select,button,[contenteditable=true]")) return;
+    if (event.defaultPrevented || !data || !target) return;
+    if (target.isContentEditable || target.closest("input,textarea,select,dialog,[contenteditable=true]")) return;
     if (event.key === "Escape") {
       if (drawerOpen) return;
-      if (currentFindingId && threads[currentFindingId]?.open && !threads[currentFindingId].collapsed) {
-        updateThread(currentFindingId, { collapsed: true });
+      if (currentItemId && threads[currentItemId]?.open && !threads[currentItemId].collapsed) {
+        updateThread(currentItemId, { collapsed: true });
       } else {
         mode = "clean";
       }
@@ -259,12 +459,12 @@
     }
     if (event.key.toLowerCase() === "j") {
       event.preventDefault();
-      stepFinding("next");
+      stepItem("next");
       return;
     }
     if (event.key.toLowerCase() === "k") {
       event.preventDefault();
-      stepFinding("prev");
+      stepItem("prev");
       return;
     }
     if (event.key === "0") {
@@ -302,152 +502,278 @@
         <span class="review-badge">review</span>
         <span class="project" title={data.project}>{data.project}</span>
       </div>
-      <PersonaMenu
-        reviews={data.reviews}
-        {mode}
-        onSelect={(selected) => {
-          mode = selected;
-          currentFindingId = null;
-        }}
-      />
-      <ReviewFileTree
-        files={filteredSummaries}
-        counts={activeCounts}
-        viewedFiles={triage.viewedFiles}
-        {selectedPath}
-        {onlyWithFindings}
-        {search}
-        totalViewed={viewedCount}
-        totalFiles={data.diff.files.length}
-        onSelect={selectFile}
-        onViewedChange={setViewed}
-        onOnlyWithFindingsChange={(value) => (onlyWithFindings = value)}
-        onSearchChange={(value) => (search = value)}
-      />
+      <nav class="section-nav" aria-label="Review sections">
+        <a
+          href="#overview"
+          class:active={view === "overview"}
+          aria-current={view === "overview" ? "page" : undefined}
+          onclick={(event) => {
+            event.preventDefault();
+            navigate({ view: "overview" });
+          }}
+        >
+          <LayoutGrid size={16} strokeWidth={1.75} aria-hidden="true" />
+          <span>Overview</span>
+        </a>
+        <a
+          href="#diff"
+          class:active={view === "diff"}
+          aria-current={view === "diff" ? "page" : undefined}
+          onclick={(event) => {
+            event.preventDefault();
+            navigate({ view: "diff" });
+          }}
+        >
+          <FileDiff size={16} strokeWidth={1.75} aria-hidden="true" />
+          <span>Diff</span>
+          <span class="nav-count">{data.diff.files.length}</span>
+        </a>
+        <a
+          href="#signals"
+          class:active={view === "signals"}
+          aria-current={view === "signals" ? "page" : undefined}
+          onclick={(event) => {
+            event.preventDefault();
+            navigate({ view: "signals" });
+          }}
+        >
+          <Activity size={16} strokeWidth={1.75} aria-hidden="true" />
+          <span>Signals</span>
+          {#if activeSignalCount}<span class="nav-count">{activeSignalCount}</span>{/if}
+        </a>
+        <a
+          href="#files"
+          class:active={view === "files"}
+          aria-current={view === "files" ? "page" : undefined}
+          onclick={(event) => {
+            event.preventDefault();
+            navigate({ view: "files" });
+          }}
+        >
+          <Files size={16} strokeWidth={1.75} aria-hidden="true" />
+          <span>Files</span>
+          <span class="nav-count">{data.diff.files.length}</span>
+        </a>
+      </nav>
+      {#if view === "diff"}
+        <div class="rail-divider" aria-hidden="true"></div>
+        {#if hasReviews}
+          <PersonaMenu
+            reviews={data.reviews}
+            {mode}
+            onSelect={(selected) => {
+              mode = selected;
+              currentItemId = null;
+            }}
+          />
+        {/if}
+        <ReviewFileTree
+          files={railFiles}
+          counts={railCounts}
+          viewedFiles={triage.viewedFiles}
+          fileSignals={signalRecords}
+          {sortMode}
+          {selectedPath}
+          {onlyWithFindings}
+          {search}
+          totalViewed={viewedCount}
+          totalFiles={data.diff.files.length}
+          onSelect={(path) => selectFile(path)}
+          onViewedChange={setViewed}
+          onOnlyWithFindingsChange={(value) => (onlyWithFindings = value)}
+          onSearchChange={(value) => (search = value)}
+          onSortModeChange={(value) => (sortMode = value)}
+        />
+      {/if}
     </aside>
     <div class="review-workspace">
       <header class="review-header">
         <button class="files-toggle icon-button" type="button" aria-label="Changed files" aria-expanded={filesOpen} aria-controls="review-files" onclick={() => (filesOpen = !filesOpen)}>
           <ListTree size={17} strokeWidth={1.75} />
         </button>
-        <div class="review-heading">
-          <h1 title={data.title}>{data.title}</h1>
-          {#if data.source.prUrl && /^https?:\/\//i.test(data.source.prUrl)}
-            <a class="source-ref" href={data.source.prUrl}>{sourceLabel} · {data.diff.files.length} files</a>
-          {:else}
-            <span class="source-ref" title={sourceLabel}>{sourceLabel} · {data.diff.files.length} files</span>
-          {/if}
-        </div>
-        <div class="header-actions">
-          <div class="segmented" role="group" aria-label="Diff view">
-            <button type="button" aria-pressed={diffStyle === "unified"} onclick={() => (diffStyle = "unified")}>Unified</button>
-            <button type="button" aria-pressed={diffStyle === "split"} onclick={() => (diffStyle = "split")}>Split</button>
+        {#if view === "diff"}
+          <div class="review-heading">
+            <h1 title={data.title}>{data.title}</h1>
+            {#if data.source.prUrl && /^https?:\/\//i.test(data.source.prUrl)}
+              <a class="source-ref" href={data.source.prUrl}>{sourceLabel} · {data.diff.files.length} files</a>
+            {:else}
+              <span class="source-ref" title={sourceLabel}>{sourceLabel} · {data.diff.files.length} files</span>
+            {/if}
           </div>
-          <button
-            class="icon-button"
-            type="button"
-            title={api.navAvailable ? "Inspect symbols" : "Embed SCIP navigation or run matcha serve to inspect symbols"}
-            aria-label="Inspect symbols"
-            aria-pressed={inspectMode}
-            disabled={!api.navAvailable}
-            onclick={() => (inspectMode = !inspectMode)}
-          >
-            <ScanLine size={16} strokeWidth={1.75} /><span class="action-label">Inspect symbols</span>
-          </button>
-          {#if visibleFindings.length}
-            <div class="stepper" role="group" aria-label="Navigate findings">
-              <button class="icon-button" type="button" title="Previous finding (K)" aria-label="Previous finding" onclick={() => stepFinding("prev")}><ChevronUp size={16} strokeWidth={1.75} /></button>
-              <button class="icon-button" type="button" title="Next finding (J)" aria-label="Next finding" onclick={() => stepFinding("next")}><ChevronDown size={16} strokeWidth={1.75} /></button>
+          <div class="header-actions">
+            <div class="segmented" role="group" aria-label="Diff view">
+              <button type="button" aria-pressed={diffStyle === "unified"} onclick={() => (diffStyle = "unified")}>Unified</button>
+              <button type="button" aria-pressed={diffStyle === "split"} onclick={() => (diffStyle = "split")}>Split</button>
             </div>
-          {/if}
-          {#if threadIds.length}
-            <button class="icon-button" type="button" title={allCollapsed ? "Expand all threads" : "Collapse all threads"} aria-label={allCollapsed ? "Expand all threads" : "Collapse all threads"} onclick={toggleAllThreads}>
-              <ListCollapse size={16} strokeWidth={1.75} /><span class="action-label">{allCollapsed ? "Expand all threads" : "Collapse all threads"}</span>
+            <button
+              class="icon-button"
+              type="button"
+              title={api.navAvailable ? "Inspect symbols" : "Embed SCIP navigation or run matcha serve to inspect symbols"}
+              aria-label="Inspect symbols"
+              aria-pressed={inspectMode}
+              disabled={!api.navAvailable}
+              onclick={() => (inspectMode = !inspectMode)}
+            >
+              <ScanLine size={16} strokeWidth={1.75} /><span class="action-label">Inspect symbols</span>
             </button>
-          {/if}
-          <button class="icon-button" type="button" title="Findings inspector" aria-label="Findings inspector" aria-expanded={inspectorOpen} aria-controls="review-inspector" onclick={() => (inspectorOpen = !inspectorOpen)}>
-            <PanelRight size={17} strokeWidth={1.75} />
-          </button>
-        </div>
+            {#if dismissedCount}
+              <button
+                class="icon-button"
+                type="button"
+                aria-pressed={showDismissed}
+                title={showDismissed ? "Hide dismissed items" : `Show ${dismissedCount} dismissed`}
+                onclick={() => (showDismissed = !showDismissed)}
+              >
+                {#if showDismissed}<EyeOff size={16} strokeWidth={1.75} /><span class="action-label">Hide dismissed</span>{:else}<Eye size={16} strokeWidth={1.75} /><span class="action-label">Show dismissed ({dismissedCount})</span>{/if}
+              </button>
+            {/if}
+            {#if activeItems.length}
+              <div class="stepper" role="group" aria-label="Navigate findings">
+                <button class="icon-button" type="button" title="Previous finding (K)" aria-label="Previous finding" onclick={() => stepItem("prev")}><ChevronUp size={16} strokeWidth={1.75} /></button>
+                <button class="icon-button" type="button" title="Next finding (J)" aria-label="Next finding" onclick={() => stepItem("next")}><ChevronDown size={16} strokeWidth={1.75} /></button>
+              </div>
+            {/if}
+            {#if hasReviews && threadIds.length}
+              <button class="icon-button" type="button" title={allCollapsed ? "Expand all threads" : "Collapse all threads"} aria-label={allCollapsed ? "Expand all threads" : "Collapse all threads"} onclick={toggleAllThreads}>
+                <ListCollapse size={16} strokeWidth={1.75} /><span class="action-label">{allCollapsed ? "Expand all threads" : "Collapse all threads"}</span>
+              </button>
+            {/if}
+          </div>
+        {:else}
+          <div class="review-heading quiet">
+            <span class="section-label">{sectionTitle}</span>
+            <span class="source-ref" title={sourceLabel}>{sourceLabel} · {data.diff.files.length} files</span>
+          </div>
+        {/if}
       </header>
-      {#if !api.online}
-        <div class="offline-banner">
-          {#if api.embedded}
-            Offline review — embedded code navigation is active; run matcha serve for full-repo fallback and agent discussion.
-          {:else}
-            Serve with matcha serve for live source navigation and agent discussion.
-          {/if}
+      {#if routeNotice}
+        <div class="route-notice" role="status">
+          <span>{routeNotice}</span>
+          <button type="button" aria-label="Dismiss notice" onclick={() => (routeNotice = "")}>
+            <X size={14} strokeWidth={1.75} />
+          </button>
         </div>
       {/if}
-      <div class="review-layout">
-        <section class="diff-column" aria-label="Changed code">
-          {#if !visibleFiles.length}<div class="empty-diff">No changed files match this filter.</div>{/if}
-          {#each visibleFiles as file (file.path)}
-            <PierreDiffView
-              {file}
-              findings={visibleDiffFindings(file, findingsByFile)}
-              {diffStyle}
-              allMode={mode === "all"}
-              {inspectMode}
-              reveal={selectedPath === file.path ? revealSequence : 0}
-              onRendered={diffRendered}
-              viewed={Boolean(triage.viewedFiles[file.path] ?? triage.viewedFiles[file.summary.oldPath])}
-              statuses={triage.findingStatus}
-              {showDismissed}
-              {threads}
+      {#if view === "diff"}
+        {#if !api.online}
+          <div class="offline-banner">
+            {#if api.embedded}
+              Offline review — embedded code navigation is active; run matcha serve for full-repo fallback and agent discussion.
+            {:else}
+              Serve with matcha serve for live source navigation and agent discussion.
+            {/if}
+          </div>
+        {/if}
+        <div class="review-layout">
+          <section class="diff-column" aria-label="Changed code">
+            {#if !visibleFiles.length}<div class="empty-diff">No changed files match this filter.</div>{/if}
+            {#each visibleFiles as file (file.path)}
+              {@const fileSignal = signalsMap.get(file.path) ?? signalsMap.get(file.summary.oldPath) ?? null}
+              {@const fileSignalItems = signalItemsForPath(visibleSignalItems, file.path).concat(
+                file.summary.oldPath && file.summary.oldPath !== file.path
+                  ? signalItemsForPath(visibleSignalItems, file.summary.oldPath)
+                  : [],
+              )}
+              <PierreDiffView
+                {file}
+                findings={visibleDiffFindings(file, findingsByFile)}
+                fileSignals={fileSignal}
+                signalItems={fileSignalItems}
+                defaultExpanded={fileSignal?.riskTier !== "noise"}
+                {diffStyle}
+                allMode={mode === "all"}
+                {inspectMode}
+                reveal={selectedPath === file.path ? revealSequence : 0}
+                revealLine={selectedPath === file.path ? selectedLine : 0}
+                onRendered={diffRendered}
+                viewed={Boolean(triage.viewedFiles[file.path] ?? triage.viewedFiles[file.summary.oldPath])}
+                statuses={triage.findingStatus}
+                {showDismissed}
+                {threads}
+                {api}
+                {catalog}
+                onDiscuss={(finding) => openThread(finding.id)}
+                onCollapse={(finding) => updateThread(finding.id, { collapsed: true })}
+                onExpand={(finding) => collapseThread(finding.id)}
+                onThreadChange={(finding, patch) => updateThread(finding.id, patch)}
+                onViewedChange={setViewed}
+                onOpenLocation={openLocation}
+                onSymbolClick={(path, line, col, kind) => symbolClick(path, line, col, kind === "old" ? "base" : "head")}
+                onStatusChange={setStatus}
+              />
+            {/each}
+          </section>
+          {#if drawerOpen}
+            <SourceDrawer
+              bind:this={drawer}
+              open={drawerOpen}
               {api}
-              {catalog}
-              onDiscuss={(finding) => openThread(finding.id)}
-              onCollapse={(finding) => updateThread(finding.id, { collapsed: true })}
-              onExpand={(finding) => collapseThread(finding.id)}
-              onThreadChange={(finding, patch) => updateThread(finding.id, patch)}
-              onViewedChange={setViewed}
-              onOpenLocation={openLocation}
-              onSymbolClick={(path, line, col, kind) => symbolClick(path, line, col, kind === "old" ? "base" : "head")}
-              onStatusChange={setStatus}
+              {inspectMode}
+              onClose={() => (drawerOpen = false)}
+              onSymbolClick={(path, line, col, side) => symbolClick(path, line, col, side)}
             />
-          {/each}
-        </section>
-        <aside class="review-inspector" id="review-inspector" aria-label="Findings and reviewer summaries" hidden={!inspectorOpen}>
-          <FindingsRail
-            {mode}
+          {/if}
+        </div>
+      {:else if view === "overview"}
+        <div class="section-scroll">
+          <ReviewOverview
+            {data}
+            {signals}
+            signalsMap={signalsMap}
+            viewedFiles={triage.viewedFiles}
+            onOpenFile={(path, line) => openFile(path, line)}
+            onOpenSignals={(category) => navigate({ view: "signals", category })}
+          />
+        </div>
+      {:else if view === "signals"}
+        <div class="section-scroll">
+          <ReviewSignalsView
+            {data}
+            {signals}
+            findings={workbenchFindings}
             reviews={data.reviews}
-            {findings}
-            {diffPaths}
-            {showDismissed}
-            currentId={currentFindingId}
             statuses={triage.findingStatus}
             {threads}
+            currentId={currentItemId}
+            category={signalCategory}
+            source={workbenchSource}
+            {showDismissed}
             {api}
             {catalog}
-            onJump={(finding) => {
-              if (threads[finding.id]?.collapsed) collapseThread(finding.id);
-              else openThread(finding.id);
-              void jumpToFinding(finding, true);
-            }}
-            onDiscuss={(finding) => {
-              openThread(finding.id);
-              void jumpToFinding(finding, true);
-            }}
-            onCollapse={(id) => updateThread(id, { collapsed: true })}
-            onExpand={collapseThread}
-            onThreadChange={updateThread}
-            onOpenLocation={openLocation}
+            onCategoryChange={(next) => navigate({ view: "signals", category: next })}
+            onSourceChange={(next) => (workbenchSource = next)}
+            onJump={(path, line) => openFile(path, line, signalCategory)}
+            onStep={stepItem}
             onStatusChange={setStatus}
             onShowDismissedChange={(value) => (showDismissed = value)}
+            onDiscuss={(finding) => openThread(finding.id)}
+            onCollapse={(id) => updateThread(id, { collapsed: true })}
+            onExpand={(id) => collapseThread(id)}
+            onThreadChange={(id, patch) => updateThread(id, patch)}
+            onOpenLocation={openLocation}
           />
-        </aside>
-        {#if drawerOpen}
-          <SourceDrawer
-            bind:this={drawer}
-            open={drawerOpen}
-            {api}
-            {inspectMode}
-            onClose={() => (drawerOpen = false)}
-            onSymbolClick={(path, line, col, side) => symbolClick(path, line, col, side)}
+        </div>
+      {:else}
+        <div class="section-scroll">
+          <ReviewFilesView
+            {data}
+            {signals}
+            files={data.diff.files}
+            {signalsMap}
+            {inlineDiffPaths}
+            viewedFiles={triage.viewedFiles}
+            counts={railCounts}
+            {search}
+            {sortMode}
+            {selectedPath}
+            totalViewed={viewedCount}
+            onSearchChange={(value) => (search = value)}
+            onSortModeChange={(value) => (sortMode = value)}
+            onOpenFile={(path) => openFile(path)}
+            onViewedChange={setViewed}
           />
-        {/if}
-      </div>
+        </div>
+      {/if}
     </div>
     <CopyDialog />
     <div id="toast" class="review-toast" hidden aria-live="polite" role="status"></div>
@@ -467,7 +793,7 @@
     display: flex;
     min-height: 0;
     flex-direction: column;
-    gap: 17px;
+    gap: 12px;
     padding: 14px 10px 8px;
     border-right: 1px solid var(--rv-line);
     color: var(--rv-rail-text);
@@ -500,6 +826,49 @@
     white-space: nowrap;
     font: 11px var(--rv-mono);
   }
+  .section-nav {
+    display: grid;
+    gap: 3px;
+    padding: 0 5px;
+  }
+  .section-nav a {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-height: 34px;
+    padding: 0 8px;
+    border: 1px solid transparent;
+    border-radius: var(--rv-radius);
+    color: var(--rv-rail-text);
+    text-decoration: none;
+    font: 600 13px var(--rv-sans);
+  }
+  .section-nav a:hover {
+    border-color: var(--rv-line);
+    background: var(--rv-surface);
+  }
+  .section-nav a.active {
+    border-color: var(--rv-accent);
+    background: var(--rv-accent);
+    color: var(--rv-surface);
+  }
+  .nav-count {
+    margin-left: auto;
+    padding: 1px 6px;
+    border-radius: 9px 2px;
+    background: var(--rv-surface);
+    color: var(--rv-muted);
+    font: 600 10px var(--rv-mono);
+    font-variant-numeric: tabular-nums;
+  }
+  .section-nav a.active .nav-count {
+    background: var(--rv-accent-soft);
+    color: var(--rv-accent);
+  }
+  .rail-divider {
+    margin: 0 8px;
+    border-top: 1px solid var(--rv-line);
+  }
   .review-workspace {
     display: flex;
     flex-direction: column;
@@ -523,6 +892,15 @@
     align-items: center;
     gap: 12px;
     min-width: 0;
+  }
+  .review-heading.quiet {
+    gap: 10px;
+  }
+  .section-label {
+    color: var(--rv-muted);
+    font: 600 11px var(--rv-mono);
+    letter-spacing: 0.09em;
+    text-transform: uppercase;
   }
   h1 {
     margin: 0;
@@ -590,6 +968,34 @@
     color: var(--rv-amber);
     font-size: 12px;
   }
+  .route-notice {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 7px 14px;
+    border-bottom: 1px solid var(--rv-line);
+    background: var(--rv-amber-bg);
+    color: var(--rv-amber);
+    font-size: 12px;
+    line-height: 1.45;
+  }
+  .route-notice span {
+    flex: 1;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .route-notice button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 22px;
+    height: 22px;
+    border: 1px solid var(--rv-line);
+    border-radius: var(--rv-radius);
+    background: var(--rv-surface);
+    color: var(--rv-amber);
+    cursor: pointer;
+  }
   .review-layout {
     position: relative;
     flex: 1;
@@ -604,15 +1010,12 @@
     overflow: auto;
     overscroll-behavior: contain;
   }
-  .review-inspector {
-    flex: 0 0 340px;
-    width: 340px;
-    min-width: 0;
+  .section-scroll {
+    flex: 1;
+    min-height: 0;
     overflow: auto;
     overscroll-behavior: contain;
-    border-left: 1px solid var(--rv-line);
-    border-top: 4px double var(--rv-rule);
-    background: var(--rv-surface);
+    background: var(--rv-bg);
   }
   .empty-diff {
     margin: 12vh auto;
@@ -702,13 +1105,6 @@
     }
   }
   @media (max-width: 760px) {
-    .review-inspector {
-      position: absolute;
-      inset: 0 0 0 auto;
-      z-index: 5;
-      width: min(340px, 90vw);
-      box-shadow: var(--rv-shadow);
-    }
     .review-header { gap: 4px; padding-inline: 6px; }
     .header-actions { gap: 2px; }
     .review-heading { display: block; }
