@@ -22,6 +22,7 @@ pub const review_signals_ts_runtime = @import("review/signals/ts_runtime.zig");
 pub const review_signals_config = @import("review/signals/config.zig");
 pub const review_signals_scorer = @import("review/signals/scorer.zig");
 pub const review_signals_pipeline = @import("review/signals/pipeline.zig");
+pub const review_signals_ts_metrics = @import("review/signals/ts_metrics.zig");
 pub const review_personas = @import("review/review_personas.zig");
 pub const review_git = @import("review/review_git.zig");
 pub const review_runner = @import("review/review_runner.zig");

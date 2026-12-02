@@ -27,6 +27,7 @@ test {
     _ = @import("review/review_schema_test.zig");
     _ = @import("review/signals/schema_test.zig");
     _ = @import("review/signals/ts_runtime_test.zig");
+    _ = @import("review/signals/ts_metrics_test.zig");
     _ = @import("review/signals/config_test.zig");
     _ = @import("review/signals/scorer_test.zig");
     _ = @import("review/signals/pipeline_test.zig");

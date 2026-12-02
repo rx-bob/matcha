@@ -109,6 +109,7 @@ pub const ReviewSignals = struct {
         for (self.files) |file| {
             for (file.riskReasons) |reason| allocator.free(reason);
             if (file.riskReasons.len > 0) allocator.free(file.riskReasons);
+            for (file.functions) |function| allocator.free(function.name);
             if (file.functions.len > 0) allocator.free(file.functions);
             if (file.changedSymbols.len > 0) allocator.free(file.changedSymbols);
         }

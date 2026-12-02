@@ -19,6 +19,22 @@ pub const weight_caller_file: u32 = 2;
 
 pub const max_kind_bytes: usize = 256;
 
+pub const ast_empty_catch_kinds = [_][]const u8{
+    "empty_catch",
+    "empty-catch",
+    "emptycatch",
+    "empty catch",
+    "swallowed_error",
+};
+
+pub fn isAstEmptyCatchKind(kind: []const u8) bool {
+    std.debug.assert(kind.len <= max_kind_bytes);
+    for (ast_empty_catch_kinds) |candidate| {
+        if (std.mem.eql(u8, candidate, kind)) return true;
+    }
+    return false;
+}
+
 pub const RawFunction = struct {
     name: []const u8,
     startLine: u32,
@@ -33,7 +49,9 @@ pub const RawFunction = struct {
     paramCountAfter: u32 = 0,
     signatureChanged: bool = false,
     isPublic: bool = false,
+    isPublicBefore: bool = false,
     emptyCatchAdded: u32 = 0,
+    emptyCatchLine: u32 = 0,
 };
 
 pub const EscapeHatch = struct {
@@ -58,6 +76,7 @@ pub const RawFile = struct {
     hasMatchingTestChange: ?bool = null,
     escapeHatches: []const EscapeHatch = &.{},
     weakenedTests: []const WeakenedTest = &.{},
+    astEmptyCatch: bool = false,
     maxFanIn: ?u32 = null,
     changedSymbols: []const signals_schema.SymbolFanIn = &.{},
     functions: []const RawFunction = &.{},
@@ -138,12 +157,21 @@ fn freeFileSignalsAlloc(
     for (files) |file| freeFileSignals(allocator, file);
 }
 
+fn freeFunctionDeltas(
+    allocator: std.mem.Allocator,
+    deltas: []const signals_schema.FunctionDelta,
+) void {
+    std.debug.assert(deltas.len <= review_schema.max_records);
+    for (deltas) |delta| allocator.free(delta.name);
+    if (deltas.len > 0) allocator.free(deltas);
+}
+
 fn freeFileSignals(allocator: std.mem.Allocator, file: signals_schema.FileSignals) void {
     std.debug.assert(file.path.len > 0);
     std.debug.assert(file.riskReasons.len <= review_schema.max_records);
     for (file.riskReasons) |reason| allocator.free(reason);
     if (file.riskReasons.len > 0) allocator.free(file.riskReasons);
-    if (file.functions.len > 0) allocator.free(file.functions);
+    freeFunctionDeltas(allocator, file.functions);
     if (file.changedSymbols.len > 0) allocator.free(file.changedSymbols);
 }
 
@@ -357,7 +385,7 @@ fn scoreFile(
     if (raw.noiseKind != null) return noiseFileSignals(raw, churn_touches, summary);
 
     const functions = try convertFunctions(allocator, raw.functions);
-    errdefer allocator.free(functions);
+    errdefer freeFunctionDeltas(allocator, functions);
     const changed_symbols = try dedupeSymbolsAlloc(allocator, raw.changedSymbols);
     errdefer allocator.free(changed_symbols);
 
@@ -592,9 +620,25 @@ fn promoteApiChange(
 ) std.mem.Allocator.Error!void {
     std.debug.assert(function.name.len > 0);
     std.debug.assert(function.startLine > 0);
-    if (!function.isPublic or !function.signatureChanged) return;
+    if (!function.signatureChanged) return;
+    if (!function.isPublic and !function.isPublicBefore) return;
     score.addPoints(weight_public_api_change);
     try score.addReason("Public API changed", .{});
+    if (function.isPublic) {
+        try score.promote(
+            .api_change,
+            .warning,
+            function.name,
+            function.startLine,
+            "Public API changed: {s}",
+            .{function.name},
+            "Signature changed for public function {s}.",
+            .{function.name},
+            functionAnchor(score, function),
+            null,
+        );
+        return;
+    }
     try score.promote(
         .api_change,
         .warning,
@@ -602,7 +646,7 @@ fn promoteApiChange(
         function.startLine,
         "Public API changed: {s}",
         .{function.name},
-        "Signature changed for public function {s}.",
+        "Public function {s} narrowed its visibility.",
         .{function.name},
         functionAnchor(score, function),
         null,
@@ -617,13 +661,16 @@ fn promoteEmptyCatch(
     std.debug.assert(function.startLine > 0);
     if (function.emptyCatchAdded == 0) return;
     std.debug.assert(function.emptyCatchAdded > 0);
+    const line = if (function.emptyCatchLine > 0) function.emptyCatchLine else function.startLine;
+    std.debug.assert(line >= function.startLine);
+    std.debug.assert(line <= function.endLine);
     score.addPoints(weight_escape_hatch *| function.emptyCatchAdded);
     try score.addReason("Empty catch ({d})", .{function.emptyCatchAdded});
     try score.promote(
         .escape_hatch,
         .warning,
         function.name,
-        function.startLine,
+        line,
         "Empty catch in {s}",
         .{function.name},
         "{d} empty catch blocks swallow errors.",
@@ -631,8 +678,8 @@ fn promoteEmptyCatch(
         .{
             .file = score.path,
             .side = .new,
-            .startLine = function.startLine,
-            .endLine = function.startLine,
+            .startLine = line,
+            .endLine = line,
         },
         null,
     );
@@ -791,16 +838,25 @@ fn promoteEscapeHatches(
     std.debug.assert(score.path.len > 0);
     if (raw.escapeHatches.len == 0) return;
     const allocator = score.allocator;
-    const entries = try allocator.dupe(EscapeHatch, raw.escapeHatches);
+    const entries = try allocator.alloc(EscapeHatch, raw.escapeHatches.len);
     defer allocator.free(entries);
-    std.mem.sort(EscapeHatch, entries, {}, escapeHatchLessThan);
+    var kept: usize = 0;
+    for (raw.escapeHatches) |entry| {
+        std.debug.assert(entry.line > 0);
+        if (raw.astEmptyCatch and isAstEmptyCatchKind(entry.kind)) continue;
+        entries[kept] = entry;
+        kept += 1;
+    }
+    const sorted = entries[0..kept];
+    if (sorted.len == 0) return;
+    std.mem.sort(EscapeHatch, sorted, {}, escapeHatchLessThan);
     var index: usize = 0;
-    while (index < entries.len) {
-        const line = entries[index].line;
+    while (index < sorted.len) {
+        const line = sorted[index].line;
         std.debug.assert(line > 0);
         var end = index;
-        while (end < entries.len and entries[end].line == line) end += 1;
-        const group = entries[index..end];
+        while (end < sorted.len and sorted[end].line == line) end += 1;
+        const group = sorted[index..end];
         const count = uniqueEscapeHatchGroupCount(group);
         std.debug.assert(count > 0);
         var buffer: [max_kind_bytes]u8 = undefined;
@@ -924,14 +980,18 @@ fn convertFunctions(
 ) std.mem.Allocator.Error![]const signals_schema.FunctionDelta {
     std.debug.assert(raw_functions.len <= review_schema.max_records);
     const deltas = try allocator.alloc(signals_schema.FunctionDelta, raw_functions.len);
-    errdefer allocator.free(deltas);
-    std.debug.assert(deltas.len == raw_functions.len);
+    var named: usize = 0;
+    errdefer {
+        for (deltas[0..named]) |delta| allocator.free(delta.name);
+        allocator.free(deltas);
+    }
+
     for (raw_functions, 0..) |function, index| {
         std.debug.assert(function.name.len > 0);
         std.debug.assert(function.startLine > 0);
         std.debug.assert(function.endLine >= function.startLine);
         deltas[index] = .{
-            .name = function.name,
+            .name = try allocator.dupe(u8, function.name),
             .startLine = function.startLine,
             .endLine = function.endLine,
             .cyclomaticBefore = function.cyclomaticBefore,
@@ -949,6 +1009,7 @@ fn convertFunctions(
             .isPublic = function.isPublic,
             .emptyCatchAdded = function.emptyCatchAdded,
         };
+        named += 1;
     }
     return deltas;
 }
