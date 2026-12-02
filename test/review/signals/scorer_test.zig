@@ -144,13 +144,15 @@ test "scorer maps weighted points onto low medium and high tiers" {
 test "scorer emits transparent reasons and stable ordered signal ids" {
     const allocator = std.testing.allocator;
     const path = "src/auth/LoginService.java";
-    const symbols = [_]schema.SymbolFanIn{.{
-        .symbolName = "LoginService#capture",
-        .file = path,
-        .line = 40,
-        .callerFiles = 12,
-        .totalRefs = 31,
-        .signatureOrDefChanged = true,
+    const symbols = [_]schema.FanInSymbol{.{
+        .symbol = .{
+            .symbolName = "LoginService#capture",
+            .file = path,
+            .line = 40,
+            .callerFiles = 12,
+            .totalRefs = 31,
+            .signatureOrDefChanged = true,
+        },
     }};
     const files = [_]scorer.RawFile{.{
         .path = path,
@@ -495,13 +497,15 @@ test "scorer keeps only qualifying co-changes in the summary and items" {
 test "scorer releases caller-owned signals without an arena" {
     const allocator = std.testing.allocator;
     const path = "src/auth/LoginService.java";
-    const symbols = [_]schema.SymbolFanIn{.{
-        .symbolName = "LoginService#capture",
-        .file = path,
-        .line = 40,
-        .callerFiles = 12,
-        .totalRefs = 31,
-        .signatureOrDefChanged = true,
+    const symbols = [_]schema.FanInSymbol{.{
+        .symbol = .{
+            .symbolName = "LoginService#capture",
+            .file = path,
+            .line = 40,
+            .callerFiles = 12,
+            .totalRefs = 31,
+            .signatureOrDefChanged = true,
+        },
     }};
     const files = [_]scorer.RawFile{.{
         .path = path,
@@ -647,15 +651,17 @@ test "signals validator rejects duplicate ids without an allocator" {
     try schema.validateSignals(&unique);
 }
 
-const probe_symbol: schema.SymbolFanIn = .{
-    .symbolName = "LoginService#capture",
-    .file = "src/auth/LoginService.java",
-    .line = 40,
-    .callerFiles = 12,
-    .totalRefs = 31,
-    .signatureOrDefChanged = true,
+const probe_symbol: schema.FanInSymbol = .{
+    .symbol = .{
+        .symbolName = "LoginService#capture",
+        .file = "src/auth/LoginService.java",
+        .line = 40,
+        .callerFiles = 12,
+        .totalRefs = 31,
+        .signatureOrDefChanged = true,
+    },
 };
-const probe_symbols = [2]schema.SymbolFanIn{ probe_symbol, probe_symbol };
+const probe_symbols = [2]schema.FanInSymbol{ probe_symbol, probe_symbol };
 const probe_co_change: schema.MissingCoChange = .{
     .changedPath = "src/auth/LoginService.java",
     .expectedPath = "src/auth/LoginServiceTest.java",

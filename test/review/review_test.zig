@@ -1,6 +1,7 @@
 const std = @import("std");
 const subject = @import("../../src/review/review.zig");
 const schema = @import("../../src/review/review_schema.zig");
+const signals_schema = @import("../../src/review/signals/schema.zig");
 const nav_slice = @import("../../src/nav/nav_slice.zig");
 const nav_store = @import("../../src/nav/nav_store.zig");
 const scip_proto = @import("../../src/nav/scip_proto.zig");
@@ -910,17 +911,24 @@ fn expectDeterministicSignals(document: *const schema.ReviewDocument) !void {
     try std.testing.expectEqual(@as(u32, 0), signals.summary.mediumRiskFiles);
     try std.testing.expectEqual(@as(u32, 1), signals.summary.lowRiskFiles);
     try std.testing.expectEqual(@as(u32, 0), signals.summary.noiseFiles);
-    try std.testing.expect(!signals.summary.historyAvailable);
+    try std.testing.expect(signals.summary.historyAvailable);
     try std.testing.expectEqual(@as(u32, 365), signals.summary.historyDays);
     try std.testing.expectEqual(@as(u32, 2000), signals.summary.historyCommitCap);
     try std.testing.expectEqual(@as(usize, 0), signals.summary.missingCoChanges.len);
+    try std.testing.expectEqual(@as(u32, 1), signals.summary.untestedFiles);
+    try std.testing.expectEqual(@as(u32, 0), signals.summary.highRiskPaths);
+    try std.testing.expectEqual(@as(u32, 0), signals.summary.escapeHatches);
     try std.testing.expectEqual(@as(usize, 1), signals.files.len);
     try std.testing.expectEqualStrings("src/App.java", signals.files[0].path);
-    try std.testing.expectEqual(@as(u32, 0), signals.files[0].riskScore);
-    try std.testing.expectEqual(@as(usize, 0), signals.files[0].riskReasons.len);
+    try std.testing.expectEqual(@as(u32, 8), signals.files[0].riskScore);
+    try std.testing.expectEqual(@as(usize, 1), signals.files[0].riskReasons.len);
+    try std.testing.expectEqualStrings("No test change", signals.files[0].riskReasons[0]);
+    try std.testing.expectEqual(false, signals.files[0].hasMatchingTestChange.?);
+    try std.testing.expectEqual(@as(u32, 0), signals.files[0].escapeHatchCount);
     try std.testing.expectEqual(@as(usize, 0), signals.files[0].functions.len);
     try std.testing.expectEqual(@as(usize, 0), signals.files[0].changedSymbols.len);
-    try std.testing.expectEqual(@as(usize, 0), signals.items.len);
+    try std.testing.expectEqual(@as(usize, 1), signals.items.len);
+    try std.testing.expectEqual(signals_schema.SignalCategory.test_gap, signals.items[0].category);
 }
 
 fn readReviewDocument(tmp: *std.testing.TmpDir, allocator: std.mem.Allocator, name: []const u8) !schema.ReviewDocument {
@@ -981,7 +989,8 @@ test "review defaults to deterministic-only with zero backend turns and schemaVe
 
     try std.testing.expectEqual(subject.ExitCode.ok, code);
     try std.testing.expectEqual(@as(usize, 0), mock.calls.load(.monotonic));
-    try std.testing.expect(std.mem.indexOf(u8, stdout.written(), "Signals: 0 high, 0 medium, 1 low, 0 noise, 0 promoted") != null);
+    const summary_line = "Signals: 0 high, 0 medium, 1 low, 0 noise, 1 promoted";
+    try std.testing.expect(std.mem.indexOf(u8, stdout.written(), summary_line) != null);
     try std.testing.expect(std.mem.indexOf(u8, stdout.written(), "findings") == null);
 
     var document = try readReviewDocument(&tmp, allocator, "review-deterministic.html");
@@ -1168,12 +1177,17 @@ test "persona prompts carry the deterministic brief only when AI review runs" {
     try std.testing.expect(std.mem.indexOf(
         u8,
         prompt,
-        "Signals: 0 high, 0 medium, 1 low, 0 noise, 0 promoted.",
+        "Signals: 0 high, 0 medium, 1 low, 0 noise, 1 promoted.",
     ) != null);
     try std.testing.expect(std.mem.indexOf(
         u8,
         prompt,
-        "Low-risk files:\n- src/App.java (score 0)",
+        "Low-risk files:\n- src/App.java (score 8): No test change",
+    ) != null);
+    try std.testing.expect(std.mem.indexOf(
+        u8,
+        prompt,
+        "- [suggestion] No test change for src/App.java (test_gap)",
     ) != null);
     try std.testing.expect(std.mem.indexOf(
         u8,
@@ -1260,7 +1274,7 @@ test "review --json emits output signals and reviews" {
     const signal_summary = signals.object.get("summary").?;
     try std.testing.expectEqual(@as(i64, 365), signal_summary.object.get("historyDays").?.integer);
     try std.testing.expectEqual(@as(usize, 1), signals.object.get("files").?.array.items.len);
-    try std.testing.expectEqual(@as(usize, 0), signals.object.get("items").?.array.items.len);
+    try std.testing.expectEqual(@as(usize, 1), signals.object.get("items").?.array.items.len);
 }
 
 test "user config.json review auto enables personas and legacy loop.json still works" {

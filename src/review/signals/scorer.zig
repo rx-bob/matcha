@@ -59,7 +59,7 @@ pub const RawFile = struct {
     escapeHatches: []const EscapeHatch = &.{},
     weakenedTests: []const WeakenedTest = &.{},
     maxFanIn: ?u32 = null,
-    changedSymbols: []const signals_schema.SymbolFanIn = &.{},
+    changedSymbols: []const signals_schema.FanInSymbol = &.{},
     functions: []const RawFunction = &.{},
 };
 
@@ -89,6 +89,7 @@ pub fn scoreAndPromote(
         config.thresholds,
     );
     errdefer allocator.free(co_changes);
+    errdefer freeCoChangesAlloc(allocator, co_changes);
 
     var summary: signals_schema.SignalsSummary = .{
         .highRiskFiles = 0,
@@ -174,6 +175,7 @@ fn filterCoChangesAlloc(
     std.debug.assert(missing_co_changes.len <= review_schema.max_records);
     var filtered: std.ArrayList(signals_schema.MissingCoChange) = .empty;
     errdefer filtered.deinit(allocator);
+    errdefer freeCoChangesAlloc(allocator, filtered.items);
     for (missing_co_changes) |co_change| {
         std.debug.assert(co_change.changedPath.len > 0);
         std.debug.assert(co_change.expectedPath.len > 0);
@@ -181,9 +183,30 @@ fn filterCoChangesAlloc(
         if (co_change.coChangeCount < thresholds.co_change_min_commits) continue;
         if (!pathInFiles(files, co_change.changedPath)) continue;
         if (duplicateCoChange(filtered.items, co_change)) continue;
-        try filtered.append(allocator, co_change);
+        const changed_path = try allocator.dupe(u8, co_change.changedPath);
+        errdefer allocator.free(changed_path);
+        const expected_path = try allocator.dupe(u8, co_change.expectedPath);
+        errdefer allocator.free(expected_path);
+        try filtered.append(allocator, .{
+            .changedPath = changed_path,
+            .expectedPath = expected_path,
+            .confidencePct = co_change.confidencePct,
+            .coChangeCount = co_change.coChangeCount,
+            .totalTouches = co_change.totalTouches,
+        });
     }
     return filtered.toOwnedSlice(allocator);
+}
+
+fn freeCoChangesAlloc(
+    allocator: std.mem.Allocator,
+    co_changes: []const signals_schema.MissingCoChange,
+) void {
+    std.debug.assert(co_changes.len <= review_schema.max_records);
+    for (co_changes) |co_change| {
+        allocator.free(co_change.changedPath);
+        allocator.free(co_change.expectedPath);
+    }
 }
 
 fn duplicateCoChange(
@@ -230,24 +253,38 @@ fn duplicateItemId(items: []const signals_schema.SignalItem, id: []const u8) boo
 
 fn dedupeSymbolsAlloc(
     allocator: std.mem.Allocator,
-    symbols: []const signals_schema.SymbolFanIn,
-) std.mem.Allocator.Error![]const signals_schema.SymbolFanIn {
+    symbols: []const signals_schema.FanInSymbol,
+) std.mem.Allocator.Error![]const signals_schema.FanInSymbol {
     std.debug.assert(symbols.len <= review_schema.max_records);
-    var unique: std.ArrayList(signals_schema.SymbolFanIn) = .empty;
+    var unique: std.ArrayList(signals_schema.FanInSymbol) = .empty;
     errdefer unique.deinit(allocator);
     try unique.ensureTotalCapacity(allocator, @intCast(symbols.len));
-    for (symbols) |symbol| {
-        std.debug.assert(symbol.line > 0);
+    for (symbols) |entry| {
+        std.debug.assert(entry.symbol.line > 0);
         var duplicate = false;
         for (unique.items) |prior| {
-            if (sameSymbol(prior, symbol)) {
+            if (sameSymbol(prior.symbol, entry.symbol)) {
                 duplicate = true;
                 break;
             }
         }
-        if (!duplicate) unique.appendAssumeCapacity(symbol);
+        if (!duplicate) unique.appendAssumeCapacity(entry);
     }
     return unique.toOwnedSlice(allocator);
+}
+
+fn convertChangedSymbolsAlloc(
+    allocator: std.mem.Allocator,
+    symbols: []const signals_schema.FanInSymbol,
+) std.mem.Allocator.Error![]const signals_schema.SymbolFanIn {
+    std.debug.assert(symbols.len <= review_schema.max_records);
+    if (symbols.len == 0) return &.{};
+    const converted = try allocator.alloc(signals_schema.SymbolFanIn, symbols.len);
+    for (symbols, converted) |entry, *symbol| {
+        std.debug.assert(entry.symbol.line > 0);
+        symbol.* = entry.symbol;
+    }
+    return converted;
 }
 
 fn sameSymbol(left: signals_schema.SymbolFanIn, right: signals_schema.SymbolFanIn) bool {
@@ -358,14 +395,16 @@ fn scoreFile(
 
     const functions = try convertFunctions(allocator, raw.functions);
     errdefer allocator.free(functions);
-    const changed_symbols = try dedupeSymbolsAlloc(allocator, raw.changedSymbols);
-    errdefer allocator.free(changed_symbols);
+    const fan_in_symbols = try dedupeSymbolsAlloc(allocator, raw.changedSymbols);
+    defer if (fan_in_symbols.len > 0) allocator.free(fan_in_symbols);
+    const changed_symbols = try convertChangedSymbolsAlloc(allocator, fan_in_symbols);
+    errdefer if (changed_symbols.len > 0) allocator.free(changed_symbols);
 
     var score: FileScore = .{ .allocator = allocator, .path = raw.path, .items = items };
     errdefer score.deinitReasons();
 
     const is_hotspot = raw.isHotspot orelse (churn_touches >= config.thresholds.hotspot_touches);
-    try promoteAll(&score, raw, changed_symbols, is_hotspot, missing_co_changes, config, summary);
+    try promoteAll(&score, raw, fan_in_symbols, is_hotspot, missing_co_changes, config, summary);
 
     const escape_hatch_count = score.escape_hatches +| emptyCatchTotal(raw.functions);
     const tier = tallySummary(&score, escape_hatch_count, summary);
@@ -436,7 +475,7 @@ fn tallySummary(
 fn promoteAll(
     score: *FileScore,
     raw: RawFile,
-    changed_symbols: []const signals_schema.SymbolFanIn,
+    changed_symbols: []const signals_schema.FanInSymbol,
     is_hotspot: bool,
     missing_co_changes: []const signals_schema.MissingCoChange,
     config: signals_config.ReviewConfig,
@@ -459,7 +498,7 @@ fn promoteAll(
 fn promoteFileSignals(
     score: *FileScore,
     raw: RawFile,
-    changed_symbols: []const signals_schema.SymbolFanIn,
+    changed_symbols: []const signals_schema.FanInSymbol,
     is_hotspot: bool,
     missing_co_changes: []const signals_schema.MissingCoChange,
     config: signals_config.ReviewConfig,
@@ -856,19 +895,15 @@ fn promoteCoChanges(
 fn promoteFanIn(
     score: *FileScore,
     raw: RawFile,
-    changed_symbols: []const signals_schema.SymbolFanIn,
+    changed_symbols: []const signals_schema.FanInSymbol,
     thresholds: signals_config.ThresholdConfig,
 ) std.mem.Allocator.Error!void {
     std.debug.assert(raw.path.len > 0);
     std.debug.assert(changed_symbols.len <= review_schema.max_records);
     var top_fan_in: u32 = 0;
-    var top_symbol: []const u8 = "fanin";
-    for (changed_symbols) |symbol| {
-        std.debug.assert(symbol.line > 0);
-        if (symbol.callerFiles > top_fan_in) {
-            top_fan_in = symbol.callerFiles;
-            top_symbol = symbol.symbolName;
-        }
+    for (changed_symbols) |entry| {
+        std.debug.assert(entry.symbol.line > 0);
+        if (entry.symbol.callerFiles > top_fan_in) top_fan_in = entry.symbol.callerFiles;
     }
     if (raw.maxFanIn) |fan_in| {
         if (fan_in > top_fan_in) top_fan_in = fan_in;
@@ -878,23 +913,8 @@ fn promoteFanIn(
     score.addPoints(top_fan_in *| weight_caller_file);
     try score.addReason("{d} callers", .{top_fan_in});
 
-    if (changed_symbols.len == 0) {
-        try score.promote(
-            .blast_radius,
-            .warning,
-            top_symbol,
-            null,
-            "{d} callers reach {s}",
-            .{ top_fan_in, score.path },
-            "Modified symbol is referenced from {d} other files.",
-            .{top_fan_in},
-            null,
-            null,
-        );
-        return;
-    }
-
-    for (changed_symbols) |symbol| {
+    for (changed_symbols) |entry| {
+        const symbol = entry.symbol;
         if (symbol.callerFiles < thresholds.fan_in_high) continue;
         const severity: review_schema.FindingSeverity =
             if (symbol.signatureOrDefChanged) .critical else .warning;
@@ -909,11 +929,11 @@ fn promoteFanIn(
             .{ symbol.symbolName, symbol.callerFiles, symbol.totalRefs },
             .{
                 .file = symbol.file,
-                .side = .new,
+                .side = entry.side,
                 .startLine = symbol.line,
                 .endLine = symbol.line,
             },
-            symbol.file,
+            null,
         );
     }
 }
