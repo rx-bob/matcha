@@ -98,6 +98,70 @@ fn reasonPresent(reasons: []const []const u8, expected: []const u8) bool {
     return false;
 }
 
+fn findCategory(items: []const schema.SignalItem, category: schema.SignalCategory) ?schema.SignalItem {
+    for (items) |item| {
+        if (item.category == category) return item;
+    }
+    return null;
+}
+
+fn runGit(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    cwd: []const u8,
+    argv: []const []const u8,
+) ![]u8 {
+    std.debug.assert(argv.len > 0);
+    std.debug.assert(cwd.len > 0);
+    const result = try std.process.run(allocator, io, .{
+        .argv = argv,
+        .cwd = .{ .path = cwd },
+        .stdout_limit = .limited(1024 * 1024),
+        .stderr_limit = .limited(1024 * 1024),
+    });
+    defer allocator.free(result.stderr);
+    errdefer allocator.free(result.stdout);
+    try std.testing.expect(result.term.success());
+    return result.stdout;
+}
+
+fn writeSourceFile(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    repo_dir: []const u8,
+    relative: []const u8,
+    source: []const u8,
+) !void {
+    std.debug.assert(relative.len > 0);
+    std.debug.assert(source.len > 0);
+    const path = try std.fs.path.join(allocator, &.{ repo_dir, relative });
+    defer allocator.free(path);
+    const parent = std.fs.path.dirname(path) orelse return error.InvalidPath;
+    try std.Io.Dir.cwd().createDirPath(io, parent);
+    const file = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = true });
+    defer file.close(io);
+    try file.writeStreamingAll(io, source);
+}
+
+fn baseTreeShaAlloc(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    repo_dir: []const u8,
+    relative: []const u8,
+) ![]u8 {
+    std.debug.assert(relative.len > 0);
+    std.debug.assert(repo_dir.len > 0);
+    const init = try runGit(allocator, io, repo_dir, &.{ "git", "init", "-q" });
+    defer allocator.free(init);
+    const staged = try runGit(allocator, io, repo_dir, &.{ "git", "add", "--", relative });
+    defer allocator.free(staged);
+    const tree = try runGit(allocator, io, repo_dir, &.{ "git", "write-tree" });
+    defer allocator.free(tree);
+    const sha = std.mem.trim(u8, tree, " \n");
+    std.debug.assert(sha.len == 40);
+    return allocator.dupe(u8, sha);
+}
+
 test "analyze counts distinct external caller files and total refs" {
     const allocator = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(allocator);
@@ -861,4 +925,163 @@ fn fanInAllocationProbe(allocator: std.mem.Allocator) !void {
     try std.testing.expectEqual(@as(usize, 1), result.files.len);
     try std.testing.expectEqual(@as(?u32, 1), result.files[0].maxFanIn);
     try std.testing.expect(result.files[0].changedSymbols[0].symbol.signatureOrDefChanged);
+}
+
+test "pipeline derives nav fan-in from ast function deltas" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(io, &root_buffer)];
+    const repo_dir = try std.fs.path.join(allocator, &.{ root, "repo" });
+    defer allocator.free(repo_dir);
+
+    const base_source =
+        "export function transfer(amount: number) {\n" ++
+        "  return amount;\n" ++
+        "}\n";
+    const head_source =
+        "export function transfer(amount: number, mode: string) {\n" ++
+        "  var total: number = amount;\n" ++
+        "  if (mode === \"fast\") {\n" ++
+        "    total += 1;\n" ++
+        "  }\n" ++
+        "  return total;\n" ++
+        "}\n";
+    const patch =
+        "diff --git a/src/transfer.ts b/src/transfer.ts\n" ++
+        "index 1111111..2222222 100644\n" ++
+        "--- a/src/transfer.ts\n" ++
+        "+++ b/src/transfer.ts\n" ++
+        "@@ -1,3 +1,7 @@\n" ++
+        "-export function transfer(amount: number) {\n" ++
+        "-  return amount;\n" ++
+        "-}\n" ++
+        "+export function transfer(amount: number, mode: string) {\n" ++
+        "+  var total: number = amount;\n" ++
+        "+  if (mode === \"fast\") {\n" ++
+        "+    total += 1;\n" ++
+        "+  }\n" ++
+        "+  return total;\n" ++
+        "+}\n";
+
+    try writeSourceFile(allocator, io, repo_dir, "src/transfer.ts", base_source);
+    const base_sha = try baseTreeShaAlloc(allocator, io, repo_dir, "src/transfer.ts");
+    defer allocator.free(base_sha);
+    try writeSourceFile(allocator, io, repo_dir, "src/transfer.ts", head_source);
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const caller_count: u32 = 12;
+    const caller_paths = try a.alloc([]const u8, caller_count);
+    for (caller_paths, 0..) |*path, index| {
+        path.* = try std.fmt.allocPrint(a, "src/Caller{d:0>2}.ts", .{index});
+    }
+    const paths = try a.alloc([]const u8, caller_count + 1);
+    paths[0] = "src/transfer.ts";
+    @memcpy(paths[1..], caller_paths);
+
+    const symbols = [_]nav.Symbol{.{
+        .name = "transfer",
+        .hover_md = "",
+        .external = false,
+        .def_file = 0,
+        .def_range = .{ .start_line = 0, .start_col = 16, .end_line = 6, .end_col = 1 },
+    }};
+    const specs = try a.alloc(OccurrenceSpec, caller_count + 1);
+    specs[0] = .{ .file = 0, .symbol = 0, .line = 1, .is_definition = true };
+    for (specs[1..], 0..) |*spec, index| {
+        spec.* = .{ .file = @intCast(index + 1), .symbol = 0, .line = 3 };
+    }
+    var head_nav = try buildSnapshot(a, paths, &symbols, specs);
+    defer head_nav.deinit(a);
+
+    var diff_files = [_]review_git.DiffFileSummary{.{
+        .oldPath = "src/transfer.ts",
+        .newPath = "src/transfer.ts",
+        .status = .modified,
+        .additions = 7,
+        .deletions = 3,
+    }};
+
+    var signals = try pipeline.analyze(a, io, .{
+        .repo_root = repo_dir,
+        .checkout_root = repo_dir,
+        .base_sha = base_sha,
+        .head_sha = "dddddddddddddddddddddddddddddddddddddddd",
+        .diff = .{ .rawPatch = patch, .files = &diff_files },
+        .config = .{},
+        .history = .{},
+        .head_nav = &head_nav,
+        .ast = .{},
+    });
+    defer signals.deinit(a);
+    try schema.validateSignals(&signals);
+    try schema.validateUniqueIds(allocator, signals.items);
+
+    try std.testing.expectEqual(@as(usize, 1), signals.files.len);
+    const file = signals.files[0];
+    try std.testing.expectEqualStrings("src/transfer.ts", file.path);
+    try std.testing.expectEqual(@as(usize, 1), file.functions.len);
+    const delta = file.functions[0];
+    try std.testing.expectEqualStrings("transfer", delta.name);
+    try std.testing.expectEqual(@as(u32, 1), delta.startLine);
+    try std.testing.expectEqual(@as(u32, 7), delta.endLine);
+    try std.testing.expect(delta.signatureChanged);
+    try std.testing.expect(delta.isPublic);
+    try std.testing.expectEqual(@as(u32, 1), delta.paramCountBefore);
+    try std.testing.expectEqual(@as(u32, 2), delta.paramCountAfter);
+    try std.testing.expectEqual(@as(?u32, 12), file.maxFanIn);
+    try std.testing.expectEqual(@as(usize, 1), file.changedSymbols.len);
+    const changed = file.changedSymbols[0];
+    try std.testing.expectEqualStrings("transfer", changed.symbolName);
+    try std.testing.expectEqual(@as(u32, 12), changed.callerFiles);
+    try std.testing.expectEqual(@as(u32, 12), changed.totalRefs);
+    try std.testing.expect(changed.signatureOrDefChanged);
+    try std.testing.expectEqual(@as(u32, 1), changed.line);
+
+    const blast = findCategory(signals.items, .blast_radius) orelse return error.MissingBlastRadius;
+    try std.testing.expectEqual(review_schema.FindingSeverity.critical, blast.severity);
+    try std.testing.expect(std.mem.indexOf(u8, blast.title, "12 callers of transfer") != null);
+    const anchor = blast.anchor orelse return error.MissingBlastRadiusAnchor;
+    try std.testing.expectEqualStrings("src/transfer.ts", anchor.file);
+    try std.testing.expectEqual(review_schema.AnchorSide.new, anchor.side);
+    try std.testing.expectEqual(@as(u32, 1), anchor.startLine);
+    try std.testing.expectEqual(@as(u32, 1), anchor.endLine);
+
+    var hunk_only = try pipeline.analyze(a, io, .{
+        .repo_root = repo_dir,
+        .checkout_root = repo_dir,
+        .base_sha = base_sha,
+        .head_sha = "ffffffffffffffffffffffffffffffffffffffff",
+        .diff = .{ .rawPatch = patch, .files = &diff_files },
+        .config = .{},
+        .history = .{},
+        .head_nav = &head_nav,
+    });
+    defer hunk_only.deinit(a);
+    try std.testing.expectEqual(@as(usize, 1), hunk_only.files.len);
+    try std.testing.expectEqual(@as(?u32, 12), hunk_only.files[0].maxFanIn);
+    try std.testing.expectEqual(@as(usize, 0), hunk_only.files[0].functions.len);
+    try std.testing.expect(!hunk_only.files[0].changedSymbols[0].signatureOrDefChanged);
+    const hunk_blast = findCategory(hunk_only.items, .blast_radius) orelse return error.MissingBlastRadius;
+    try std.testing.expectEqual(review_schema.FindingSeverity.warning, hunk_blast.severity);
+
+    var plain = try pipeline.analyze(a, io, .{
+        .repo_root = repo_dir,
+        .checkout_root = repo_dir,
+        .base_sha = base_sha,
+        .head_sha = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        .diff = .{ .rawPatch = patch, .files = &diff_files },
+        .config = .{},
+        .history = .{},
+    });
+    defer plain.deinit(a);
+    try std.testing.expectEqual(@as(usize, 1), plain.files.len);
+    try std.testing.expectEqual(@as(?u32, null), plain.files[0].maxFanIn);
+    try std.testing.expectEqual(@as(usize, 0), plain.files[0].changedSymbols.len);
+    try std.testing.expectEqual(@as(usize, 0), plain.files[0].functions.len);
 }
