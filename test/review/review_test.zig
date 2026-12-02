@@ -992,12 +992,76 @@ test "review defaults to deterministic-only with zero backend turns and schemaVe
     try std.testing.expectEqual(@as(usize, 0), mock.calls.load(.monotonic));
     const summary_line = "Signals: 0 high, 0 medium, 1 low, 0 noise, 1 promoted";
     try std.testing.expect(std.mem.indexOf(u8, stdout.written(), summary_line) != null);
+    const ai_off_hint = "AI review: off (set review.auto, pass --only, or choose --backend)\n";
+    try std.testing.expect(std.mem.indexOf(u8, stdout.written(), ai_off_hint) != null);
     try std.testing.expect(std.mem.indexOf(u8, stdout.written(), "findings") == null);
 
     var document = try readReviewDocument(&tmp, allocator, "review-deterministic.html");
     defer document.deinit(allocator);
     try expectDeterministicSignals(&document);
     try std.testing.expectEqual(@as(usize, 0), document.reviews.len);
+}
+
+test "explicit AI flags enable persona review without review.auto" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(io, &root_buffer)];
+    const repo_dir = try std.fs.path.join(allocator, &.{ root, "repo" });
+    defer allocator.free(repo_dir);
+    const base_sha = try seedTwoCommitRepo(&tmp, allocator, io, repo_dir);
+    defer allocator.free(base_sha);
+    const nav_cache = try std.fs.path.join(allocator, &.{ root, "nav-cache" });
+    defer allocator.free(nav_cache);
+
+    const cases = [_]struct { flags: []const []const u8, turns: usize, reviews: usize }{
+        .{ .flags = &.{ "--backend", "codex" }, .turns = 3, .reviews = 4 },
+        .{ .flags = &.{ "--model", "gpt-5-codex" }, .turns = 3, .reviews = 4 },
+        .{ .flags = &.{ "--reasoning", "low" }, .turns = 3, .reviews = 4 },
+        .{ .flags = &.{ "--timeout", "120" }, .turns = 3, .reviews = 4 },
+        .{ .flags = &.{ "--backend", "codex", "--only", "correctness" }, .turns = 1, .reviews = 1 },
+    };
+    var environment = std.process.Environ.Map.init(allocator);
+    defer environment.deinit();
+    for (cases, 0..) |case, index| {
+        const name = try std.fmt.allocPrint(allocator, "review-flag-{d}.html", .{index});
+        defer allocator.free(name);
+        const output = try std.fs.path.join(allocator, &.{ root, name });
+        defer allocator.free(output);
+        var args: std.ArrayList([]const u8) = .empty;
+        defer args.deinit(allocator);
+        try args.append(allocator, base_sha);
+        try args.appendSlice(allocator, &.{ "--no-index", "--quiet", "-o", output });
+        try args.appendSlice(allocator, case.flags);
+        var mock: BriefCaptureReviewer = .{ .checkout = repo_dir };
+        defer mock.deinit();
+        var stdout: std.Io.Writer.Allocating = .init(allocator);
+        defer stdout.deinit();
+        var stderr: std.Io.Writer.Allocating = .init(allocator);
+        defer stderr.deinit();
+        const code = try subject.runWithServices(
+            allocator,
+            io,
+            args.items,
+            &stdout.writer,
+            &stderr.writer,
+            &environment,
+            .{ .context = &mock, .runTurnFn = BriefCaptureReviewer.turn },
+            .{ .cwd = repo_dir, .nav_cache_root = nav_cache, .user_config_path = absent_user_config_path },
+        );
+        try std.testing.expectEqual(subject.ExitCode.ok, code);
+        try std.testing.expectEqual(case.turns, mock.calls.load(.monotonic));
+        const prompt = mock.prompt orelse return error.MissingCapturedPrompt;
+        const brief_header = "Deterministic signals context";
+        try std.testing.expect(std.mem.indexOf(u8, prompt, brief_header) != null);
+        const brief_signals = "Signals: 0 high, 0 medium, 1 low, 0 noise, 1 promoted.";
+        try std.testing.expect(std.mem.indexOf(u8, prompt, brief_signals) != null);
+        var document = try readReviewDocument(&tmp, allocator, name);
+        defer document.deinit(allocator);
+        try std.testing.expectEqual(case.reviews, document.reviews.len);
+    }
 }
 
 test "review indexes each side once when signals and embedded nav run together" {
@@ -1261,6 +1325,7 @@ test "review --json emits output signals and reviews" {
 
     try std.testing.expectEqual(subject.ExitCode.ok, code);
     try std.testing.expectEqual(@as(usize, 0), mock.calls.load(.monotonic));
+    try std.testing.expect(std.mem.indexOf(u8, stdout.written(), "AI review: off") == null);
 
     var parsed = try std.json.parseFromSlice(std.json.Value, allocator, stdout.written(), .{});
     defer parsed.deinit();

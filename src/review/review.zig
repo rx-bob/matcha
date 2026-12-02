@@ -197,7 +197,10 @@ fn runReview(
     defer if (ai_run) |*value| value.deinit();
     var signals_brief: ?[]const u8 = null;
     defer if (signals_brief) |brief| a.free(brief);
-    if (review_config.auto or options.only.len > 0) {
+    const ai_requested = options.only.len > 0 or options.backend != null or options.model != null or
+        options.reasoning_effort != null or options.timeout_explicit;
+    const ai_enabled = review_config.auto or ai_requested;
+    if (ai_enabled) {
         var resolved_personas = personas.resolve(a, io, source.repoRoot, null, options.only, stderr) catch |err| {
             try stderr.print("matcha review: cannot resolve personas: {s}\n", .{@errorName(err)});
             return .failure;
@@ -262,7 +265,7 @@ fn runReview(
         try stdout.print("{s}\n", .{output});
     } else {
         try stdout.print("Review written: {s}\n", .{output});
-        try writeSummary(stdout, reviews, document.signals);
+        try writeSummary(stdout, reviews, document.signals, ai_enabled);
     }
     try stdout.flush();
     const review_exit = exitCodeForReviews(reviews);
@@ -502,7 +505,12 @@ fn timestampSlugAlloc(allocator: std.mem.Allocator, timestamp: []const u8) ![]u8
     return result.toOwnedSlice(allocator);
 }
 
-fn writeSummary(writer: *std.Io.Writer, reviews: []const schema.PersonaReview, signals: ?signals_schema.ReviewSignals) !void {
+fn writeSummary(
+    writer: *std.Io.Writer,
+    reviews: []const schema.PersonaReview,
+    signals: ?signals_schema.ReviewSignals,
+    ai_enabled: bool,
+) !void {
     if (signals) |value| {
         try writer.print(
             "Signals: {d} high, {d} medium, {d} low, {d} noise, {d} promoted\n",
@@ -514,6 +522,9 @@ fn writeSummary(writer: *std.Io.Writer, reviews: []const schema.PersonaReview, s
                 value.items.len,
             },
         );
+    }
+    if (!ai_enabled) {
+        try writer.writeAll("AI review: off (set review.auto, pass --only, or choose --backend)\n");
     }
     for (reviews) |review| {
         try writer.print("{s}: {s} ({d} findings)", .{ review.personaName, @tagName(review.status), review.findings.len });
@@ -556,17 +567,18 @@ pub fn writeHelp(writer: *std.Io.Writer) !void {
         "Usage: matcha review <start-commit|pr-url> [options]\n" ++
             "       matcha review clean [--all] [--repo path]\n" ++
             "  -o, --output <path>       Review HTML output path\n" ++
-            "  --only <ids>              Comma-separated persona IDs\n" ++
-            "  --backend <codex|droid|agy> Default reviewer backend\n" ++
-            "  --model <name>            Default model\n" ++
-            "  --reasoning <level>       Default reasoning effort\n" ++
-            "  --timeout <seconds>       Per-persona timeout (default 300)\n" ++
+            "  --only <ids>              Comma-separated persona IDs (enables AI review)\n" ++
+            "  --backend <codex|droid|agy> Default reviewer backend (enables AI review)\n" ++
+            "  --model <name>            Default model (enables AI review)\n" ++
+            "  --reasoning <level>       Default reasoning effort (enables AI review)\n" ++
+            "  --timeout <seconds>       Per-persona timeout (default 300, enables AI review)\n" ++
             "  --scip <path>             SCIP index file for head commit\n" ++
             "  --base-scip <path>        SCIP index file for base commit\n" ++
             "  --no-index                Disable SCIP navigation indexing\n" ++
             "  --serve                   Serve artifact directory after review\n" ++
             "  --open                    Serve artifact and open browser\n" ++
-            "  --quiet | --json          Select concise output format\n",
+            "  --quiet | --json          Select concise output format\n" ++
+            "Defaults to deterministic-only signals; --only or an AI flag enables persona review.\n",
     );
 }
 
