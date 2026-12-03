@@ -1,18 +1,7 @@
-import { loadEmbeddedNav, type EmbeddedNav, type NavSide } from "./embeddedNav.ts"
 import type { AgentBackend } from "./reviewThreads.ts"
 import type { ReviewFinding } from "./reviewTypes.ts"
 
-export type { NavSide } from "./embeddedNav.ts"
-export type NavState = "idle" | "ready" | "sliced" | "unavailable"
-
-export interface ReviewStatusResponse {
-  available: boolean
-  checkoutExists: boolean
-  headReady?: boolean
-  baseReady?: boolean
-  nav?: { state: NavState; message?: string | null }
-  lsp: { state: NavState; language?: string; message?: string | null }
-}
+export type NavSide = "head" | "base"
 
 export interface ReviewFileResponse {
   path: string
@@ -20,34 +9,6 @@ export interface ReviewFileResponse {
   content: string
   lineCount: number
   truncated: boolean
-}
-
-export interface NavigationLocation {
-  path?: string
-  external?: boolean
-  startLine: number
-  startCol?: number
-  endLine?: number
-  endCol?: number
-  preview?: string
-}
-
-export interface LocationsResponse {
-  state: NavState
-  locations?: NavigationLocation[]
-  external?: boolean
-  symbolName?: string
-  markdown?: string
-  message?: string
-}
-
-export interface HoverResponse {
-  state: NavState
-  found?: boolean
-  external?: boolean
-  symbolName?: string
-  markdown?: string
-  message?: string
 }
 
 export interface DiscussRequest {
@@ -166,40 +127,16 @@ export function cachedFile(key: string): ReviewFileResponse | null {
 
 export function clearReviewFileCache(): void { fileCache.clear() }
 
-function sliceBoundaryMessage(
-  kind: "file" | "definition" | "references" | "hover",
-  path: string,
-  side: NavSide,
-  truncated: boolean,
-  reason?: string,
-): string {
-  if (reason) return `${reason}. Serve with matcha serve for full-repo navigation.`
-  if (truncated) {
-    const subject = kind === "file" ? `File "${path}"` : `Target for "${path}"`
-    return `${subject} is outside the embedded ${side} slice. Serve with matcha serve for full-repo navigation.`
-  }
-  return `"${path}" is not in the embedded ${side} navigation index. Serve with matcha serve for full-repo navigation.`
-}
-
 export function createReviewApi(
   artifact: string | null,
   baseUrl = "",
-  embedded: EmbeddedNav | null = loadEmbeddedNav(),
 ): {
   online: boolean
-  embedded: boolean
-  navAvailable: boolean
-  fetchStatus(side?: NavSide, path?: string, signal?: AbortSignal): Promise<ReviewStatusResponse>
   fetchFile(path: string, side?: NavSide, signal?: AbortSignal): Promise<ReviewFileResponse>
-  fetchDefinition(path: string | null, line: number, col: number, side?: NavSide, signal?: AbortSignal): Promise<LocationsResponse>
-  fetchReferences(path: string | null, line: number, col: number, side?: NavSide, signal?: AbortSignal): Promise<LocationsResponse>
-  fetchHover(path: string | null, line: number, col: number, side?: NavSide, signal?: AbortSignal): Promise<HoverResponse>
   fetchBackends(signal?: AbortSignal): Promise<BackendCatalogResponse>
   discussFinding(payload: DiscussRequest, signal?: AbortSignal): Promise<DiscussResponse>
 } {
   const online = typeof window !== "undefined" && window.location.protocol !== "file:" && artifact !== null
-  const hasEmbedded = embedded !== null
-  const navAvailable = hasEmbedded || online
   const url = (route: string, params: Record<string, string | undefined>) => {
     const query = new URLSearchParams({
       artifact: artifact ?? "",
@@ -217,134 +154,16 @@ export function createReviewApi(
     return response.json() as Promise<T>
   }
 
-  function checkAborted(signal?: AbortSignal) {
-    if (signal?.aborted) throw new DOMException("Navigation cancelled", "AbortError")
-  }
-
   return {
     online,
-    embedded: hasEmbedded,
-    navAvailable,
-    fetchStatus: async (side, path, signal) => {
-      if (online) {
-        const serverStatus = await get<ReviewStatusResponse>(url("status", { side, path }), signal)
-        if (!embedded) return serverStatus
-        const [headStatus, baseStatus] = await Promise.all([
-          embedded.getStatus("head"),
-          embedded.getStatus("base"),
-        ])
-        const headReady = Boolean(serverStatus.headReady) || headStatus.state !== "unavailable"
-        const baseReady = Boolean(serverStatus.baseReady) || baseStatus.state !== "unavailable"
-        const serverState = serverStatus.nav?.state ?? serverStatus.lsp.state
-        if (serverState === "unavailable") {
-          const embSide = side === "base" ? baseStatus : headStatus
-          if (embSide.state !== "unavailable") {
-            return {
-              ...serverStatus,
-              available: true,
-              headReady,
-              baseReady,
-              nav: { state: embSide.state, message: embSide.message },
-              lsp: { ...serverStatus.lsp, state: embSide.state, message: embSide.message },
-            }
-          }
-        }
-        return { ...serverStatus, headReady, baseReady }
-      }
-      if (embedded) {
-        checkAborted(signal)
-        const [headStatus, baseStatus] = await Promise.all([
-          embedded.getStatus("head"),
-          embedded.getStatus("base"),
-        ])
-        const headReady = headStatus.state !== "unavailable"
-        const baseReady = baseStatus.state !== "unavailable"
-        const target = side === "base" ? baseStatus : side === "head" ? headStatus : (headReady ? headStatus : baseStatus)
-        const message = target.message ?? (target.truncated ? `Embedded ${side ?? "head"} slice (${target.included_files}/${target.total_files} files)` : null)
-        return {
-          available: headReady || baseReady,
-          checkoutExists: false,
-          headReady,
-          baseReady,
-          nav: { state: target.state, message },
-          lsp: { state: target.state, message },
-        }
-      }
-      return {
-        available: false,
-        checkoutExists: false,
-        headReady: false,
-        baseReady: false,
-        nav: { state: "unavailable", message: "Serve with matcha serve for live source navigation" },
-        lsp: { state: "unavailable", message: "Serve with matcha serve for live source navigation" },
-      }
-    },
     fetchFile: async (path, side = "head", signal) => {
-      if (embedded) {
-        checkAborted(signal)
-        const emb = await embedded.getFile(path, side)
-        if (emb.inSlice && emb.file) return emb.file
-        if (!online) throw new Error(sliceBoundaryMessage("file", path, side, emb.truncated, emb.message))
-      }
-      if (!online) throw new Error("Serve with matcha serve for live source navigation")
+      if (!online) throw new Error("Serve with matcha serve to view full source files")
       const key = `${artifact}:${side}:${path}`
       const saved = cachedFile(key)
       if (saved) return saved
       const result = await get<ReviewFileResponse>(url("file", { path, side }), signal)
       cacheFile(key, result)
       return result
-    },
-    fetchDefinition: async (path, line, col, side = "head", signal) => {
-      if (!path) return { state: "unavailable", locations: [], message: "Missing source path" }
-      if (embedded) {
-        checkAborted(signal)
-        const emb = await embedded.getDefinition(path, line, col, side)
-        if (emb.inSlice) return emb
-        if (!online) {
-          return {
-            state: "unavailable",
-            locations: [],
-            message: sliceBoundaryMessage("definition", path, side, emb.truncated, emb.message),
-          }
-        }
-      }
-      if (!online) return { state: "unavailable", locations: [], message: "Serve with matcha serve for live source navigation" }
-      return get<LocationsResponse>(url("definition", { path, line: String(line), col: String(col), side }), signal)
-    },
-    fetchReferences: async (path, line, col, side = "head", signal) => {
-      if (!path) return { state: "unavailable", locations: [], message: "Missing source path" }
-      if (embedded) {
-        checkAborted(signal)
-        const emb = await embedded.getReferences(path, line, col, side)
-        if (emb.inSlice) return emb
-        if (!online) {
-          return {
-            state: "unavailable",
-            locations: [],
-            message: sliceBoundaryMessage("references", path, side, emb.truncated, emb.message),
-          }
-        }
-      }
-      if (!online) return { state: "unavailable", locations: [], message: "Serve with matcha serve for live source navigation" }
-      return get<LocationsResponse>(url("references", { path, line: String(line), col: String(col), side }), signal)
-    },
-    fetchHover: async (path, line, col, side = "head", signal) => {
-      if (!path) return { state: "unavailable", found: false, external: false, message: "Missing source path" }
-      if (embedded) {
-        checkAborted(signal)
-        const emb = await embedded.getHover(path, line, col, side)
-        if (emb.inSlice) return emb
-        if (!online) {
-          return {
-            state: "unavailable",
-            found: false,
-            external: false,
-            message: sliceBoundaryMessage("hover", path, side, emb.truncated, emb.message),
-          }
-        }
-      }
-      if (!online) return { state: "unavailable", found: false, external: false, message: "Serve with matcha serve for live source navigation" }
-      return get<HoverResponse>(url("hover", { path, line: String(line), col: String(col), side }), signal)
     },
     fetchBackends: async (signal) => {
       if (!online) return { available: false, backends: [] }

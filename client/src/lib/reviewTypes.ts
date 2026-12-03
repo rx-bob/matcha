@@ -18,7 +18,6 @@ export type ReviewSignalCategory =
   | "weakened_test"
   | "escape_hatch"
   | "high_risk_path"
-  | "blast_radius"
 
 export interface ReviewSource {
   kind: "commit_range" | "pr"
@@ -120,15 +119,6 @@ export interface FunctionDelta {
   emptyCatchAdded: number
 }
 
-export interface SymbolFanIn {
-  symbolName: string
-  file: string
-  line: number
-  callerFiles: number
-  totalRefs: number
-  signatureOrDefChanged: boolean
-}
-
 export interface FileSignals {
   path: string
   riskTier: ReviewRiskTier
@@ -140,9 +130,7 @@ export interface FileSignals {
   highRiskPathCategory?: ReviewHighRiskPathKind | null
   hasMatchingTestChange?: boolean | null
   escapeHatchCount: number
-  maxFanIn?: number | null
   functions: FunctionDelta[]
-  changedSymbols: SymbolFanIn[]
 }
 
 export interface SignalItem {
@@ -205,7 +193,7 @@ const noiseKinds = new Set<ReviewNoiseKind>(["lockfile", "generated", "rename_on
 const highRiskPathKinds = new Set<ReviewHighRiskPathKind>(["migration", "auth", "config", "ci", "schema"])
 const signalCategories = new Set<ReviewSignalCategory>([
   "complexity", "nesting", "function_length", "api_change", "hotspot", "missing_co_change",
-  "test_gap", "weakened_test", "escape_hatch", "high_risk_path", "blast_radius",
+  "test_gap", "weakened_test", "escape_hatch", "high_risk_path",
 ])
 const maxSignalRecords = 10_000
 const maxU32 = 4_294_967_295
@@ -225,17 +213,13 @@ const missingCoChangeKeys = new Set([
 ])
 const fileSignalsKeys = new Set([
   "path", "riskTier", "riskScore", "riskReasons", "noiseKind", "churnTouches", "isHotspot",
-  "highRiskPathCategory", "hasMatchingTestChange", "escapeHatchCount", "maxFanIn", "functions",
-  "changedSymbols",
+  "highRiskPathCategory", "hasMatchingTestChange", "escapeHatchCount", "functions",
 ])
 const functionDeltaKeys = new Set([
   "name", "startLine", "endLine", "cyclomaticBefore", "cyclomaticAfter", "cyclomaticDelta",
   "maxNestingBefore", "maxNestingAfter", "maxNestingDelta", "lineCountBefore", "lineCountAfter",
   "lineCountDelta", "paramCountBefore", "paramCountAfter", "signatureChanged", "isPublic",
   "emptyCatchAdded",
-])
-const symbolFanInKeys = new Set([
-  "symbolName", "file", "line", "callerFiles", "totalRefs", "signatureOrDefChanged",
 ])
 const signalItemKeys = new Set(["id", "category", "severity", "title", "reason", "anchor", "relatedPaths"])
 const anchorKeys = new Set(["file", "side", "startLine", "endLine"])
@@ -316,13 +300,6 @@ function validFunctionDelta(value: unknown): value is FunctionDelta {
     flag(value.signatureChanged) && flag(value.isPublic) && count(value.emptyCatchAdded)
 }
 
-function validSymbolFanIn(value: unknown): value is SymbolFanIn {
-  if (!record(value) || !onlyKeys(value, symbolFanInKeys)) return false
-  return nonEmptyString(value.symbolName) && nonEmptyString(value.file) &&
-    count(value.line) && value.line >= 1 && count(value.callerFiles) && count(value.totalRefs) &&
-    flag(value.signatureOrDefChanged)
-}
-
 function validFileSignals(value: unknown): value is FileSignals {
   if (!record(value) || !onlyKeys(value, fileSignalsKeys)) return false
   return nonEmptyString(value.path) && riskTiers.has(value.riskTier as ReviewRiskTier) &&
@@ -331,9 +308,8 @@ function validFileSignals(value: unknown): value is FileSignals {
     count(value.churnTouches) && flag(value.isHotspot) &&
     absentOr(value.highRiskPathCategory, (candidate) => highRiskPathKinds.has(candidate as ReviewHighRiskPathKind)) &&
     absentOr(value.hasMatchingTestChange, flag) &&
-    count(value.escapeHatchCount) && absentOr(value.maxFanIn, count) &&
-    listOf(value.functions, maxSignalRecords, validFunctionDelta) &&
-    listOf(value.changedSymbols, maxSignalRecords, validSymbolFanIn)
+    count(value.escapeHatchCount) &&
+    listOf(value.functions, maxSignalRecords, validFunctionDelta)
 }
 
 function validSignalItem(value: unknown): value is SignalItem {

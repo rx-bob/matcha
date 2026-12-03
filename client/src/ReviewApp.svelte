@@ -11,7 +11,6 @@
     LayoutGrid,
     ListCollapse,
     ListTree,
-    ScanLine,
     X,
   } from "@lucide/svelte";
   import mascot from "../../assets/mascot.svg?inline";
@@ -81,7 +80,6 @@
   let selectedLine = 0;
   let currentItemId: string | null = null;
   let showDismissed = false;
-  let inspectMode = false;
   let drawerOpen = false;
   let drawer: SourceDrawer;
   let filesOpen = false;
@@ -415,16 +413,6 @@
     void tick().then(() => drawer?.openLocation(location));
   }
 
-  function symbolClick(
-    path: string,
-    line: number,
-    col: number,
-    side: NavSide = "head",
-  ) {
-    drawerOpen = true;
-    void tick().then(() => drawer?.openSymbol(path, line, col, side));
-  }
-
   function stepItem(direction: "next" | "prev") {
     const pool = view === "diff" ? diffStepPool : workbenchActive;
     const item =
@@ -606,17 +594,6 @@
               <button type="button" aria-pressed={diffStyle === "unified"} onclick={() => (diffStyle = "unified")}>Unified</button>
               <button type="button" aria-pressed={diffStyle === "split"} onclick={() => (diffStyle = "split")}>Split</button>
             </div>
-            <button
-              class="icon-button"
-              type="button"
-              title={api.navAvailable ? "Inspect symbols" : "Embed SCIP navigation or run matcha serve to inspect symbols"}
-              aria-label="Inspect symbols"
-              aria-pressed={inspectMode}
-              disabled={!api.navAvailable}
-              onclick={() => (inspectMode = !inspectMode)}
-            >
-              <ScanLine size={16} strokeWidth={1.75} /><span class="action-label">Inspect symbols</span>
-            </button>
             {#if dismissedCount}
               <button
                 class="icon-button"
@@ -658,11 +635,7 @@
       {#if view === "diff"}
         {#if !api.online}
           <div class="offline-banner">
-            {#if api.embedded}
-              Offline review — embedded code navigation is active; run matcha serve for full-repo fallback and agent discussion.
-            {:else}
-              Serve with matcha serve for live source navigation and agent discussion.
-            {/if}
+            Serve with matcha serve to open full source files and discuss findings with an agent.
           </div>
         {/if}
         <div class="review-layout">
@@ -683,7 +656,6 @@
                 defaultExpanded={fileSignal?.riskTier !== "noise"}
                 {diffStyle}
                 allMode={mode === "all"}
-                {inspectMode}
                 reveal={selectedPath === file.path ? revealSequence : 0}
                 revealLine={selectedPath === file.path ? selectedLine : 0}
                 onRendered={diffRendered}
@@ -699,7 +671,6 @@
                 onThreadChange={(finding, patch) => updateThread(findingKey(finding), patch)}
                 onViewedChange={setViewed}
                 onOpenLocation={openLocation}
-                onSymbolClick={(path, line, col, kind) => symbolClick(path, line, col, kind === "old" ? "base" : "head")}
                 onStatusChange={setStatus}
               />
             {/each}
@@ -709,9 +680,7 @@
               bind:this={drawer}
               open={drawerOpen}
               {api}
-              {inspectMode}
               onClose={() => (drawerOpen = false)}
-              onSymbolClick={(path, line, col, side) => symbolClick(path, line, col, side)}
             />
           {/if}
         </div>

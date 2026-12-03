@@ -9,7 +9,7 @@ const v1_document_json =
 const v2_document_json =
     \\{"schemaVersion":2,"id":"pr-43","title":"Signals review","project":"billing","generatedAt":"2026-12-01T00:00:00Z","source":{"kind":"commit_range","repoRoot":"/r","checkoutRoot":"/r","baseRef":"main","baseSha":"a","headRef":"HEAD","headSha":"b","prUrl":null,"prNumber":null,"commits":[{"sha":"b","subject":"signals"}]},"diff":{"rawPatch":"","files":[{"oldPath":"src/OrderService.java","newPath":"src/OrderService.java","status":"modified","additions":9,"deletions":2}]},"reviews":[],
     \\"signals":{"summary":{"highRiskFiles":1,"mediumRiskFiles":0,"lowRiskFiles":0,"noiseFiles":0,"complexitySpikes":1,"missingCoChanges":[{"changedPath":"src/OrderService.java","expectedPath":"src/OrderServiceTest.java","confidencePct":72,"coChangeCount":18,"totalTouches":25}],"untestedFiles":1,"weakenedTests":0,"escapeHatches":0,"highRiskPaths":0,"historyAvailable":true,"historyDays":365,"historyCommitCap":2000},
-    \\"files":[{"path":"src/OrderService.java","riskTier":"high","riskScore":68,"riskReasons":["CC +7","Hotspot (18 touches)"],"noiseKind":null,"churnTouches":18,"isHotspot":true,"highRiskPathCategory":"auth","hasMatchingTestChange":false,"escapeHatchCount":0,"maxFanIn":12,"functions":[{"name":"capture","startLine":40,"endLine":96,"cyclomaticBefore":4,"cyclomaticAfter":11,"cyclomaticDelta":7,"maxNestingBefore":2,"maxNestingAfter":5,"maxNestingDelta":3,"lineCountBefore":30,"lineCountAfter":57,"lineCountDelta":27,"paramCountBefore":1,"paramCountAfter":2,"signatureChanged":true,"isPublic":true,"emptyCatchAdded":0}],"changedSymbols":[{"symbolName":"OrderService#capture","file":"src/OrderService.java","line":40,"callerFiles":12,"totalRefs":31,"signatureOrDefChanged":true}]}],
+    \\"files":[{"path":"src/OrderService.java","riskTier":"high","riskScore":68,"riskReasons":["CC +7","Hotspot (18 touches)"],"noiseKind":null,"churnTouches":18,"isHotspot":true,"highRiskPathCategory":"auth","hasMatchingTestChange":false,"escapeHatchCount":0,"functions":[{"name":"capture","startLine":40,"endLine":96,"cyclomaticBefore":4,"cyclomaticAfter":11,"cyclomaticDelta":7,"maxNestingBefore":2,"maxNestingAfter":5,"maxNestingDelta":3,"lineCountBefore":30,"lineCountAfter":57,"lineCountDelta":27,"paramCountBefore":1,"paramCountAfter":2,"signatureChanged":true,"isPublic":true,"emptyCatchAdded":0}]}],
     \\"items":[{"id":"sig:complexity:src/OrderService.java:capture","category":"complexity","severity":"warning","title":"Cyclomatic complexity +7 in capture","reason":"Complexity grew from 4 to 11.","anchor":{"file":"src/OrderService.java","side":"new","startLine":12,"endLine":12},"relatedPaths":["src/OrderService.java"]}]}}
 ;
 
@@ -142,9 +142,7 @@ test "review v2 documents with full signals round trip" {
     try std.testing.expectEqual(@as(usize, 1), signals.files.len);
     try std.testing.expectEqual(signals_subject.RiskTier.high, signals.files[0].riskTier);
     try std.testing.expectEqual(signals_subject.HighRiskPathKind.auth, signals.files[0].highRiskPathCategory.?);
-    try std.testing.expectEqual(@as(u32, 12), signals.files[0].maxFanIn.?);
     try std.testing.expectEqual(@as(i32, 7), signals.files[0].functions[0].cyclomaticDelta);
-    try std.testing.expectEqual(@as(u32, 12), signals.files[0].changedSymbols[0].callerFiles);
     try std.testing.expectEqual(@as(usize, 1), signals.items.len);
     try std.testing.expectEqual(signals_subject.SignalCategory.complexity, signals.items[0].category);
     try std.testing.expectEqual(subject.FindingSeverity.warning, signals.items[0].severity);
@@ -153,7 +151,6 @@ test "review v2 documents with full signals round trip" {
     defer allocator.free(serialized);
     try std.testing.expect(std.mem.indexOf(u8, serialized, "\"schemaVersion\":2") != null);
     try std.testing.expect(std.mem.indexOf(u8, serialized, "\"category\":\"complexity\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, serialized, "\"callerFiles\":12") != null);
 
     var reparsed = try subject.parseAndValidate(allocator, serialized);
     defer reparsed.deinit(allocator);

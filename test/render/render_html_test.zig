@@ -241,7 +241,7 @@ test "review HTML render embeds review JSON and client bundle" {
     const output_path = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/review.html", .{tmp.sub_path});
     defer allocator.free(output_path);
 
-    try writeReviewHtml(std.testing.io, output_path, "Review Fixture", "{\"schemaVersion\":1,\"title\":\"Review Fixture\"}", null);
+    try writeReviewHtml(std.testing.io, output_path, "Review Fixture", "{\"schemaVersion\":1,\"title\":\"Review Fixture\"}");
     const html = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, output_path, allocator, .limited(32 * 1024 * 1024));
     defer allocator.free(html);
 
@@ -263,7 +263,7 @@ test "review HTML renders sample review payload with early marker and safe patch
     const output_path = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/sample-review.html", .{tmp.sub_path});
     defer allocator.free(output_path);
 
-    try writeReviewHtml(std.testing.io, output_path, "Order review", @embedFile("../../examples/sample_review.json"), null);
+    try writeReviewHtml(std.testing.io, output_path, "Order review", @embedFile("../../examples/sample_review.json"));
     const html = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, output_path, allocator, .limited(32 * 1024 * 1024));
     defer allocator.free(html);
     const marker_pos = std.mem.indexOf(u8, html, "type=\"application/json\" id=\"review-data\"").?;
@@ -282,42 +282,13 @@ test "review HTML renderer escapes script-like JSON" {
     const output_path = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/review.html", .{tmp.sub_path});
     defer allocator.free(output_path);
 
-    try writeReviewHtml(std.testing.io, output_path, "Review", "{\"title\":\"</script><script>alert(1)</script>\"}", null);
+    try writeReviewHtml(std.testing.io, output_path, "Review", "{\"title\":\"</script><script>alert(1)</script>\"}");
     const html = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, output_path, allocator, .limited(32 * 1024 * 1024));
     defer allocator.free(html);
 
     try expectContains(html, "\\u003c/script>\\u003cscript>alert(1)\\u003c/script>");
     try expectMissing(html, "<script>alert(1)</script>");
     try expectMissing(html, "id=\"nav-data\"");
-}
-
-test "review HTML embeds nav-data script right after review-data when provided" {
-    const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const output_path = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/review-nav.html", .{tmp.sub_path});
-    defer allocator.free(output_path);
-
-    const sample_b64 = "H4sIAAAAAAAAA6tWKkktLlGyUlAqS8wpTtVRKi1OLUpVslIyNDQAAJ+h8rQdAAAA";
-    try writeReviewHtml(
-        std.testing.io,
-        output_path,
-        "Review With Nav",
-        "{\"schemaVersion\":1,\"title\":\"Review With Nav\"}",
-        sample_b64,
-    );
-    const html = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, output_path, allocator, .limited(32 * 1024 * 1024));
-    defer allocator.free(html);
-
-    const expected_tag = "  <script type=\"application/gzip+base64\" id=\"nav-data\">" ++ sample_b64 ++ "</script>\n";
-    try expectContains(html, expected_tag);
-
-    const review_pos = std.mem.indexOf(u8, html, "id=\"review-data\"").?;
-    const nav_pos = std.mem.indexOf(u8, html, "id=\"nav-data\"").?;
-    const title_pos = std.mem.indexOf(u8, html, "<title>Review With Nav</title>").?;
-    try std.testing.expect(review_pos < nav_pos);
-    try std.testing.expect(nav_pos < title_pos);
 }
 
 fn expectContains(haystack: []const u8, needle: []const u8) !void {

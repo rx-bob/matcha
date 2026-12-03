@@ -33,7 +33,6 @@ const fixture_json =
     \\      "highRiskPathCategory": "auth",
     \\      "hasMatchingTestChange": false,
     \\      "escapeHatchCount": 1,
-    \\      "maxFanIn": 12,
     \\      "functions": [
     \\        {
     \\          "name": "capture",
@@ -54,9 +53,6 @@ const fixture_json =
     \\          "isPublic": true,
     \\          "emptyCatchAdded": 0
     \\        }
-    \\      ],
-    \\      "changedSymbols": [
-    \\        { "symbolName": "OrderService#capture", "file": "src/OrderService.java", "line": 40, "callerFiles": 12, "totalRefs": 31, "signatureOrDefChanged": true }
     \\      ]
     \\    },
     \\    {
@@ -70,9 +66,7 @@ const fixture_json =
     \\      "highRiskPathCategory": null,
     \\      "hasMatchingTestChange": null,
     \\      "escapeHatchCount": 0,
-    \\      "maxFanIn": null,
-    \\      "functions": [],
-    \\      "changedSymbols": []
+    \\      "functions": []
     \\    }
     \\  ],
     \\  "items": [
@@ -115,8 +109,6 @@ test "signals round trip preserves the camel case wire contract" {
     try std.testing.expectEqual(schema.HighRiskPathKind.auth, parsed.value.files[0].highRiskPathCategory.?);
     try std.testing.expectEqual(@as(usize, 1), parsed.value.files[0].functions.len);
     try std.testing.expectEqual(@as(i32, 7), parsed.value.files[0].functions[0].cyclomaticDelta);
-    try std.testing.expectEqual(@as(usize, 1), parsed.value.files[0].changedSymbols.len);
-    try std.testing.expectEqual(@as(u32, 12), parsed.value.files[0].changedSymbols[0].callerFiles);
     try std.testing.expectEqual(@as(usize, 2), parsed.value.items.len);
     try std.testing.expectEqual(schema.SignalCategory.missing_co_change, parsed.value.items[1].category);
     try std.testing.expectEqual(review_schema.FindingSeverity.warning, parsed.value.items[0].severity);

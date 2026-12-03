@@ -38,7 +38,6 @@
   export let viewed = false;
   export let reveal = 0;
   export let revealLine = 0;
-  export let inspectMode = false;
   export let onRendered: (file: string) => void = () => {};
   export let statuses: Record<string, FindingTriageStatus> = {};
   export let threads: ReviewThreads = {};
@@ -58,12 +57,6 @@
     label: string;
     side?: NavSide;
   }) => void = () => {};
-  export let onSymbolClick: (
-    file: string,
-    line: number,
-    col: number,
-    kind: "new" | "old",
-  ) => void = () => {};
   export let onStatusChange: (
     id: string,
     status: FindingTriageStatus | null,
@@ -120,7 +113,6 @@
   $: metricBars = functionMetricBars(
     fileSignals?.functions ?? [],
     parsedDiff ? hunkRanges(parsedDiff) : [],
-    fileSignals?.changedSymbols ?? [],
   );
   $: annotationTargets = findAnnotationTargets(visibleFindings, visibleSignals, metricBars, parsedDiff);
   $: annotations = annotationTargets.annotations;
@@ -287,18 +279,6 @@
     annotationComponents.clear();
   }
 
-  function tokenColumn(token: {
-    tokenElement?: Element;
-    lineCharStart: number;
-  }): number {
-    const line = token.tokenElement?.closest("[data-line]");
-    if (!line || !token.tokenElement) return token.lineCharStart + 1;
-    const range = document.createRange();
-    range.selectNodeContents(line);
-    range.setEndBefore(token.tokenElement);
-    return range.toString().length + 1;
-  }
-
   function highlightFindingLines(node: HTMLElement | null | undefined) {
     if (!node) return;
     const root = node.shadowRoot ?? node;
@@ -360,18 +340,6 @@
         theme: { light: "github-light", dark: "github-dark" },
         renderAnnotation,
         onPostRender: (node) => highlightFindingLines(node),
-        onTokenClick: (token, event) => {
-          if (!event.metaKey && !event.ctrlKey && !inspectMode) return;
-          event.preventDefault();
-          const kind = token.side === "additions" ? "new" : "old";
-          const targetPath = kind === "old" ? (file.summary.oldPath || file.path) : (file.summary.newPath || file.path);
-          onSymbolClick(
-            targetPath,
-            token.lineNumber,
-            tokenColumn(token),
-            kind,
-          );
-        },
       });
       host.replaceChildren();
       instance.render({
@@ -487,9 +455,6 @@
       <div class="file-badges">
         {#if fileSignals.isHotspot}
           <span class="badge">Hotspot: {fileSignals.churnTouches} touches</span>
-        {/if}
-        {#if fileSignals.maxFanIn}
-          <span class="badge">Max fan-in: {fileSignals.maxFanIn} callers</span>
         {/if}
         {#if fileSignals.hasMatchingTestChange === false}
           <span class="badge">No test change</span>

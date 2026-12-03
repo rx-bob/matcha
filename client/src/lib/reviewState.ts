@@ -38,7 +38,6 @@ const signalCategories = new Set<ReviewSignalCategory>([
   "weakened_test",
   "escape_hatch",
   "high_risk_path",
-  "blast_radius",
 ])
 
 export function isReviewViewId(value: string): value is ReviewViewId {

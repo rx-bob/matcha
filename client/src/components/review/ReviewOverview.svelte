@@ -52,10 +52,7 @@
     : []
 
   function spikeChips(spike: StructuralSpike) {
-    const fanIn = signalsMap.get(spike.path)?.changedSymbols.find(
-      (symbol) => symbol.line >= spike.fn.startLine && symbol.line <= spike.fn.endLine,
-    ) ?? null
-    return formatFunctionMetricChips(spike.fn, fanIn)
+    return formatFunctionMetricChips(spike.fn)
   }
 </script>
 

@@ -72,9 +72,7 @@ function fileSignals(path: string, patch: Partial<FileSignals> = {}): FileSignal
     highRiskPathCategory: null,
     hasMatchingTestChange: null,
     escapeHatchCount: 0,
-    maxFanIn: null,
     functions: [],
-    changedSymbols: [],
     ...patch,
   }
 }
@@ -262,14 +260,13 @@ describe("reviewSignals", () => {
       signatureChanged: true,
       emptyCatchAdded: 1,
     })
-    expect(formatFunctionMetricChips(delta, {
-      symbolName: "Order#capture",
-      file: "src/a.ts",
-      line: 40,
-      callerFiles: 14,
-      totalRefs: 31,
-      signatureOrDefChanged: true,
-    })).toEqual(["CC 4→11 (+7)", "Nesting 2→5", "+24 lines", "API changed", "14 callers", "empty catch"])
+    expect(formatFunctionMetricChips(delta)).toEqual([
+      "CC 4→11 (+7)",
+      "Nesting 2→5",
+      "+24 lines",
+      "API changed",
+      "empty catch",
+    ])
     expect(formatFunctionMetricChips(fn("quiet", 1))).toEqual(["CC 4→4"])
     expect(formatFunctionMetricChips(fn("shrunk", 1, { lineCountDelta: -6 }))).toEqual(["CC 4→4", "−6 lines"])
   })
@@ -354,30 +351,21 @@ describe("reviewSignals", () => {
     })
     const twin = fn("captureTwin", 3, { endLine: 60, cyclomaticAfter: 6, cyclomaticDelta: 2 })
     const shallow = fn("settle", 40, { endLine: 44 })
-    const fanIn = [{
-      symbolName: "Order#capture",
-      file: "src/a.ts",
-      line: 12,
-      callerFiles: 14,
-      totalRefs: 31,
-      signatureOrDefChanged: true,
-    }]
     const bars = functionMetricBars(
       [deep, twin, shallow],
       [{ additionStart: 39, additionCount: 6, firstAdditionLine: 40 }],
-      fanIn,
     )
     expect(bars).toEqual([
       {
         line: 40,
         label: "capture",
-        chips: ["CC 4→11 (+7)", "Nesting 2→5", "+24 lines", "API changed", "14 callers", "empty catch"],
+        chips: ["CC 4→11 (+7)", "Nesting 2→5", "+24 lines", "API changed", "empty catch"],
         clamped: true,
       },
       {
         line: 40,
         label: "captureTwin",
-        chips: ["CC 4→6 (+2)", "14 callers"],
+        chips: ["CC 4→6 (+2)"],
         clamped: true,
       },
       {
@@ -387,7 +375,7 @@ describe("reviewSignals", () => {
         clamped: false,
       },
     ])
-    expect(functionMetricBars([deep, { ...deep }], [{ additionStart: 39, additionCount: 6 }], fanIn)).toHaveLength(1)
+    expect(functionMetricBars([deep, { ...deep }], [{ additionStart: 39, additionCount: 6 }])).toHaveLength(1)
     expect(functionMetricBars([], [])).toEqual([])
   })
 
@@ -425,7 +413,7 @@ describe("reviewSignals", () => {
       { category: "high_risk_path", label: "High-risk path", count: 1 },
     ])
     expect(signalCategoryCounts([])).toEqual([])
-    expect(signalCategoryLabels.blast_radius).toBe("Blast radius")
+    expect(signalCategoryLabels.high_risk_path).toBe("High-risk path")
   })
 
   it("builds risk-ordered matrix rows with viewed state from either side of a rename", () => {

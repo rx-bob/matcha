@@ -33,7 +33,6 @@ test {
     _ = @import("review/signals/diff_heuristics_test.zig");
     _ = @import("review/signals/git_history_test.zig");
     _ = @import("review/signals/pipeline_test.zig");
-    _ = @import("review/signals/scip_fanin_test.zig");
     _ = @import("review/review_personas_test.zig");
     _ = @import("review/review_git_test.zig");
     _ = @import("review/review_discuss_test.zig");
@@ -53,13 +52,4 @@ test {
 test {
     _ = @import("review/review_pr_test.zig");
     _ = @import("review/review_worktree_test.zig");
-}
-
-test {
-    _ = @import("nav/nav_index_test.zig");
-    _ = @import("nav/scip_proto_test.zig");
-    _ = @import("nav/scip_compile_test.zig");
-    _ = @import("nav/nav_store_test.zig");
-    _ = @import("nav/nav_slice_test.zig");
-    _ = @import("nav/scip_runner_test.zig");
 }

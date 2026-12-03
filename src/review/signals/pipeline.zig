@@ -1,12 +1,10 @@
 const std = @import("std");
-const nav_index = @import("../../nav/nav_index.zig");
 const review_git = @import("../review_git.zig");
 const review_schema = @import("../review_schema.zig");
 const diff_heuristics = @import("diff_heuristics.zig");
 const git_history = @import("git_history.zig");
 const signals_config = @import("config.zig");
 const signals_schema = @import("schema.zig");
-const scip_fanin = @import("scip_fanin.zig");
 const scorer = @import("scorer.zig");
 const ts_metrics = @import("ts_metrics.zig");
 const ts_runtime = @import("ts_runtime.zig");
@@ -42,8 +40,6 @@ pub const Request = struct {
     config: signals_config.ReviewConfig,
     git_program: []const u8 = "git",
     git_runner: ?review_git.GitRunner = null,
-    head_nav: ?*const nav_index.Snapshot = null,
-    base_nav: ?*const nav_index.Snapshot = null,
     history: ?HistoryAnalysis = null,
     heuristics: []const FileHeuristic = &.{},
     function_metrics: []const FunctionMetrics = &.{},
@@ -75,23 +71,12 @@ pub fn analyze(
         };
     }
 
-    var computed_heuristics: ?diff_heuristics.PatchAnalysis = null;
+    var computed_heuristics: ?diff_heuristics.HeuristicsResult = null;
     defer if (computed_heuristics) |*result| result.deinit(allocator);
-    var owned_hunk_ranges: ?[]const diff_heuristics.HunkRange = null;
-    defer if (owned_hunk_ranges) |ranges| {
-        if (ranges.len > 0) allocator.free(ranges);
-    };
-    var hunk_ranges: []const diff_heuristics.HunkRange = &.{};
-    const has_nav = request.head_nav != null or request.base_nav != null;
-    const heuristics: []const FileHeuristic = if (request.heuristics.len > 0) blk: {
-        if (has_nav) {
-            owned_hunk_ranges = try diff_heuristics.hunkRangesAlloc(allocator, request.diff);
-            hunk_ranges = owned_hunk_ranges.?;
-        }
-        break :blk request.heuristics;
-    } else blk: {
-        computed_heuristics = try diff_heuristics.analyzePatch(allocator, request.diff);
-        hunk_ranges = computed_heuristics.?.hunk_ranges;
+    const heuristics: []const FileHeuristic = if (request.heuristics.len > 0)
+        request.heuristics
+    else blk: {
+        computed_heuristics = try diff_heuristics.analyze(allocator, request.diff);
         break :blk computed_heuristics.?.files;
     };
 
@@ -138,25 +123,6 @@ pub fn analyze(
     defer metrics_index.deinit(allocator);
     try indexPaths(allocator, &metrics_index, metrics);
 
-    var computed_fan_in: ?scip_fanin.Result = null;
-    defer if (computed_fan_in) |*result| result.deinit(allocator);
-    if (has_nav) {
-        const function_deltas = try functionDeltasAlloc(allocator, metrics);
-        defer if (function_deltas.len > 0) allocator.free(function_deltas);
-        computed_fan_in = try scip_fanin.analyze(
-            allocator,
-            request.head_nav,
-            request.base_nav,
-            request.diff.files,
-            hunk_ranges,
-            function_deltas,
-        );
-    }
-
-    var fan_in_index: std.StringHashMapUnmanaged(u32) = .empty;
-    defer fan_in_index.deinit(allocator);
-    if (computed_fan_in) |result| try indexPaths(allocator, &fan_in_index, result.files);
-
     applyIndexes(
         raw_files,
         history,
@@ -166,7 +132,6 @@ pub fn analyze(
         metrics,
         metrics_index,
     );
-    applyFanIn(raw_files, computed_fan_in, fan_in_index);
 
     return scorer.scoreAndPromote(allocator, .{
         .files = raw_files,
@@ -187,54 +152,6 @@ fn changedPathsAlloc(
         path.* = diffPath(file);
     }
     return paths;
-}
-
-fn applyFanIn(
-    raw_files: []scorer.RawFile,
-    computed_fan_in: ?scip_fanin.Result,
-    fan_in_index: std.StringHashMapUnmanaged(u32),
-) void {
-    std.debug.assert(raw_files.len <= std.math.maxInt(u32));
-    const result = computed_fan_in orelse return;
-    std.debug.assert(fan_in_index.count() <= result.files.len);
-    for (raw_files) |*raw| {
-        const position = fan_in_index.get(raw.path) orelse continue;
-        const fan_in = result.files[position];
-        raw.maxFanIn = fan_in.maxFanIn;
-        raw.changedSymbols = fan_in.changedSymbols;
-    }
-}
-
-fn functionDeltasAlloc(
-    allocator: std.mem.Allocator,
-    metrics: []const FunctionMetrics,
-) std.mem.Allocator.Error![]const scip_fanin.FunctionDelta {
-    std.debug.assert(metrics.len <= review_schema.max_records);
-    var total: usize = 0;
-    for (metrics) |entry| {
-        if (entry.functions.len > review_schema.max_records - total) {
-            total = review_schema.max_records;
-            break;
-        }
-        total += entry.functions.len;
-    }
-    if (total == 0) return &.{};
-    const deltas = try allocator.alloc(scip_fanin.FunctionDelta, total);
-    var filled: usize = 0;
-    outer: for (metrics) |entry| {
-        for (entry.functions) |function| {
-            if (filled == deltas.len) break :outer;
-            deltas[filled] = .{
-                .path = entry.path,
-                .startLine = function.startLine,
-                .endLine = function.endLine,
-                .signatureChanged = function.signatureChanged,
-            };
-            filled += 1;
-        }
-    }
-    std.debug.assert(filled == deltas.len);
-    return deltas;
 }
 
 fn applyIndexes(
@@ -374,7 +291,6 @@ pub const brief_max_reason_bytes: usize = 88;
 pub const brief_max_field_bytes: usize = 128;
 pub const brief_max_functions: usize = 8;
 pub const brief_max_co_changes: usize = 4;
-pub const brief_max_symbols: usize = 4;
 pub const brief_max_items: usize = 12;
 pub const brief_max_line_bytes: usize = 640;
 
@@ -409,7 +325,6 @@ pub fn formatPromptBriefAlloc(
     );
     try writeBriefFunctions(&builder, signals.files);
     try writeBriefCoChanges(&builder, signals.summary.missingCoChanges);
-    try writeBriefSymbols(&builder, signals.files);
     try writeBriefFiles(&builder, signals.files, .low, brief_max_low_files, "Low-risk files:");
     return builder.output.toOwnedSlice(allocator);
 }
@@ -417,7 +332,6 @@ pub fn formatPromptBriefAlloc(
 const BriefRank = struct {
     tier: signals_schema.RiskTier,
     score: u32,
-    fan_in: u32,
     file: usize,
     entry: usize,
 
@@ -427,7 +341,6 @@ const BriefRank = struct {
         const right_tier: u8 = @backingInt(right.tier);
         if (left_tier != right_tier) return left_tier < right_tier;
         if (left.score != right.score) return left.score > right.score;
-        if (left.fan_in != right.fan_in) return left.fan_in > right.fan_in;
         if (left.file != right.file) return left.file < right.file;
         return left.entry < right.entry;
     }
@@ -562,7 +475,6 @@ fn writeBriefFiles(
         insertRanked(picks[0..max_files], &count, .{
             .tier = tier,
             .score = file.riskScore,
-            .fan_in = 0,
             .file = index,
             .entry = 0,
         });
@@ -617,7 +529,6 @@ fn writeBriefFunctions(
             insertRanked(picks[0..], &count, .{
                 .tier = file.riskTier,
                 .score = file.riskScore,
-                .fan_in = 0,
                 .file = file_index,
                 .entry = function_index,
             });
@@ -681,38 +592,6 @@ fn writeBriefCoChanges(
             co_change.coChangeCount,
             co_change.totalTouches,
         });
-        try builder.commit();
-    }
-}
-
-fn writeBriefSymbols(
-    builder: *BriefBuilder,
-    files: []const signals_schema.FileSignals,
-) std.mem.Allocator.Error!void {
-    std.debug.assert(files.len <= review_schema.max_records);
-    var picks: [brief_max_symbols]BriefRank = undefined;
-    var count: usize = 0;
-    for (files, 0..) |file, file_index| {
-        if (file.riskTier == .noise) continue;
-        for (file.changedSymbols, 0..) |symbol, symbol_index| {
-            insertRanked(picks[0..], &count, .{
-                .tier = file.riskTier,
-                .score = file.riskScore,
-                .fan_in = symbol.callerFiles,
-                .file = file_index,
-                .entry = symbol_index,
-            });
-        }
-    }
-    if (count == 0) return;
-    builder.beginSection("High fan-in symbols:");
-    for (picks[0..count]) |pick| {
-        const symbol = files[pick.file].changedSymbols[pick.entry];
-        builder.append("- ");
-        builder.appendField(symbol.symbolName);
-        builder.append(" (");
-        builder.appendField(symbol.file);
-        builder.print(":{d}): {d} callers", .{ symbol.line, symbol.callerFiles });
         try builder.commit();
     }
 }

@@ -40,7 +40,6 @@ const signals = {
       highRiskPathCategory: "auth",
       hasMatchingTestChange: false,
       escapeHatchCount: 1,
-      maxFanIn: 12,
       functions: [{
         name: "capture",
         startLine: 40,
@@ -60,7 +59,6 @@ const signals = {
         isPublic: true,
         emptyCatchAdded: 0,
       }],
-      changedSymbols: [{ symbolName: "Order#capture", file: "src/Order.java", line: 40, callerFiles: 12, totalRefs: 31, signatureOrDefChanged: true }],
     },
     {
       path: "assets/generated/client.js",
@@ -73,9 +71,7 @@ const signals = {
       highRiskPathCategory: null,
       hasMatchingTestChange: null,
       escapeHatchCount: 0,
-      maxFanIn: null,
       functions: [],
-      changedSymbols: [],
     },
   ],
   items: [
@@ -161,7 +157,6 @@ describe("parseReviewData signals", () => {
     expect(parsed.signals?.summary.missingCoChanges[0].confidencePct).toBe(72)
     expect(parsed.signals?.files[0].riskTier).toBe("high")
     expect(parsed.signals?.files[0].functions[0].cyclomaticDelta).toBe(7)
-    expect(parsed.signals?.files[0].changedSymbols[0].callerFiles).toBe(12)
     expect(parsed.signals?.files[1].noiseKind).toBe("formatting_only")
     expect(parsed.signals?.items[0].category).toBe("complexity")
     expect(parsed.signals?.items[1].category).toBe("missing_co_change")
@@ -181,8 +176,6 @@ describe("parseReviewData signals", () => {
     expect(() => parseReviewData(withSignals((draft) => { draft.files[0].riskTier = "severe" })))
       .toThrow("Invalid review document")
     expect(() => parseReviewData(withSignals((draft) => { draft.items[0].category = "unknown" })))
-      .toThrow("Invalid review document")
-    expect(() => parseReviewData(withSignals((draft) => { draft.files[0].changedSymbols[0].signatureOrDefChanged = "yes" })))
       .toThrow("Invalid review document")
     expect(() => parseReviewData(withSignals((draft) => { draft.items[1].id = draft.items[0].id })))
       .toThrow("Invalid review document")
@@ -216,8 +209,6 @@ describe("parseReviewData signals", () => {
       .toThrow("Invalid review document")
     expect(() => parseReviewData(withSignals((draft) => { draft.files[0].functions[0].name = "" })))
       .toThrow("Invalid review document")
-    expect(() => parseReviewData(withSignals((draft) => { draft.files[0].changedSymbols[0].file = "" })))
-      .toThrow("Invalid review document")
     expect(() => parseReviewData(withSignals((draft) => { draft.summary.missingCoChanges[0].expectedPath = "" })))
       .toThrow("Invalid review document")
   })
@@ -233,8 +224,6 @@ describe("parseReviewData signals", () => {
       .toThrow("Invalid review document")
     expect(() => parseReviewData(withSignals((draft) => { draft.files[0].functions[0].extra = 1 })))
       .toThrow("Invalid review document")
-    expect(() => parseReviewData(withSignals((draft) => { draft.files[0].changedSymbols[0].extra = 1 })))
-      .toThrow("Invalid review document")
     expect(() => parseReviewData(withSignals((draft) => { draft.items[0].extra = 1 })))
       .toThrow("Invalid review document")
   })
@@ -249,8 +238,6 @@ describe("parseReviewData signals", () => {
     expect(() => parseReviewData(withSignals((draft) => { draft.files[0].riskReasons = new Array(10_001).fill("CC +7") })))
       .toThrow("Invalid review document")
     expect(() => parseReviewData(withSignals((draft) => { draft.files[0].functions = new Array(10_001).fill(draft.files[0].functions[0]) })))
-      .toThrow("Invalid review document")
-    expect(() => parseReviewData(withSignals((draft) => { draft.files[0].changedSymbols = new Array(10_001).fill(draft.files[0].changedSymbols[0]) })))
       .toThrow("Invalid review document")
     expect(() => parseReviewData(withSignals((draft) => { draft.items[0].relatedPaths = new Array(10_001).fill("src/Order.java") })))
       .toThrow("Invalid review document")
@@ -276,15 +263,11 @@ describe("parseReviewData signals", () => {
       .toThrow("Invalid review document")
     expect(() => parseReviewData(withSignals((draft) => { draft.files[0].riskScore = 4_294_967_296 })))
       .toThrow("Invalid review document")
-    expect(() => parseReviewData(withSignals((draft) => { draft.files[0].maxFanIn = 4_294_967_296 })))
-      .toThrow("Invalid review document")
     expect(() => parseReviewData(withSignals((draft) => { draft.files[0].churnTouches = -1 })))
       .toThrow("Invalid review document")
     expect(() => parseReviewData(withSignals((draft) => { draft.files[0].functions[0].startLine = 4_294_967_296 })))
       .toThrow("Invalid review document")
     expect(() => parseReviewData(withSignals((draft) => { draft.files[0].functions[0].cyclomaticDelta = 4_294_967_296 })))
-      .toThrow("Invalid review document")
-    expect(() => parseReviewData(withSignals((draft) => { draft.files[0].changedSymbols[0].callerFiles = 4_294_967_296 })))
       .toThrow("Invalid review document")
     expect(() => parseReviewData(withSignals((draft) => { draft.summary.historyDays = 4_294_967_296 })))
       .toThrow("Invalid review document")

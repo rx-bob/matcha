@@ -3,19 +3,15 @@ const subject = @import("../../src/review/review.zig");
 const cli = @import("../../src/cli.zig");
 const schema = @import("../../src/review/review_schema.zig");
 const signals_schema = @import("../../src/review/signals/schema.zig");
-const nav_slice = @import("../../src/nav/nav_slice.zig");
-const nav_store = @import("../../src/nav/nav_store.zig");
-const scip_proto = @import("../../src/nav/scip_proto.zig");
-const scip_runner = @import("../../src/nav/scip_runner.zig");
 
 test "review help documents local ranges and PR links" {
     var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer output.deinit();
     try subject.writeHelp(&output.writer);
     try std.testing.expect(std.mem.indexOf(u8, output.written(), "<start-commit|pr-url>") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output.written(), "--scip") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output.written(), "--base-scip") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output.written(), "--no-index") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "--scip") == null);
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "--base-scip") == null);
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "--no-index") == null);
     try std.testing.expect(std.mem.indexOf(u8, output.written(), "--read-only") == null);
 }
 
@@ -181,235 +177,7 @@ fn commitAll(allocator: std.mem.Allocator, io: std.Io, repo_root: []const u8, ms
     return allocator.dupe(u8, trimmed);
 }
 
-const ScipProtoBuilder = struct {
-    buf: std.ArrayList(u8) = .empty,
-
-    fn deinit(self: *ScipProtoBuilder, allocator: std.mem.Allocator) void {
-        self.buf.deinit(allocator);
-    }
-
-    fn appendVarint(self: *ScipProtoBuilder, allocator: std.mem.Allocator, value: u64) !void {
-        var v = value;
-        while (v >= 0x80) {
-            try self.buf.append(allocator, @as(u8, @truncate(v)) | 0x80);
-            v >>= 7;
-        }
-        try self.buf.append(allocator, @truncate(v));
-    }
-
-    fn appendInt32(self: *ScipProtoBuilder, allocator: std.mem.Allocator, value: i32) !void {
-        const extended: i64 = value;
-        try self.appendVarint(allocator, @bitCast(extended));
-    }
-
-    fn appendTag(self: *ScipProtoBuilder, allocator: std.mem.Allocator, field_number: u32, wire_type: scip_proto.WireType) !void {
-        const tag = (@as(u64, field_number) << 3) | @backingInt(wire_type);
-        try self.appendVarint(allocator, tag);
-    }
-
-    fn appendBytesField(self: *ScipProtoBuilder, allocator: std.mem.Allocator, field_number: u32, bytes: []const u8) !void {
-        try self.appendTag(allocator, field_number, .length_delimited);
-        try self.appendVarint(allocator, bytes.len);
-        try self.buf.appendSlice(allocator, bytes);
-    }
-
-    fn appendInt32Field(self: *ScipProtoBuilder, allocator: std.mem.Allocator, field_number: u32, value: i32) !void {
-        try self.appendTag(allocator, field_number, .varint);
-        try self.appendInt32(allocator, value);
-    }
-
-    fn appendPackedInt32Field(self: *ScipProtoBuilder, allocator: std.mem.Allocator, field_number: u32, values: []const i32) !void {
-        var inner: ScipProtoBuilder = .{};
-        defer inner.deinit(allocator);
-        for (values) |v| try inner.appendInt32(allocator, v);
-        try self.appendBytesField(allocator, field_number, inner.buf.items);
-    }
-};
-
-fn buildFixtureScipAlloc(
-    allocator: std.mem.Allocator,
-    app_return_expr: []const u8,
-) ![]u8 {
-    _ = app_return_expr;
-    const sym_answer = "scip-java maven com.example app 1.0.0 com/example/Shared#answer().";
-
-    var occ_def: ScipProtoBuilder = .{};
-    defer occ_def.deinit(allocator);
-    try occ_def.appendPackedInt32Field(allocator, 1, &.{ 0, 26, 32 });
-    try occ_def.appendBytesField(allocator, 2, sym_answer);
-    try occ_def.appendInt32Field(allocator, 3, scip_proto.SymbolRole.definition);
-
-    var sig_doc: ScipProtoBuilder = .{};
-    defer sig_doc.deinit(allocator);
-    try sig_doc.appendBytesField(allocator, 4, "java");
-    try sig_doc.appendBytesField(allocator, 5, "static int answer()");
-
-    var sym_info: ScipProtoBuilder = .{};
-    defer sym_info.deinit(allocator);
-    try sym_info.appendBytesField(allocator, 1, sym_answer);
-    try sym_info.appendBytesField(allocator, 3, "Returns the answer.");
-    try sym_info.appendBytesField(allocator, 7, "answer");
-    try sym_info.appendBytesField(allocator, 8, sig_doc.buf.items);
-
-    var doc_shared: ScipProtoBuilder = .{};
-    defer doc_shared.deinit(allocator);
-    try doc_shared.appendBytesField(allocator, 1, "src/Shared.java");
-    try doc_shared.appendBytesField(allocator, 4, "java");
-    try doc_shared.appendBytesField(allocator, 2, occ_def.buf.items);
-    try doc_shared.appendBytesField(allocator, 3, sym_info.buf.items);
-
-    var occ_ref: ScipProtoBuilder = .{};
-    defer occ_ref.deinit(allocator);
-    try occ_ref.appendPackedInt32Field(allocator, 1, &.{ 0, 35, 41 });
-    try occ_ref.appendBytesField(allocator, 2, sym_answer);
-    try occ_ref.appendInt32Field(allocator, 3, scip_proto.SymbolRole.read_access);
-
-    var doc_app: ScipProtoBuilder = .{};
-    defer doc_app.deinit(allocator);
-    try doc_app.appendBytesField(allocator, 1, "src/App.java");
-    try doc_app.appendBytesField(allocator, 4, "java");
-    try doc_app.appendBytesField(allocator, 2, occ_ref.buf.items);
-
-    var index_pb: ScipProtoBuilder = .{};
-    errdefer index_pb.deinit(allocator);
-    try index_pb.appendBytesField(allocator, 2, doc_shared.buf.items);
-    try index_pb.appendBytesField(allocator, 2, doc_app.buf.items);
-    return index_pb.buf.toOwnedSlice(allocator);
-}
-
-fn extractNavData(html: []const u8) ?[]const u8 {
-    const marker = "<script type=\"application/gzip+base64\" id=\"nav-data\">";
-    const start_idx = std.mem.indexOf(u8, html, marker) orelse return null;
-    const content_start = start_idx + marker.len;
-    const end_idx = std.mem.indexOfPos(u8, html, content_start, "</script>") orelse return null;
-    return html[content_start..end_idx];
-}
-
-test "review returns usage on conflicting --no-index and --scip flags" {
-    const allocator = std.testing.allocator;
-    const io = std.testing.io;
-    var environment = std.process.Environ.Map.init(allocator);
-    defer environment.deinit();
-    var stdout: std.Io.Writer.Allocating = .init(allocator);
-    defer stdout.deinit();
-    var stderr: std.Io.Writer.Allocating = .init(allocator);
-    defer stderr.deinit();
-
-    const code = try subject.runWithServices(
-        allocator,
-        io,
-        &.{ "HEAD~1", "--no-index", "--scip", "head.scip" },
-        &stdout.writer,
-        &stderr.writer,
-        &environment,
-        null,
-        .{},
-    );
-    try std.testing.expectEqual(subject.ExitCode.usage, code);
-    try std.testing.expect(std.mem.indexOf(u8, stderr.written(), "ConflictingIndexOptions") != null);
-    try std.testing.expect(std.mem.indexOf(u8, stderr.written(), "--no-index") != null);
-}
-
-test "review embeds dual-side scip nav-data and caches full snapshots for serve" {
-    const allocator = std.testing.allocator;
-    const io = std.testing.io;
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
-
-    const repo_dir = try std.fs.path.join(allocator, &.{ root, "repo" });
-    defer allocator.free(repo_dir);
-    try tmp.dir.createDirPath(io, "repo/src");
-    try initGitRepo(allocator, io, repo_dir);
-
-    try tmp.dir.writeFile(io, .{ .sub_path = "repo/src/Shared.java", .data = "class Shared { static int answer() { return 42; } }\n" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "repo/src/App.java", .data = "class App { int run() { return Shared.answer(); } }\n" });
-    const base_sha = try commitAll(allocator, io, repo_dir, "base");
-    defer allocator.free(base_sha);
-
-    try tmp.dir.writeFile(io, .{ .sub_path = "repo/src/App.java", .data = "class App { int run() { return Shared.answer() + 1; } }\n" });
-    const head_sha = try commitAll(allocator, io, repo_dir, "head");
-    defer allocator.free(head_sha);
-
-    const base_scip_bytes = try buildFixtureScipAlloc(allocator, "Shared.answer()");
-    defer allocator.free(base_scip_bytes);
-    const head_scip_bytes = try buildFixtureScipAlloc(allocator, "Shared.answer() + 1");
-    defer allocator.free(head_scip_bytes);
-
-    try tmp.dir.writeFile(io, .{ .sub_path = "base.scip", .data = base_scip_bytes });
-    try tmp.dir.writeFile(io, .{ .sub_path = "head.scip", .data = head_scip_bytes });
-    const base_scip_path = try std.fs.path.join(allocator, &.{ root, "base.scip" });
-    defer allocator.free(base_scip_path);
-    const head_scip_path = try std.fs.path.join(allocator, &.{ root, "head.scip" });
-    defer allocator.free(head_scip_path);
-
-    const xdg_cache = try std.fs.path.join(allocator, &.{ root, "xdg-cache" });
-    defer allocator.free(xdg_cache);
-    const output = try std.fs.path.join(allocator, &.{ root, "review.html" });
-    defer allocator.free(output);
-
-    var mock: MockReviewer = .{ .checkout = repo_dir };
-    var environment = std.process.Environ.Map.init(allocator);
-    defer environment.deinit();
-    try environment.put("XDG_CACHE_HOME", xdg_cache);
-
-    var stdout: std.Io.Writer.Allocating = .init(allocator);
-    defer stdout.deinit();
-    var stderr: std.Io.Writer.Allocating = .init(allocator);
-    defer stderr.deinit();
-
-    const code = try subject.runWithServices(
-        allocator,
-        io,
-        &.{ base_sha, "--scip", head_scip_path, "--base-scip", base_scip_path, "--backend", "codex", "--only", "correctness", "--quiet", "-o", output },
-        &stdout.writer,
-        &stderr.writer,
-        &environment,
-        .{ .context = &mock, .runTurnFn = MockReviewer.turn },
-        .{ .cwd = repo_dir, .user_config_path = absent_user_config_path },
-    );
-    try std.testing.expectEqual(subject.ExitCode.ok, code);
-
-    const html = try tmp.dir.readFileAlloc(io, "review.html", allocator, .limited(32 * 1024 * 1024));
-    defer allocator.free(html);
-
-    const nav_b64 = extractNavData(html) orelse return error.MissingNavData;
-    var bundle = try nav_slice.decodeEmbeddedPayloadAlloc(allocator, nav_b64);
-    defer bundle.deinit(allocator);
-
-    try std.testing.expect(bundle.head != null);
-    try std.testing.expect(bundle.base != null);
-    try std.testing.expectEqual(@as(usize, 3), bundle.blobs.len);
-
-    const head_def = try bundle.head.?.definition(allocator, "src/App.java", 1, 36);
-    defer head_def.deinit(allocator);
-    try std.testing.expectEqual(@as(usize, 1), head_def.locations.len);
-    try std.testing.expectEqualStrings("src/Shared.java", head_def.locations[0].path);
-
-    const base_def = try bundle.base.?.definition(allocator, "src/App.java", 1, 36);
-    defer base_def.deinit(allocator);
-    try std.testing.expectEqual(@as(usize, 1), base_def.locations.len);
-    try std.testing.expectEqualStrings("src/Shared.java", base_def.locations[0].path);
-
-    const scip_cache_root = try std.fs.path.join(allocator, &.{ xdg_cache, "matcha", "scip" });
-    defer allocator.free(scip_cache_root);
-
-    var store = try nav_store.Store.init(allocator, io, scip_cache_root);
-    defer store.deinit();
-
-    const dual_status = try store.status(repo_dir, head_sha, base_sha);
-    try std.testing.expect(dual_status.head.available and dual_status.head.has_nav_json);
-    try std.testing.expect(dual_status.base.available and dual_status.base.has_nav_json);
-
-    const served_hover = (try store.hover(allocator, repo_dir, head_sha, "src/App.java", 1, 36)).?;
-    defer served_hover.deinit(allocator);
-    try std.testing.expect(served_hover.found);
-    try std.testing.expectEqualStrings("answer", served_hover.symbol_name);
-}
-
-test "review --no-index omits nav-data and skips scip caching" {
+test "review clean removes cached review worktrees" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
@@ -426,425 +194,40 @@ test "review --no-index omits nav-data and skips scip caching" {
     try tmp.dir.writeFile(io, .{ .sub_path = "repo/src/App.java", .data = "class App {}\n" });
     const base_sha = try commitAll(allocator, io, repo_dir, "base");
     defer allocator.free(base_sha);
-    try tmp.dir.writeFile(io, .{ .sub_path = "repo/src/App.java", .data = "class App { int x; }\n" });
-    const head_sha = try commitAll(allocator, io, repo_dir, "head");
-    defer allocator.free(head_sha);
 
-    const nav_cache = try std.fs.path.join(allocator, &.{ root, "nav-cache" });
-    defer allocator.free(nav_cache);
-    const output = try std.fs.path.join(allocator, &.{ root, "review-noindex.html" });
-    defer allocator.free(output);
+    const cache_root = try std.fs.path.join(allocator, &.{ root, "cache" });
+    defer allocator.free(cache_root);
 
-    var mock: MockReviewer = .{ .checkout = repo_dir };
+    {
+        const checkout = try worktree.acquireForSha(allocator, io, "git", cache_root, repo_dir, base_sha);
+        checkout.deinit(allocator, io);
+    }
+
+    const base_wt_path = try worktree.cachePathForShaAlloc(allocator, cache_root, repo_dir, base_sha);
+    defer allocator.free(base_wt_path);
+    try std.Io.Dir.accessAbsolute(io, base_wt_path, .{});
+
     var environment = std.process.Environ.Map.init(allocator);
     defer environment.deinit();
     var stdout: std.Io.Writer.Allocating = .init(allocator);
     defer stdout.deinit();
     var stderr: std.Io.Writer.Allocating = .init(allocator);
     defer stderr.deinit();
-
     const code = try subject.runWithServices(
         allocator,
         io,
-        &.{ base_sha, "--no-index", "--backend", "codex", "--only", "correctness", "--quiet", "-o", output },
+        &.{ "clean", "--repo", repo_dir },
         &stdout.writer,
         &stderr.writer,
         &environment,
-        .{ .context = &mock, .runTurnFn = MockReviewer.turn },
-        .{ .cwd = repo_dir, .nav_cache_root = nav_cache, .user_config_path = absent_user_config_path },
+        null,
+        .{
+            .cwd = repo_dir,
+            .cache_root = cache_root,
+        },
     );
     try std.testing.expectEqual(subject.ExitCode.ok, code);
-
-    const html = try tmp.dir.readFileAlloc(io, "review-noindex.html", allocator, .limited(32 * 1024 * 1024));
-    defer allocator.free(html);
-    try std.testing.expect(extractNavData(html) == null);
-
-    var store = try nav_store.Store.init(allocator, io, nav_cache);
-    defer store.deinit();
-    const status = try store.status(repo_dir, head_sha, base_sha);
-    try std.testing.expect(!status.head.available and !status.base.available);
-}
-
-test "review soft-degrades with warning on corrupt or missing scip files" {
-    const allocator = std.testing.allocator;
-    const io = std.testing.io;
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
-
-    const repo_dir = try std.fs.path.join(allocator, &.{ root, "repo" });
-    defer allocator.free(repo_dir);
-    try tmp.dir.createDirPath(io, "repo/src");
-    try initGitRepo(allocator, io, repo_dir);
-
-    try tmp.dir.writeFile(io, .{ .sub_path = "repo/src/Shared.java", .data = "class Shared { static int answer() { return 42; } }\n" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "repo/src/App.java", .data = "class App { int run() { return Shared.answer(); } }\n" });
-    const base_sha = try commitAll(allocator, io, repo_dir, "base");
-    defer allocator.free(base_sha);
-    try tmp.dir.writeFile(io, .{ .sub_path = "repo/src/App.java", .data = "class App { int run() { return Shared.answer() + 1; } }\n" });
-    const head_sha = try commitAll(allocator, io, repo_dir, "head");
-    defer allocator.free(head_sha);
-
-    try tmp.dir.writeFile(io, .{ .sub_path = "corrupt.scip", .data = &.{ 0xff, 0xff, 0xff, 0xff, 0x7f } });
-    const corrupt_scip = try std.fs.path.join(allocator, &.{ root, "corrupt.scip" });
-    defer allocator.free(corrupt_scip);
-    const missing_scip = try std.fs.path.join(allocator, &.{ root, "missing.scip" });
-    defer allocator.free(missing_scip);
-
-    const head_scip_bytes = try buildFixtureScipAlloc(allocator, "Shared.answer() + 1");
-    defer allocator.free(head_scip_bytes);
-    try tmp.dir.writeFile(io, .{ .sub_path = "valid-head.scip", .data = head_scip_bytes });
-    const valid_head_scip = try std.fs.path.join(allocator, &.{ root, "valid-head.scip" });
-    defer allocator.free(valid_head_scip);
-
-    const nav_cache = try std.fs.path.join(allocator, &.{ root, "nav-cache" });
-    defer allocator.free(nav_cache);
-
-    var mock: MockReviewer = .{ .checkout = repo_dir };
-    var environment = std.process.Environ.Map.init(allocator);
-    defer environment.deinit();
-
-    {
-        const out_both_bad = try std.fs.path.join(allocator, &.{ root, "review-bad.html" });
-        defer allocator.free(out_both_bad);
-        var stdout: std.Io.Writer.Allocating = .init(allocator);
-        defer stdout.deinit();
-        var stderr: std.Io.Writer.Allocating = .init(allocator);
-        defer stderr.deinit();
-
-        const code = try subject.runWithServices(
-            allocator,
-            io,
-            &.{ base_sha, "--scip", corrupt_scip, "--base-scip", missing_scip, "--backend", "codex", "--only", "correctness", "--quiet", "-o", out_both_bad },
-            &stdout.writer,
-            &stderr.writer,
-            &environment,
-            .{ .context = &mock, .runTurnFn = MockReviewer.turn },
-            .{ .cwd = repo_dir, .nav_cache_root = nav_cache, .user_config_path = absent_user_config_path },
-        );
-        try std.testing.expectEqual(subject.ExitCode.ok, code);
-        try std.testing.expect(std.mem.indexOf(u8, stderr.written(), "warning:") != null);
-        try std.testing.expect(std.mem.indexOf(u8, stderr.written(), "head SCIP") != null);
-        try std.testing.expect(std.mem.indexOf(u8, stderr.written(), "base SCIP") != null);
-
-        const html = try tmp.dir.readFileAlloc(io, "review-bad.html", allocator, .limited(32 * 1024 * 1024));
-        defer allocator.free(html);
-        try std.testing.expect(extractNavData(html) == null);
-    }
-
-    {
-        const out_partial = try std.fs.path.join(allocator, &.{ root, "review-partial.html" });
-        defer allocator.free(out_partial);
-        var stdout: std.Io.Writer.Allocating = .init(allocator);
-        defer stdout.deinit();
-        var stderr: std.Io.Writer.Allocating = .init(allocator);
-        defer stderr.deinit();
-
-        const code = try subject.runWithServices(
-            allocator,
-            io,
-            &.{ base_sha, "--scip", valid_head_scip, "--base-scip", corrupt_scip, "--backend", "codex", "--only", "correctness", "--quiet", "-o", out_partial },
-            &stdout.writer,
-            &stderr.writer,
-            &environment,
-            .{ .context = &mock, .runTurnFn = MockReviewer.turn },
-            .{ .cwd = repo_dir, .nav_cache_root = nav_cache, .user_config_path = absent_user_config_path },
-        );
-        try std.testing.expectEqual(subject.ExitCode.ok, code);
-        try std.testing.expect(std.mem.indexOf(u8, stderr.written(), "base SCIP") != null);
-
-        const html = try tmp.dir.readFileAlloc(io, "review-partial.html", allocator, .limited(32 * 1024 * 1024));
-        defer allocator.free(html);
-        const nav_b64 = extractNavData(html) orelse return error.MissingNavData;
-        var bundle = try nav_slice.decodeEmbeddedPayloadAlloc(allocator, nav_b64);
-        defer bundle.deinit(allocator);
-        try std.testing.expect(bundle.head != null);
-        try std.testing.expect(bundle.base == null);
-    }
-}
-
-const StubAutoScipRunner = struct {
-    calls: usize = 0,
-    saw_head_marker: bool = false,
-    saw_base_marker: bool = false,
-    fail_on_base: bool = false,
-    missing_binary: bool = false,
-    base_marker: []const u8,
-    head_marker: []const u8,
-
-    fn runner(self: *StubAutoScipRunner) scip_runner.ProcessRunner {
-        return .{
-            .context = self,
-            .runFn = run,
-        };
-    }
-
-    fn run(context: *anyopaque, request: scip_runner.ProcessRequest) !scip_runner.ProcessResult {
-        const self: *StubAutoScipRunner = @ptrCast(@alignCast(context));
-        self.calls += 1;
-        if (self.missing_binary) {
-            return .{ .status = .missing_binary };
-        }
-        const app_path = try std.fs.path.join(request.allocator, &.{ request.cwd, "src", "App.java" });
-        defer request.allocator.free(app_path);
-        const app_bytes = try std.Io.Dir.cwd().readFileAlloc(request.io, app_path, request.allocator, .limited(64 * 1024));
-        defer request.allocator.free(app_bytes);
-
-        if (std.mem.indexOf(u8, app_bytes, self.base_marker) != null) {
-            self.saw_base_marker = true;
-            if (self.fail_on_base) {
-                return .{
-                    .status = .failed,
-                    .exit_code = 1,
-                    .stderr_tail = try request.allocator.dupe(u8, "base indexing failed"),
-                };
-            }
-        } else if (std.mem.indexOf(u8, app_bytes, self.head_marker) != null) {
-            self.saw_head_marker = true;
-        }
-
-        const scip_bytes = try buildFixtureScipAlloc(request.allocator, "Shared.answer()");
-        defer request.allocator.free(scip_bytes);
-        const out_file = try std.Io.Dir.cwd().createFile(request.io, request.output_path, .{ .truncate = true, .permissions = .fromMode(0o644) });
-        defer out_file.close(request.io);
-        try out_file.writeStreamingAll(request.io, scip_bytes);
-        return .{ .status = .ok, .exit_code = 0 };
-    }
-};
-
-test "review auto-indexes baseSha and headSha, reuses cache, and soft-degrades partially" {
-    const allocator = std.testing.allocator;
-    const io = std.testing.io;
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
-
-    const repo_dir = try std.fs.path.join(allocator, &.{ root, "repo" });
-    defer allocator.free(repo_dir);
-    try tmp.dir.createDirPath(io, "repo/src");
-    try initGitRepo(allocator, io, repo_dir);
-
-    try tmp.dir.writeFile(io, .{ .sub_path = "repo/pom.xml", .data = "<project/>\n" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "repo/src/Shared.java", .data = "class Shared { static int answer() { return 42; } }\n" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "repo/src/App.java", .data = "class App { int run() { return Shared.answer(); } }\n" });
-    const base_sha = try commitAll(allocator, io, repo_dir, "base");
-    defer allocator.free(base_sha);
-
-    try tmp.dir.writeFile(io, .{ .sub_path = "repo/src/App.java", .data = "class App { int run() { return Shared.answer() + 99; } }\n" });
-    const head_sha = try commitAll(allocator, io, repo_dir, "head");
-    defer allocator.free(head_sha);
-
-    const cache_root = try std.fs.path.join(allocator, &.{ root, "cache" });
-    defer allocator.free(cache_root);
-    const nav_cache = try std.fs.path.join(allocator, &.{ cache_root, "scip" });
-    defer allocator.free(nav_cache);
-
-    var mock: MockReviewer = .{ .checkout = repo_dir };
-    var environment = std.process.Environ.Map.init(allocator);
-    defer environment.deinit();
-
-    {
-        const out_auto = try std.fs.path.join(allocator, &.{ root, "review-auto.html" });
-        defer allocator.free(out_auto);
-        var stub: StubAutoScipRunner = .{
-            .base_marker = "return Shared.answer();",
-            .head_marker = "return Shared.answer() + 99;",
-        };
-        var stdout: std.Io.Writer.Allocating = .init(allocator);
-        defer stdout.deinit();
-        var stderr: std.Io.Writer.Allocating = .init(allocator);
-        defer stderr.deinit();
-
-        const code = try subject.runWithServices(
-            allocator,
-            io,
-            &.{ base_sha, "--backend", "codex", "--only", "correctness", "--quiet", "-o", out_auto },
-            &stdout.writer,
-            &stderr.writer,
-            &environment,
-            .{ .context = &mock, .runTurnFn = MockReviewer.turn },
-            .{
-                .cwd = repo_dir,
-                .cache_root = cache_root,
-                .nav_cache_root = nav_cache,
-                .user_config_path = absent_user_config_path,
-                .scip_process_runner = stub.runner(),
-            },
-        );
-        try std.testing.expectEqual(subject.ExitCode.ok, code);
-        try std.testing.expectEqual(@as(usize, 2), stub.calls);
-        try std.testing.expect(stub.saw_head_marker);
-        try std.testing.expect(stub.saw_base_marker);
-
-        const html = try tmp.dir.readFileAlloc(io, "review-auto.html", allocator, .limited(32 * 1024 * 1024));
-        defer allocator.free(html);
-        const nav_b64 = extractNavData(html) orelse return error.MissingNavData;
-        var bundle = try nav_slice.decodeEmbeddedPayloadAlloc(allocator, nav_b64);
-        defer bundle.deinit(allocator);
-        try std.testing.expect(bundle.head != null);
-        try std.testing.expect(bundle.base != null);
-
-        const head_def = try bundle.head.?.definition(allocator, "src/App.java", 1, 36);
-        defer head_def.deinit(allocator);
-        try std.testing.expectEqual(@as(usize, 1), head_def.locations.len);
-        const base_def = try bundle.base.?.definition(allocator, "src/App.java", 1, 36);
-        defer base_def.deinit(allocator);
-        try std.testing.expectEqual(@as(usize, 1), base_def.locations.len);
-    }
-
-    {
-        const out_cached = try std.fs.path.join(allocator, &.{ root, "review-cached.html" });
-        defer allocator.free(out_cached);
-        var stub_cached: StubAutoScipRunner = .{
-            .base_marker = "return Shared.answer();",
-            .head_marker = "return Shared.answer() + 99;",
-        };
-        var stdout: std.Io.Writer.Allocating = .init(allocator);
-        defer stdout.deinit();
-        var stderr: std.Io.Writer.Allocating = .init(allocator);
-        defer stderr.deinit();
-
-        const code = try subject.runWithServices(
-            allocator,
-            io,
-            &.{ base_sha, "--backend", "codex", "--only", "correctness", "--quiet", "-o", out_cached },
-            &stdout.writer,
-            &stderr.writer,
-            &environment,
-            .{ .context = &mock, .runTurnFn = MockReviewer.turn },
-            .{
-                .cwd = repo_dir,
-                .cache_root = cache_root,
-                .nav_cache_root = nav_cache,
-                .user_config_path = absent_user_config_path,
-                .scip_process_runner = stub_cached.runner(),
-            },
-        );
-        try std.testing.expectEqual(subject.ExitCode.ok, code);
-        try std.testing.expectEqual(@as(usize, 0), stub_cached.calls);
-    }
-
-    {
-        const nav_cache_partial = try std.fs.path.join(allocator, &.{ root, "scip-partial" });
-        defer allocator.free(nav_cache_partial);
-        const out_partial = try std.fs.path.join(allocator, &.{ root, "review-auto-partial.html" });
-        defer allocator.free(out_partial);
-        var stub_partial: StubAutoScipRunner = .{
-            .base_marker = "return Shared.answer();",
-            .head_marker = "return Shared.answer() + 99;",
-            .fail_on_base = true,
-        };
-        var stdout: std.Io.Writer.Allocating = .init(allocator);
-        defer stdout.deinit();
-        var stderr: std.Io.Writer.Allocating = .init(allocator);
-        defer stderr.deinit();
-
-        const code = try subject.runWithServices(
-            allocator,
-            io,
-            &.{ base_sha, "--backend", "codex", "--only", "correctness", "--quiet", "-o", out_partial },
-            &stdout.writer,
-            &stderr.writer,
-            &environment,
-            .{ .context = &mock, .runTurnFn = MockReviewer.turn },
-            .{
-                .cwd = repo_dir,
-                .cache_root = cache_root,
-                .nav_cache_root = nav_cache_partial,
-                .user_config_path = absent_user_config_path,
-                .scip_process_runner = stub_partial.runner(),
-            },
-        );
-        try std.testing.expectEqual(subject.ExitCode.ok, code);
-        try std.testing.expect(std.mem.indexOf(u8, stderr.written(), "base SCIP indexing skipped") != null);
-
-        const html = try tmp.dir.readFileAlloc(io, "review-auto-partial.html", allocator, .limited(32 * 1024 * 1024));
-        defer allocator.free(html);
-        const nav_b64 = extractNavData(html) orelse return error.MissingNavData;
-        var bundle = try nav_slice.decodeEmbeddedPayloadAlloc(allocator, nav_b64);
-        defer bundle.deinit(allocator);
-        try std.testing.expect(bundle.head != null);
-        try std.testing.expect(bundle.base == null);
-    }
-
-    {
-        const nav_cache_missing = try std.fs.path.join(allocator, &.{ root, "scip-missing" });
-        defer allocator.free(nav_cache_missing);
-        const out_missing = try std.fs.path.join(allocator, &.{ root, "review-auto-missing.html" });
-        defer allocator.free(out_missing);
-        var stub_missing: StubAutoScipRunner = .{
-            .base_marker = "return Shared.answer();",
-            .head_marker = "return Shared.answer() + 99;",
-            .missing_binary = true,
-        };
-        var stdout: std.Io.Writer.Allocating = .init(allocator);
-        defer stdout.deinit();
-        var stderr: std.Io.Writer.Allocating = .init(allocator);
-        defer stderr.deinit();
-
-        const code = try subject.runWithServices(
-            allocator,
-            io,
-            &.{ base_sha, "--backend", "codex", "--only", "correctness", "--quiet", "-o", out_missing },
-            &stdout.writer,
-            &stderr.writer,
-            &environment,
-            .{ .context = &mock, .runTurnFn = MockReviewer.turn },
-            .{
-                .cwd = repo_dir,
-                .cache_root = cache_root,
-                .nav_cache_root = nav_cache_missing,
-                .user_config_path = absent_user_config_path,
-                .scip_process_runner = stub_missing.runner(),
-            },
-        );
-        try std.testing.expectEqual(subject.ExitCode.ok, code);
-        try std.testing.expect(std.mem.indexOf(u8, stderr.written(), "missing_indexer") != null);
-
-        const html = try tmp.dir.readFileAlloc(io, "review-auto-missing.html", allocator, .limited(32 * 1024 * 1024));
-        defer allocator.free(html);
-        try std.testing.expect(extractNavData(html) == null);
-    }
-
-    var store = try nav_store.Store.init(allocator, io, nav_cache);
-    defer store.deinit();
-    const before_clean = try store.status(repo_dir, head_sha, base_sha);
-    try std.testing.expect(before_clean.head.available and before_clean.base.available);
-
-    const base_wt_path = try worktree.cachePathForShaAlloc(allocator, cache_root, repo_dir, base_sha);
-    defer allocator.free(base_wt_path);
-    try std.Io.Dir.accessAbsolute(io, base_wt_path, .{});
-
-    {
-        var stdout: std.Io.Writer.Allocating = .init(allocator);
-        defer stdout.deinit();
-        var stderr: std.Io.Writer.Allocating = .init(allocator);
-        defer stderr.deinit();
-        const code = try subject.runWithServices(
-            allocator,
-            io,
-            &.{ "clean", "--repo", repo_dir },
-            &stdout.writer,
-            &stderr.writer,
-            &environment,
-            null,
-            .{
-                .cwd = repo_dir,
-                .cache_root = cache_root,
-                .nav_cache_root = nav_cache,
-            },
-        );
-        try std.testing.expectEqual(subject.ExitCode.ok, code);
-        try std.testing.expect(std.mem.indexOf(u8, stdout.written(), "1 cached review worktrees") != null);
-        try std.testing.expect(std.mem.indexOf(u8, stdout.written(), "1 cached SCIP index directories") != null);
-    }
-
-    const after_clean = try store.status(repo_dir, head_sha, base_sha);
-    try std.testing.expect(!after_clean.head.available and !after_clean.base.available);
+    try std.testing.expectEqualStrings("Removed 1 cached review worktrees.\n", stdout.written());
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(io, base_wt_path, .{}));
 }
 
@@ -927,7 +310,6 @@ fn expectDeterministicSignals(document: *const schema.ReviewDocument) !void {
     try std.testing.expectEqual(false, signals.files[0].hasMatchingTestChange.?);
     try std.testing.expectEqual(@as(u32, 0), signals.files[0].escapeHatchCount);
     try std.testing.expectEqual(@as(usize, 0), signals.files[0].functions.len);
-    try std.testing.expectEqual(@as(usize, 0), signals.files[0].changedSymbols.len);
     try std.testing.expectEqual(@as(usize, 1), signals.items.len);
     try std.testing.expectEqual(signals_schema.SignalCategory.test_gap, signals.items[0].category);
 }
@@ -964,8 +346,6 @@ test "review defaults to deterministic-only with zero backend turns and schemaVe
     defer allocator.free(repo_dir);
     const base_sha = try seedTwoCommitRepo(&tmp, allocator, io, repo_dir);
     defer allocator.free(base_sha);
-    const nav_cache = try std.fs.path.join(allocator, &.{ root, "nav-cache" });
-    defer allocator.free(nav_cache);
     const output = try std.fs.path.join(allocator, &.{ root, "review-deterministic.html" });
     defer allocator.free(output);
 
@@ -980,12 +360,12 @@ test "review defaults to deterministic-only with zero backend turns and schemaVe
     const code = try subject.runWithServices(
         allocator,
         io,
-        &.{ base_sha, "--no-index", "-o", output },
+        &.{ base_sha, "-o", output },
         &stdout.writer,
         &stderr.writer,
         &environment,
         .{ .context = &mock, .runTurnFn = CountingReviewer.turn },
-        .{ .cwd = repo_dir, .nav_cache_root = nav_cache, .user_config_path = absent_user_config_path },
+        .{ .cwd = repo_dir, .user_config_path = absent_user_config_path },
     );
 
     try std.testing.expectEqual(subject.ExitCode.ok, code);
@@ -1013,8 +393,6 @@ test "explicit AI flags enable persona review without review.auto" {
     defer allocator.free(repo_dir);
     const base_sha = try seedTwoCommitRepo(&tmp, allocator, io, repo_dir);
     defer allocator.free(base_sha);
-    const nav_cache = try std.fs.path.join(allocator, &.{ root, "nav-cache" });
-    defer allocator.free(nav_cache);
 
     const cases = [_]struct { flags: []const []const u8, turns: usize, reviews: usize }{
         .{ .flags = &.{ "--backend", "codex" }, .turns = 3, .reviews = 4 },
@@ -1033,7 +411,7 @@ test "explicit AI flags enable persona review without review.auto" {
         var args: std.ArrayList([]const u8) = .empty;
         defer args.deinit(allocator);
         try args.append(allocator, base_sha);
-        try args.appendSlice(allocator, &.{ "--no-index", "--quiet", "-o", output });
+        try args.appendSlice(allocator, &.{ "--quiet", "-o", output });
         try args.appendSlice(allocator, case.flags);
         var mock: BriefCaptureReviewer = .{ .checkout = repo_dir };
         defer mock.deinit();
@@ -1049,7 +427,7 @@ test "explicit AI flags enable persona review without review.auto" {
             &stderr.writer,
             &environment,
             .{ .context = &mock, .runTurnFn = BriefCaptureReviewer.turn },
-            .{ .cwd = repo_dir, .nav_cache_root = nav_cache, .user_config_path = absent_user_config_path },
+            .{ .cwd = repo_dir, .user_config_path = absent_user_config_path },
         );
         try std.testing.expectEqual(subject.ExitCode.ok, code);
         try std.testing.expectEqual(case.turns, mock.calls.load(.monotonic));
@@ -1062,79 +440,6 @@ test "explicit AI flags enable persona review without review.auto" {
         defer document.deinit(allocator);
         try std.testing.expectEqual(case.reviews, document.reviews.len);
     }
-}
-
-test "review indexes each side once when signals and embedded nav run together" {
-    const allocator = std.testing.allocator;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const root = root_buffer[0..try tmp.dir.realPath(io, &root_buffer)];
-    const repo_dir = try std.fs.path.join(allocator, &.{ root, "repo" });
-    defer allocator.free(repo_dir);
-    try tmp.dir.createDirPath(io, "repo/src");
-    try initGitRepo(allocator, io, repo_dir);
-    try tmp.dir.writeFile(io, .{ .sub_path = "repo/pom.xml", .data = "<project/>\n" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "repo/src/App.java", .data = "class App {}\n" });
-    const base_sha = try commitAll(allocator, io, repo_dir, "base");
-    defer allocator.free(base_sha);
-    try tmp.dir.writeFile(io, .{ .sub_path = "repo/src/App.java", .data = "class App { int total; }\n" });
-    const head_sha = try commitAll(allocator, io, repo_dir, "head");
-    allocator.free(head_sha);
-    const nav_cache = try std.fs.path.join(allocator, &.{ root, "nav-cache" });
-    defer allocator.free(nav_cache);
-    const worktree_cache = try std.fs.path.join(allocator, &.{ root, "worktree-cache" });
-    defer allocator.free(worktree_cache);
-    const output = try std.fs.path.join(allocator, &.{ root, "review-signals-nav.html" });
-    defer allocator.free(output);
-
-    var stub: StubAutoScipRunner = .{
-        .base_marker = "class App {}",
-        .head_marker = "class App { int total; }",
-    };
-    var environment = std.process.Environ.Map.init(allocator);
-    defer environment.deinit();
-    var stdout: std.Io.Writer.Allocating = .init(allocator);
-    defer stdout.deinit();
-    var stderr: std.Io.Writer.Allocating = .init(allocator);
-    defer stderr.deinit();
-
-    const code = try subject.runWithServices(
-        allocator,
-        io,
-        &.{ base_sha, "--quiet", "-o", output },
-        &stdout.writer,
-        &stderr.writer,
-        &environment,
-        null,
-        .{
-            .cwd = repo_dir,
-            .cache_root = worktree_cache,
-            .nav_cache_root = nav_cache,
-            .user_config_path = absent_user_config_path,
-            .scip_process_runner = stub.runner(),
-        },
-    );
-
-    try std.testing.expectEqual(subject.ExitCode.ok, code);
-    try std.testing.expectEqual(@as(usize, 2), stub.calls);
-    try std.testing.expect(stub.saw_head_marker);
-    try std.testing.expect(stub.saw_base_marker);
-
-    const html = try tmp.dir.readFileAlloc(io, "review-signals-nav.html", allocator, .limited(32 * 1024 * 1024));
-    defer allocator.free(html);
-    try std.testing.expect(extractNavData(html) != null);
-
-    var document = try readReviewDocument(&tmp, allocator, "review-signals-nav.html");
-    defer document.deinit(allocator);
-    try expectDeterministicSignals(&document);
-    try std.testing.expectEqual(@as(usize, 0), document.reviews.len);
-
-    var store = try nav_store.Store.init(allocator, io, nav_cache);
-    defer store.deinit();
-    const status = try store.status(repo_dir, document.source.headSha, document.source.baseSha);
-    try std.testing.expect(status.head.available and status.base.available);
 }
 
 test "project .matcha.json review auto enables personas" {
@@ -1152,8 +457,6 @@ test "project .matcha.json review auto enables personas" {
         .sub_path = "repo/.matcha.json",
         .data = "{\"schema_version\":1,\"loop\":{},\"review\":{\"auto\":true,\"history\":{\"days\":90}}}",
     });
-    const nav_cache = try std.fs.path.join(allocator, &.{ root, "nav-cache" });
-    defer allocator.free(nav_cache);
     const output = try std.fs.path.join(allocator, &.{ root, "review-auto-ai.html" });
     defer allocator.free(output);
 
@@ -1168,12 +471,12 @@ test "project .matcha.json review auto enables personas" {
     const code = try subject.runWithServices(
         allocator,
         io,
-        &.{ base_sha, "--no-index", "--quiet", "-o", output },
+        &.{ base_sha, "--quiet", "-o", output },
         &stdout.writer,
         &stderr.writer,
         &environment,
         .{ .context = &mock, .runTurnFn = CountingReviewer.turn },
-        .{ .cwd = repo_dir, .nav_cache_root = nav_cache, .user_config_path = absent_user_config_path },
+        .{ .cwd = repo_dir, .user_config_path = absent_user_config_path },
     );
 
     try std.testing.expectEqual(subject.ExitCode.ok, code);
@@ -1201,8 +504,6 @@ test "persona prompts carry the deterministic brief only when AI review runs" {
     defer allocator.free(repo_dir);
     const base_sha = try seedTwoCommitRepo(&tmp, allocator, io, repo_dir);
     defer allocator.free(base_sha);
-    const nav_cache = try std.fs.path.join(allocator, &.{ root, "nav-cache" });
-    defer allocator.free(nav_cache);
     const ai_output = try std.fs.path.join(allocator, &.{ root, "review-brief-ai.html" });
     defer allocator.free(ai_output);
     const deterministic_output = try std.fs.path.join(
@@ -1223,14 +524,13 @@ test "persona prompts carry the deterministic brief only when AI review runs" {
     const ai_code = try subject.runWithServices(
         allocator,
         io,
-        &.{ base_sha, "--no-index", "--only", "correctness", "--quiet", "-o", ai_output },
+        &.{ base_sha, "--only", "correctness", "--quiet", "-o", ai_output },
         &stdout.writer,
         &stderr.writer,
         &environment,
         .{ .context = &mock, .runTurnFn = BriefCaptureReviewer.turn },
         .{
             .cwd = repo_dir,
-            .nav_cache_root = nav_cache,
             .user_config_path = absent_user_config_path,
         },
     );
@@ -1272,14 +572,13 @@ test "persona prompts carry the deterministic brief only when AI review runs" {
     const off_code = try subject.runWithServices(
         allocator,
         io,
-        &.{ base_sha, "--no-index", "--quiet", "-o", deterministic_output },
+        &.{ base_sha, "--quiet", "-o", deterministic_output },
         &stdout.writer,
         &stderr.writer,
         &environment,
         .{ .context = &off_mock, .runTurnFn = BriefCaptureReviewer.turn },
         .{
             .cwd = repo_dir,
-            .nav_cache_root = nav_cache,
             .user_config_path = absent_user_config_path,
         },
     );
@@ -1299,8 +598,6 @@ test "review --json emits output signals and reviews" {
     defer allocator.free(repo_dir);
     const base_sha = try seedTwoCommitRepo(&tmp, allocator, io, repo_dir);
     defer allocator.free(base_sha);
-    const nav_cache = try std.fs.path.join(allocator, &.{ root, "nav-cache" });
-    defer allocator.free(nav_cache);
     const output = try std.fs.path.join(allocator, &.{ root, "review-json.html" });
     defer allocator.free(output);
 
@@ -1315,12 +612,12 @@ test "review --json emits output signals and reviews" {
     const code = try subject.runWithServices(
         allocator,
         io,
-        &.{ base_sha, "--no-index", "--json", "-o", output },
+        &.{ base_sha, "--json", "-o", output },
         &stdout.writer,
         &stderr.writer,
         &environment,
         .{ .context = &mock, .runTurnFn = CountingReviewer.turn },
-        .{ .cwd = repo_dir, .nav_cache_root = nav_cache, .user_config_path = absent_user_config_path },
+        .{ .cwd = repo_dir, .user_config_path = absent_user_config_path },
     );
 
     try std.testing.expectEqual(subject.ExitCode.ok, code);
@@ -1354,8 +651,6 @@ test "user config.json review auto enables personas and legacy loop.json still w
     defer allocator.free(repo_dir);
     const base_sha = try seedTwoCommitRepo(&tmp, allocator, io, repo_dir);
     defer allocator.free(base_sha);
-    const nav_cache = try std.fs.path.join(allocator, &.{ root, "nav-cache" });
-    defer allocator.free(nav_cache);
 
     const config_home = try std.fs.path.join(allocator, &.{ root, "xdg-config" });
     defer allocator.free(config_home);
@@ -1403,12 +698,12 @@ test "user config.json review auto enables personas and legacy loop.json still w
         const code = try subject.runWithServices(
             allocator,
             io,
-            &.{ base_sha, "--no-index", "--quiet", "-o", output_config },
+            &.{ base_sha, "--quiet", "-o", output_config },
             &stdout.writer,
             &stderr.writer,
             &environment,
             .{ .context = &mock, .runTurnFn = CountingReviewer.turn },
-            .{ .cwd = repo_dir, .nav_cache_root = nav_cache },
+            .{ .cwd = repo_dir },
         );
         try std.testing.expectEqual(subject.ExitCode.ok, code);
         try std.testing.expect(mock.calls.load(.monotonic) > 0);
@@ -1426,12 +721,12 @@ test "user config.json review auto enables personas and legacy loop.json still w
         const code = try subject.runWithServices(
             allocator,
             io,
-            &.{ base_sha, "--no-index", "--quiet", "-o", output_legacy },
+            &.{ base_sha, "--quiet", "-o", output_legacy },
             &stdout.writer,
             &stderr.writer,
             &environment,
             .{ .context = &mock, .runTurnFn = CountingReviewer.turn },
-            .{ .cwd = repo_dir, .nav_cache_root = nav_cache },
+            .{ .cwd = repo_dir },
         );
         try std.testing.expectEqual(subject.ExitCode.ok, code);
         try std.testing.expect(mock.calls.load(.monotonic) > 0);
@@ -1448,12 +743,12 @@ test "user config.json review auto enables personas and legacy loop.json still w
         const code = try subject.runWithServices(
             allocator,
             io,
-            &.{ base_sha, "--no-index", "--quiet", "-o", output_explicit },
+            &.{ base_sha, "--quiet", "-o", output_explicit },
             &stdout.writer,
             &stderr.writer,
             &environment,
             .{ .context = &mock, .runTurnFn = CountingReviewer.turn },
-            .{ .cwd = repo_dir, .nav_cache_root = nav_cache, .user_config_path = explicit_config_path },
+            .{ .cwd = repo_dir, .user_config_path = explicit_config_path },
         );
         try std.testing.expectEqual(subject.ExitCode.ok, code);
         try std.testing.expect(mock.calls.load(.monotonic) > 0);
@@ -1475,8 +770,6 @@ test "invalid review config fails with a diagnostic and zero backend turns" {
     defer allocator.free(repo_dir);
     const base_sha = try seedTwoCommitRepo(&tmp, allocator, io, repo_dir);
     defer allocator.free(base_sha);
-    const nav_cache = try std.fs.path.join(allocator, &.{ root, "nav-cache" });
-    defer allocator.free(nav_cache);
 
     var mock: CountingReviewer = .{ .checkout = repo_dir };
     const cases = [_]struct { config: []const u8, field: []const u8 }{
@@ -1496,12 +789,12 @@ test "invalid review config fails with a diagnostic and zero backend turns" {
         const code = try subject.runWithServices(
             allocator,
             io,
-            &.{ base_sha, "--no-index", "--quiet", "-o", output },
+            &.{ base_sha, "--quiet", "-o", output },
             &stdout.writer,
             &stderr.writer,
             &environment,
             .{ .context = &mock, .runTurnFn = CountingReviewer.turn },
-            .{ .cwd = repo_dir, .nav_cache_root = nav_cache, .user_config_path = absent_user_config_path },
+            .{ .cwd = repo_dir, .user_config_path = absent_user_config_path },
         );
         try std.testing.expectEqual(subject.ExitCode.failure, code);
         try std.testing.expectEqual(@as(usize, 0), mock.calls.load(.monotonic));
@@ -1526,8 +819,6 @@ test "review reports duplicate finding ids without writing an artifact" {
         .sub_path = "repo/.matcha.json",
         .data = "{\"schema_version\":1,\"loop\":{},\"review\":{\"auto\":true,\"history\":{\"days\":90}}}",
     });
-    const nav_cache = try std.fs.path.join(allocator, &.{ root, "nav-cache" });
-    defer allocator.free(nav_cache);
     const output = try std.fs.path.join(allocator, &.{ root, "review-duplicate.html" });
     defer allocator.free(output);
 
@@ -1542,12 +833,12 @@ test "review reports duplicate finding ids without writing an artifact" {
     const result = subject.runWithServices(
         allocator,
         io,
-        &.{ base_sha, "--no-index", "--quiet", "-o", output },
+        &.{ base_sha, "--quiet", "-o", output },
         &stdout.writer,
         &stderr.writer,
         &environment,
         .{ .context = &mock, .runTurnFn = DuplicateFindingReviewer.turn },
-        .{ .cwd = repo_dir, .nav_cache_root = nav_cache, .user_config_path = absent_user_config_path },
+        .{ .cwd = repo_dir, .user_config_path = absent_user_config_path },
     );
     try std.testing.expectError(error.DuplicateFindingId, result);
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "review-duplicate.html", .{}));

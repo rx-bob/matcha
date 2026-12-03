@@ -210,7 +210,6 @@ pub fn writeReviewHtml(
     output_path: []const u8,
     title: []const u8,
     payload: []const u8,
-    nav_payload_b64: ?[]const u8,
 ) !void {
     std.debug.assert(output_path.len > 0);
     std.debug.assert(title.len <= std.math.maxInt(u32));
@@ -223,15 +222,6 @@ pub fn writeReviewHtml(
     try file.writeStreamingAll(io, "  <script type=\"application/json\" id=\"review-data\">\n");
     try writeEmbeddedJson(io, file, payload);
     try file.writeStreamingAll(io, "\n  </script>\n  <script>window.REVIEW_DATA = JSON.parse(document.getElementById(\"review-data\").textContent);</script>\n");
-    if (nav_payload_b64) |nav_b64| {
-        if (nav_b64.len > 0) {
-            std.debug.assert(nav_b64.len <= std.math.maxInt(u32));
-            std.debug.assert(std.mem.indexOfScalar(u8, nav_b64, '<') == null);
-            try file.writeStreamingAll(io, "  <script type=\"application/gzip+base64\" id=\"nav-data\">");
-            try file.writeStreamingAll(io, nav_b64);
-            try file.writeStreamingAll(io, "</script>\n");
-        }
-    }
     try file.writeStreamingAll(io, "  <title>");
     try writeEscapedHtmlText(io, file, title);
     try file.writeStreamingAll(io, "</title>\n");

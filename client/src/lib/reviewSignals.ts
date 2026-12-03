@@ -7,7 +7,6 @@ import type {
   ReviewSignalCategory,
   ReviewSignals,
   SignalItem,
-  SymbolFanIn,
 } from "./reviewTypes"
 import type { FindingTriageStatus } from "./reviewTriage"
 
@@ -24,7 +23,6 @@ export const signalCategoryLabels: Record<ReviewSignalCategory, string> = {
   weakened_test: "Weakened test",
   escape_hatch: "Escape hatch",
   high_risk_path: "High-risk path",
-  blast_radius: "Blast radius",
 }
 
 export interface SignalCategoryCount {
@@ -233,10 +231,7 @@ function signed(value: number): string {
   return `${value > 0 ? "+" : "−"}${Math.abs(value)}`
 }
 
-export function formatFunctionMetricChips(
-  fnDelta: FunctionDelta,
-  symbolFanIn?: SymbolFanIn | null,
-): string[] {
+export function formatFunctionMetricChips(fnDelta: FunctionDelta): string[] {
   const chips = [
     `CC ${fnDelta.cyclomaticBefore}→${fnDelta.cyclomaticAfter}${fnDelta.cyclomaticDelta === 0 ? "" : ` (${signed(fnDelta.cyclomaticDelta)})`}`,
   ]
@@ -245,7 +240,6 @@ export function formatFunctionMetricChips(
   }
   if (fnDelta.lineCountDelta !== 0) chips.push(`${signed(fnDelta.lineCountDelta)} lines`)
   if (fnDelta.signatureChanged) chips.push("API changed")
-  if (symbolFanIn && symbolFanIn.callerFiles > 0) chips.push(`${symbolFanIn.callerFiles} callers`)
   if (fnDelta.emptyCatchAdded > 0) chips.push("empty catch")
   return chips
 }
@@ -274,7 +268,6 @@ export function functionMetricAnchor(
 export function functionMetricBars(
   functions: readonly FunctionDelta[],
   hunks: readonly DiffHunkRange[],
-  symbols: readonly SymbolFanIn[] = [],
 ): FunctionMetricBar[] {
   const bars: FunctionMetricBar[] = []
   const seen = new Set<string>()
@@ -284,13 +277,10 @@ export function functionMetricBars(
     const anchor = functionMetricAnchor(fnDelta, hunks)
     if (!anchor) continue
     seen.add(key)
-    const fanIn = symbols.find(
-      (symbol) => symbol.line >= fnDelta.startLine && symbol.line <= fnDelta.endLine,
-    ) ?? null
     bars.push({
       line: anchor.line,
       label: fnDelta.name,
-      chips: formatFunctionMetricChips(fnDelta, fanIn),
+      chips: formatFunctionMetricChips(fnDelta),
       clamped: anchor.clamped,
     })
   }

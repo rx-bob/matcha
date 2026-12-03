@@ -24,7 +24,6 @@ pub const review_signals_scorer = @import("review/signals/scorer.zig");
 pub const review_signals_diff_heuristics = @import("review/signals/diff_heuristics.zig");
 pub const review_signals_git_history = @import("review/signals/git_history.zig");
 pub const review_signals_pipeline = @import("review/signals/pipeline.zig");
-pub const review_signals_scip_fanin = @import("review/signals/scip_fanin.zig");
 pub const review_signals_ts_metrics = @import("review/signals/ts_metrics.zig");
 pub const review_personas = @import("review/review_personas.zig");
 pub const review_git = @import("review/review_git.zig");
@@ -57,10 +56,3 @@ pub const review_pr = @import("review/review_pr.zig");
 pub const review_worktree = @import("review/review_worktree.zig");
 
 pub const serve_review_api = @import("serve/serve_review_api.zig");
-
-pub const nav_index = @import("nav/nav_index.zig");
-pub const scip_proto = @import("nav/scip_proto.zig");
-pub const scip_compile = @import("nav/scip_compile.zig");
-pub const nav_store = @import("nav/nav_store.zig");
-pub const nav_slice = @import("nav/nav_slice.zig");
-pub const scip_runner = @import("nav/scip_runner.zig");

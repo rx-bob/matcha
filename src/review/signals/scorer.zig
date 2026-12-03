@@ -15,7 +15,6 @@ pub const weight_missing_co_change: u32 = 10;
 pub const weight_test_gap: u32 = 8;
 pub const weight_weakened_test: u32 = 25;
 pub const weight_escape_hatch: u32 = 4;
-pub const weight_caller_file: u32 = 2;
 
 pub const max_kind_bytes: usize = 256;
 
@@ -77,8 +76,6 @@ pub const RawFile = struct {
     escapeHatches: []const EscapeHatch = &.{},
     weakenedTests: []const WeakenedTest = &.{},
     astEmptyCatch: bool = false,
-    maxFanIn: ?u32 = null,
-    changedSymbols: []const signals_schema.FanInSymbol = &.{},
     functions: []const RawFunction = &.{},
 };
 
@@ -173,7 +170,6 @@ fn freeFileSignals(allocator: std.mem.Allocator, file: signals_schema.FileSignal
     for (file.riskReasons) |reason| allocator.free(reason);
     if (file.riskReasons.len > 0) allocator.free(file.riskReasons);
     freeFunctionDeltas(allocator, file.functions);
-    if (file.changedSymbols.len > 0) allocator.free(file.changedSymbols);
 }
 
 fn freeSignalItemsAlloc(
@@ -279,53 +275,6 @@ fn duplicateItemId(items: []const signals_schema.SignalItem, id: []const u8) boo
     return false;
 }
 
-fn dedupeSymbolsAlloc(
-    allocator: std.mem.Allocator,
-    symbols: []const signals_schema.FanInSymbol,
-) std.mem.Allocator.Error![]const signals_schema.FanInSymbol {
-    std.debug.assert(symbols.len <= review_schema.max_records);
-    var unique: std.ArrayList(signals_schema.FanInSymbol) = .empty;
-    errdefer unique.deinit(allocator);
-    try unique.ensureTotalCapacity(allocator, @intCast(symbols.len));
-    for (symbols) |entry| {
-        std.debug.assert(entry.symbol.line > 0);
-        var duplicate = false;
-        for (unique.items) |prior| {
-            if (sameSymbol(prior.symbol, entry.symbol)) {
-                duplicate = true;
-                break;
-            }
-        }
-        if (!duplicate) unique.appendAssumeCapacity(entry);
-    }
-    return unique.toOwnedSlice(allocator);
-}
-
-fn convertChangedSymbolsAlloc(
-    allocator: std.mem.Allocator,
-    symbols: []const signals_schema.FanInSymbol,
-) std.mem.Allocator.Error![]const signals_schema.SymbolFanIn {
-    std.debug.assert(symbols.len <= review_schema.max_records);
-    if (symbols.len == 0) return &.{};
-    const converted = try allocator.alloc(signals_schema.SymbolFanIn, symbols.len);
-    for (symbols, converted) |entry, *symbol| {
-        std.debug.assert(entry.symbol.line > 0);
-        symbol.* = entry.symbol;
-    }
-    return converted;
-}
-
-fn sameSymbol(left: signals_schema.SymbolFanIn, right: signals_schema.SymbolFanIn) bool {
-    std.debug.assert(left.symbolName.len > 0);
-    std.debug.assert(right.symbolName.len > 0);
-    if (!std.mem.eql(u8, left.symbolName, right.symbolName)) return false;
-    if (!std.mem.eql(u8, left.file, right.file)) return false;
-    if (left.line != right.line) return false;
-    if (left.callerFiles != right.callerFiles) return false;
-    if (left.totalRefs != right.totalRefs) return false;
-    return left.signatureOrDefChanged == right.signatureOrDefChanged;
-}
-
 const FileScore = struct {
     allocator: std.mem.Allocator,
     path: []const u8,
@@ -423,16 +372,12 @@ fn scoreFile(
 
     const functions = try convertFunctions(allocator, raw.functions);
     errdefer freeFunctionDeltas(allocator, functions);
-    const fan_in_symbols = try dedupeSymbolsAlloc(allocator, raw.changedSymbols);
-    defer if (fan_in_symbols.len > 0) allocator.free(fan_in_symbols);
-    const changed_symbols = try convertChangedSymbolsAlloc(allocator, fan_in_symbols);
-    errdefer if (changed_symbols.len > 0) allocator.free(changed_symbols);
 
     var score: FileScore = .{ .allocator = allocator, .path = raw.path, .items = items };
     errdefer score.deinitReasons();
 
     const is_hotspot = raw.isHotspot orelse (churn_touches >= config.thresholds.hotspot_touches);
-    try promoteAll(&score, raw, fan_in_symbols, is_hotspot, missing_co_changes, config, summary);
+    try promoteAll(&score, raw, is_hotspot, missing_co_changes, config, summary);
 
     const escape_hatch_count = score.escape_hatches +| emptyCatchTotal(raw.functions);
     const tier = tallySummary(&score, escape_hatch_count, summary);
@@ -449,9 +394,7 @@ fn scoreFile(
         .highRiskPathCategory = raw.highRiskPathCategory,
         .hasMatchingTestChange = raw.hasMatchingTestChange,
         .escapeHatchCount = escape_hatch_count,
-        .maxFanIn = raw.maxFanIn,
         .functions = functions,
-        .changedSymbols = changed_symbols,
     };
 }
 
@@ -475,9 +418,7 @@ fn noiseFileSignals(
         .highRiskPathCategory = raw.highRiskPathCategory,
         .hasMatchingTestChange = raw.hasMatchingTestChange,
         .escapeHatchCount = 0,
-        .maxFanIn = raw.maxFanIn,
         .functions = &.{},
-        .changedSymbols = &.{},
     };
 }
 
@@ -503,7 +444,6 @@ fn tallySummary(
 fn promoteAll(
     score: *FileScore,
     raw: RawFile,
-    changed_symbols: []const signals_schema.FanInSymbol,
     is_hotspot: bool,
     missing_co_changes: []const signals_schema.MissingCoChange,
     config: signals_config.ReviewConfig,
@@ -515,7 +455,6 @@ fn promoteAll(
     try promoteFileSignals(
         score,
         raw,
-        changed_symbols,
         is_hotspot,
         missing_co_changes,
         config,
@@ -526,7 +465,6 @@ fn promoteAll(
 fn promoteFileSignals(
     score: *FileScore,
     raw: RawFile,
-    changed_symbols: []const signals_schema.FanInSymbol,
     is_hotspot: bool,
     missing_co_changes: []const signals_schema.MissingCoChange,
     config: signals_config.ReviewConfig,
@@ -534,14 +472,12 @@ fn promoteFileSignals(
 ) !void {
     std.debug.assert(score.path.len > 0);
     std.debug.assert(config.history.days > 0);
-    std.debug.assert(changed_symbols.len <= review_schema.max_records);
     try promoteHotspot(score, raw, is_hotspot, config);
     try promoteHighRiskPath(score, raw, summary);
     try promoteTestGap(score, raw, summary);
     try promoteWeakenedTests(score, raw);
     try promoteEscapeHatches(score, raw);
     try promoteCoChanges(score, raw.path, missing_co_changes, config.thresholds);
-    try promoteFanIn(score, raw, changed_symbols, config.thresholds);
 }
 
 fn promoteFunction(
@@ -944,52 +880,6 @@ fn promoteCoChanges(
             .{ co_change.confidencePct, co_change.totalTouches },
             null,
             co_change.expectedPath,
-        );
-    }
-}
-
-fn promoteFanIn(
-    score: *FileScore,
-    raw: RawFile,
-    changed_symbols: []const signals_schema.FanInSymbol,
-    thresholds: signals_config.ThresholdConfig,
-) std.mem.Allocator.Error!void {
-    std.debug.assert(raw.path.len > 0);
-    std.debug.assert(changed_symbols.len <= review_schema.max_records);
-    var top_fan_in: u32 = 0;
-    for (changed_symbols) |entry| {
-        std.debug.assert(entry.symbol.line > 0);
-        if (entry.symbol.callerFiles > top_fan_in) top_fan_in = entry.symbol.callerFiles;
-    }
-    if (raw.maxFanIn) |fan_in| {
-        if (fan_in > top_fan_in) top_fan_in = fan_in;
-    }
-    if (top_fan_in == 0 or top_fan_in < thresholds.fan_in_high) return;
-
-    score.addPoints(top_fan_in *| weight_caller_file);
-    try score.addReason("{d} callers", .{top_fan_in});
-
-    for (changed_symbols) |entry| {
-        const symbol = entry.symbol;
-        if (symbol.callerFiles < thresholds.fan_in_high) continue;
-        const severity: review_schema.FindingSeverity =
-            if (symbol.signatureOrDefChanged) .critical else .warning;
-        try score.promote(
-            .blast_radius,
-            severity,
-            symbol.symbolName,
-            symbol.line,
-            "{d} callers of {s}",
-            .{ symbol.callerFiles, symbol.symbolName },
-            "{s} is referenced from {d} other files in {d} refs.",
-            .{ symbol.symbolName, symbol.callerFiles, symbol.totalRefs },
-            .{
-                .file = symbol.file,
-                .side = entry.side,
-                .startLine = symbol.line,
-                .endLine = symbol.line,
-            },
-            null,
         );
     }
 }

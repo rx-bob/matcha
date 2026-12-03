@@ -16,7 +16,6 @@ pub const ThresholdConfig = struct {
     hotspot_touches: u32 = 10,
     co_change_min_confidence_pct: u8 = 60,
     co_change_min_commits: u32 = 3,
-    fan_in_high: u32 = 10,
 };
 
 pub const ReviewConfig = struct {
@@ -270,8 +269,6 @@ fn applyThresholds(
                 "review.thresholds.co_change_min_commits",
                 diagnostic,
             );
-        } else if (std.mem.eql(u8, key, "fan_in_high")) {
-            thresholds.fan_in_high = try readU32(value, source, "review.thresholds.fan_in_high", diagnostic);
         } else {
             try diagnostic.print(
                 "Config {s}: unknown review threshold field {s}\n",

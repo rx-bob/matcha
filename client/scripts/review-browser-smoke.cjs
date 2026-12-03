@@ -71,14 +71,13 @@ v2Review.signals = {
       path: 'src/OrderService.java',
       riskTier: 'high',
       riskScore: 92,
-      riskReasons: ['CC +7', 'Public API changed', 'Hotspot (18 touches)', 'No test change', 'Escape hatch (1)', '14 callers'],
+      riskReasons: ['CC +7', 'Public API changed', 'Hotspot (18 touches)', 'No test change', 'Escape hatch (1)'],
       noiseKind: null,
       churnTouches: 18,
       isHotspot: true,
       highRiskPathCategory: null,
       hasMatchingTestChange: false,
       escapeHatchCount: 1,
-      maxFanIn: 14,
       functions: [
         {
           name: 'capture',
@@ -138,9 +137,6 @@ v2Review.signals = {
           emptyCatchAdded: 0,
         },
       ],
-      changedSymbols: [
-        { symbolName: 'Order#capture', file: 'src/OrderService.java', line: 12, callerFiles: 14, totalRefs: 31, signatureOrDefChanged: true },
-      ],
     },
     {
       path: 'src/DiscountPolicy.java',
@@ -153,14 +149,12 @@ v2Review.signals = {
       highRiskPathCategory: null,
       hasMatchingTestChange: true,
       escapeHatchCount: 0,
-      maxFanIn: 2,
       functions: [],
-      changedSymbols: [],
     },
-    { path: 'src/OrderController.java', riskTier: 'low', riskScore: 8, riskReasons: [], noiseKind: null, churnTouches: 1, isHotspot: false, highRiskPathCategory: null, hasMatchingTestChange: true, escapeHatchCount: 0, maxFanIn: 0, functions: [], changedSymbols: [] },
-    { path: 'src/DiscountRule.java', riskTier: 'low', riskScore: 4, riskReasons: [], noiseKind: null, churnTouches: 0, isHotspot: false, highRiskPathCategory: null, hasMatchingTestChange: null, escapeHatchCount: 0, maxFanIn: null, functions: [], changedSymbols: [] },
-    { path: 'src/LegacyDiscount.java', riskTier: 'low', riskScore: 2, riskReasons: [], noiseKind: null, churnTouches: 0, isHotspot: false, highRiskPathCategory: null, hasMatchingTestChange: null, escapeHatchCount: 0, maxFanIn: null, functions: [], changedSymbols: [] },
-    { path: noisePath, riskTier: 'noise', riskScore: 0, riskReasons: [], noiseKind: 'generated', churnTouches: 0, isHotspot: false, highRiskPathCategory: null, hasMatchingTestChange: null, escapeHatchCount: 0, maxFanIn: null, functions: [], changedSymbols: [] },
+    { path: 'src/OrderController.java', riskTier: 'low', riskScore: 8, riskReasons: [], noiseKind: null, churnTouches: 1, isHotspot: false, highRiskPathCategory: null, hasMatchingTestChange: true, escapeHatchCount: 0, functions: [] },
+    { path: 'src/DiscountRule.java', riskTier: 'low', riskScore: 4, riskReasons: [], noiseKind: null, churnTouches: 0, isHotspot: false, highRiskPathCategory: null, hasMatchingTestChange: null, escapeHatchCount: 0, functions: [] },
+    { path: 'src/LegacyDiscount.java', riskTier: 'low', riskScore: 2, riskReasons: [], noiseKind: null, churnTouches: 0, isHotspot: false, highRiskPathCategory: null, hasMatchingTestChange: null, escapeHatchCount: 0, functions: [] },
+    { path: noisePath, riskTier: 'noise', riskScore: 0, riskReasons: [], noiseKind: 'generated', churnTouches: 0, isHotspot: false, highRiskPathCategory: null, hasMatchingTestChange: null, escapeHatchCount: 0, functions: [] },
   ],
   items: [
     {
@@ -274,9 +268,7 @@ deepReview.signals = {
       highRiskPathCategory: null,
       hasMatchingTestChange: null,
       escapeHatchCount: 0,
-      maxFanIn: null,
       functions: [],
-      changedSymbols: [],
     },
     {
       path: deepNoisePath,
@@ -289,9 +281,7 @@ deepReview.signals = {
       highRiskPathCategory: null,
       hasMatchingTestChange: null,
       escapeHatchCount: 0,
-      maxFanIn: null,
       functions: [],
-      changedSymbols: [],
     },
   ],
   items: [],
@@ -406,34 +396,9 @@ function makeServer(firstDiscussion) {
       response.end(await fs.readFile(file));
       return;
     }
-    if (url.pathname === '/api/review/status') {
-      json(response, { available: true, checkoutExists: true, lsp: { state: 'ready', language: 'java' } });
-      return;
-    }
     if (url.pathname === '/api/review/file') {
       const filePath = url.searchParams.get('path') || 'src/DiscountPolicy.java';
       json(response, { path: filePath, language: 'java', content: sources[filePath] || sources['src/DiscountPolicy.java'], lineCount: 124, truncated: false });
-      return;
-    }
-    if (url.pathname === '/api/review/definition') {
-      const filePath = url.searchParams.get('path');
-      const locations = filePath === 'src/OrderController.java'
-        ? [
-          { path: 'src/OrderService.java', startLine: 3, startCol: 8, endLine: 3, endCol: 20, preview: 'void capture(Order order)' },
-          { path: 'src/DiscountPolicy.java', startLine: 3, startCol: 12, endLine: 3, endCol: 21, preview: 'boolean isAllowed(Order order)' },
-        ]
-        : filePath === 'src/OrderService.java'
-          ? [{ path: 'src/DiscountPolicy.java', startLine: 3, startCol: 12, endLine: 3, endCol: 21, preview: 'boolean isAllowed(Order order)' }]
-          : [];
-      json(response, { state: 'ready', locations });
-      return;
-    }
-    if (url.pathname === '/api/review/references') {
-      json(response, { state: 'ready', locations: [{ path: 'src/OrderController.java', startLine: 3, startCol: 8, endLine: 3, endCol: 20, preview: 'service.capture(order)' }] });
-      return;
-    }
-    if (url.pathname === '/api/review/hover') {
-      json(response, { state: 'ready', markdown: '```java\nvoid capture(Order order)\n```' });
       return;
     }
     if (url.pathname === '/api/review/backends' && request.method === 'GET') {
@@ -596,7 +561,6 @@ async function checkV2(page, artifacts) {
   assert.match(barTexts[0], /Nesting 2→5/);
   assert.match(barTexts[0], /\+24 lines/);
   assert.match(barTexts[0], /API changed/);
-  assert.match(barTexts[0], /14 callers/);
   assert.match(barTexts[0], /empty catch/);
   assert.match(barTexts[1], /captureTwin ·/);
   assert.match(barTexts[1], /CC 4→6 \(\+2\)/);
@@ -643,7 +607,6 @@ async function checkV2(page, artifacts) {
   assert.equal(await header.locator('.risk-pill').textContent(), 'H');
   const headerText = await header.textContent();
   assert.match(headerText, /Hotspot: 18 touches/);
-  assert.match(headerText, /Max fan-in: 14 callers/);
   assert.match(headerText, /No test change/);
 
   await signalCards.first().getByRole('button', { name: 'Flag', exact: true }).click();
@@ -652,16 +615,6 @@ async function checkV2(page, artifacts) {
   assert.equal(v2Triage.findingStatus['sig:complexity:src/OrderService.java:3'], 'flagged');
   await signalCards.first().getByRole('button', { name: 'Flag', exact: true }).click();
 
-  const clicked = await orderCard.evaluate((card) => {
-    const host = card.querySelector('.pierre-host');
-    const token = [...host.shadowRoot.querySelectorAll('[data-line="39"] span')].find((span) => span.textContent.includes('discountPolicy'));
-    token?.dispatchEvent(new MouseEvent('click', { bubbles: true, ctrlKey: true }));
-    return Boolean(token);
-  });
-  assert(clicked, 'symbol token renders in the v2 diff');
-  await page.locator('.source-drawer').waitFor();
-  await page.keyboard.press('Escape');
-  await page.locator('.source-drawer').waitFor({ state: 'hidden' });
   assert.equal(await page.locator('.finding-card').count(), 0, 'zero AI chrome when reviews are empty');
   assert.equal(await page.locator('.persona-menu').count(), 0);
 }
@@ -1614,19 +1567,6 @@ async function checkOffline(page) {
     });
     assert.match(inlineLine.text, /discountPolicy/);
     assert.match(inlineLine.highlight, /3px 0px 0px 0px inset/);
-    const clickedSymbol = await inlineDiff.evaluate((host) => {
-      const token = [...host.shadowRoot.querySelectorAll('[data-line="39"] span')].find((span) => span.textContent.includes('discountPolicy'));
-      if (!token) return false;
-      token.dispatchEvent(new MouseEvent('click', { bubbles: true, ctrlKey: true }));
-      return true;
-    });
-    assert(clickedSymbol, `changed symbol token is rendered: ${await inlineDiff.evaluate((host) => [...host.shadowRoot.querySelectorAll('[data-line="39"] span')].map((span) => span.textContent))}`);
-    await page.locator('.source-drawer').waitFor();
-    await page.waitForFunction(() => document.querySelector('.source-code'));
-    const symbolRequest = apiRequests.find((request) => request.pathname === '/api/review/definition' && request.searchParams.get('path') === 'src/OrderService.java');
-    assert(symbolRequest, 'symbol click requests a definition in the changed file');
-    assert.equal(symbolRequest.searchParams.get('col'), '10', 'symbol click sends the 1-based UTF-16 start column');
-    await page.keyboard.press('Escape');
     await page.locator('body').press('j');
     await page.getByRole('button', { name: /Security/ }).click();
     await page.locator('.related-locations .location-chip').first().click();
@@ -1646,21 +1586,6 @@ async function checkOffline(page) {
       console.log('TARGET_FAILURE', JSON.stringify({ requests: await page.evaluate(() => performance.getEntriesByType('resource').map((entry) => entry.name).filter((name) => name.includes('/api/review/'))), host: await page.locator('.source-code').evaluate((element) => ({ attrs: [...element.attributes].map((attr) => [attr.name, attr.value]), lines: [...(element.shadowRoot?.querySelectorAll('[data-line]') ?? [])].map((line) => line.getAttribute('data-line')).slice(-10), scroll: [...(element.shadowRoot?.querySelectorAll('*') ?? [])].filter((node) => node.scrollHeight > node.clientHeight + 5).map((node) => ({tag:node.tagName,cls:node.className?.toString?.(),scrollTop:node.scrollTop,scrollHeight:node.scrollHeight,clientHeight:node.clientHeight})).slice(0,10) })), errors }));
       throw error;
     });
-    const hoverColumn = await page.locator('.source-code').evaluate((host) => {
-      const token = [...host.shadowRoot.querySelectorAll('[data-line="118"] span[data-char]')].find((span) => span.textContent.includes('placeholder116'));
-      if (!token) return 0;
-      const range = document.createRange();
-      range.selectNodeContents(token.closest('[data-line]'));
-      range.setEndBefore(token);
-      const column = range.toString().length + 1;
-      token?.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, composed: true, ctrlKey: true, pointerType: 'mouse' }));
-      return column;
-    });
-    assert(hoverColumn > 0, 'source hover token is rendered');
-    await page.locator('.source-drawer .hover-card').waitFor();
-    const hoverRequest = apiRequests.find((request) => request.pathname === '/api/review/hover' && request.searchParams.get('path') === 'src/OrderController.java');
-    assert(hoverRequest, 'modified token hover requests language-server hover');
-    assert.equal(hoverRequest.searchParams.get('col'), String(hoverColumn));
     await page.keyboard.press('Escape');
     assert.equal(await drawer.count(), 0);
     const viewed = page.locator('label.viewed input').first();
@@ -1695,16 +1620,6 @@ async function checkOffline(page) {
     assert.equal(await drawer.evaluate((element) => element.classList.contains('expanded')), true);
     await page.getByRole('button', { name: 'Restore drawer width' }).click();
     assert.equal(await drawer.evaluate((element) => element.classList.contains('expanded')), false);
-    await page.getByRole('button', { name: 'Go to definition' }).click();
-    const definitionCandidates = page.locator('.candidate-list button');
-    await definitionCandidates.first().waitFor();
-    assert.equal(await definitionCandidates.count(), 2);
-    await definitionCandidates.filter({ hasText: 'src/OrderService.java' }).click();
-    await page.getByRole('button', { name: 'Go to definition' }).click();
-    await page.locator('.breadcrumbs button').filter({ hasText: 'Definition' }).first().click();
-    assert((await page.locator('.breadcrumbs button').count()) >= 2);
-    await page.locator('.breadcrumbs button').first().click();
-    assert.match(await page.locator('.drawer-title strong').textContent(), /OrderController\.java/);
     await page.keyboard.press('Escape');
     assert.equal(await drawer.count(), 0);
 

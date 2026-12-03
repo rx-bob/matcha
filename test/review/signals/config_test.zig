@@ -21,7 +21,6 @@ fn expectDefaults(cfg: config.ReviewConfig) !void {
     try std.testing.expectEqual(@as(u32, 10), cfg.thresholds.hotspot_touches);
     try std.testing.expectEqual(@as(u8, 60), cfg.thresholds.co_change_min_confidence_pct);
     try std.testing.expectEqual(@as(u32, 3), cfg.thresholds.co_change_min_commits);
-    try std.testing.expectEqual(@as(u32, 10), cfg.thresholds.fan_in_high);
 }
 
 test "review config user paths follow XDG_CONFIG_HOME and the plan config.json name" {
@@ -97,7 +96,7 @@ test "review config merges project overrides over user overrides over defaults" 
         \\  "review": {
         \\    "auto": true,
         \\    "history": { "days": 30 },
-        \\    "thresholds": { "cyclomatic_delta": 9, "fan_in_high": 20 }
+        \\    "thresholds": { "cyclomatic_delta": 9 }
         \\  }
         \\}
     );
@@ -123,7 +122,6 @@ test "review config merges project overrides over user overrides over defaults" 
     try std.testing.expectEqual(@as(u32, 30), resolved.config.history.days);
     try std.testing.expectEqual(@as(u32, 150), resolved.config.history.max_commits);
     try std.testing.expectEqual(@as(u32, 9), resolved.config.thresholds.cyclomatic_delta);
-    try std.testing.expectEqual(@as(u32, 20), resolved.config.thresholds.fan_in_high);
     try std.testing.expectEqual(@as(u32, 6), resolved.config.thresholds.nesting_min);
     try std.testing.expectEqual(@as(u32, 15), resolved.config.thresholds.cyclomatic_max);
     try std.testing.expectEqual(@as(u32, 80), resolved.config.thresholds.function_lines_max);

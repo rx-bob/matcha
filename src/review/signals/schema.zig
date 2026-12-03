@@ -18,7 +18,6 @@ pub const SignalCategory = enum {
     weakened_test,
     escape_hatch,
     high_risk_path,
-    blast_radius,
 };
 
 pub const MissingCoChange = struct {
@@ -49,20 +48,6 @@ pub const FunctionDelta = struct {
     emptyCatchAdded: u32,
 };
 
-pub const SymbolFanIn = struct {
-    symbolName: []const u8,
-    file: []const u8,
-    line: u32,
-    callerFiles: u32,
-    totalRefs: u32,
-    signatureOrDefChanged: bool,
-};
-
-pub const FanInSymbol = struct {
-    symbol: SymbolFanIn,
-    side: review_schema.AnchorSide = .new,
-};
-
 pub const FileSignals = struct {
     path: []const u8,
     riskTier: RiskTier,
@@ -74,9 +59,7 @@ pub const FileSignals = struct {
     highRiskPathCategory: ?HighRiskPathKind = null,
     hasMatchingTestChange: ?bool = null,
     escapeHatchCount: u32,
-    maxFanIn: ?u32 = null,
     functions: []const FunctionDelta,
-    changedSymbols: []const SymbolFanIn,
 };
 
 pub const SignalItem = struct {
@@ -116,7 +99,6 @@ pub const ReviewSignals = struct {
             if (file.riskReasons.len > 0) allocator.free(file.riskReasons);
             for (file.functions) |function| allocator.free(function.name);
             if (file.functions.len > 0) allocator.free(file.functions);
-            if (file.changedSymbols.len > 0) allocator.free(file.changedSymbols);
         }
         if (self.files.len > 0) allocator.free(self.files);
         for (self.items) |item| {
@@ -205,10 +187,6 @@ fn validateFile(file: *const FileSignals) review_schema.ReviewError!void {
     for (file.functions) |function| {
         try validateFunction(&function);
     }
-    try requireCount(file.changedSymbols.len);
-    for (file.changedSymbols) |symbol| {
-        try validateSymbol(&symbol);
-    }
 }
 
 fn validateFunction(function: *const FunctionDelta) review_schema.ReviewError!void {
@@ -218,14 +196,6 @@ fn validateFunction(function: *const FunctionDelta) review_schema.ReviewError!vo
     }
     std.debug.assert(function.name.len > 0);
     std.debug.assert(function.endLine >= function.startLine);
-}
-
-fn validateSymbol(symbol: *const SymbolFanIn) review_schema.ReviewError!void {
-    try requireText(symbol.symbolName);
-    try requireText(symbol.file);
-    if (symbol.line == 0) return error.InvalidDocument;
-    std.debug.assert(symbol.symbolName.len > 0);
-    std.debug.assert(symbol.line > 0);
 }
 
 fn validateItem(item: *const SignalItem) review_schema.ReviewError!void {

@@ -1,8 +1,6 @@
 const std = @import("std");
 const catalog = @import("serve_catalog.zig");
 const routes = @import("serve_routes.zig");
-const nav_index = @import("../nav/nav_index.zig");
-const nav_store = @import("../nav/nav_store.zig");
 const review_pr = @import("../review/review_pr.zig");
 const discuss = @import("../review/review_discuss.zig");
 
@@ -36,24 +34,12 @@ pub const Response = struct {
     }
 };
 
-const NavOperation = enum { definition, references, hover };
-
-const ApiLocation = struct {
-    path: []const u8,
-    external: bool,
-    startLine: u32,
-    startCol: u32,
-    endLine: u32,
-    endCol: u32,
-};
+const Side = enum { head, base };
 
 const Query = struct {
     artifact: ?[]const u8 = null,
     path: ?[]const u8 = null,
-    line: ?[]const u8 = null,
-    col: ?[]const u8 = null,
     side: ?[]const u8 = null,
-    warm: ?[]const u8 = null,
 };
 
 fn parseQuery(allocator: std.mem.Allocator, args: []const u8) !Query {
@@ -80,12 +66,11 @@ fn parseQuery(allocator: std.mem.Allocator, args: []const u8) !Query {
 pub const Checkout = struct {
     root: []const u8,
     repo_root: ?[]const u8 = null,
-    language: ?[]const u8,
     head_sha: ?[]const u8,
     base_sha: ?[]const u8 = null,
 };
 
-fn navRoot(checkout: Checkout) []const u8 {
+fn sourceRoot(checkout: Checkout) []const u8 {
     return checkout.repo_root orelse checkout.root;
 }
 
@@ -101,13 +86,10 @@ fn lookup(allocator: std.mem.Allocator, scanner: *catalog.Scanner, artifact: []c
     errdefer allocator.free(root_owned);
     const repo_root_owned = if (entry.metadata.repo_root) |repo| try allocator.dupe(u8, repo) else null;
     errdefer if (repo_root_owned) |value| allocator.free(value);
-    const language = entry.metadata.review_language;
-    const owned_language = if (language) |value| try allocator.dupe(u8, value) else null;
-    errdefer if (owned_language) |value| allocator.free(value);
     const head_sha = if (entry.metadata.review_head_sha) |sha| try allocator.dupe(u8, sha) else null;
     errdefer if (head_sha) |value| allocator.free(value);
     const base_sha = if (entry.metadata.review_base_sha) |sha| try allocator.dupe(u8, sha) else null;
-    return .{ .root = root_owned, .repo_root = repo_root_owned, .language = owned_language, .head_sha = head_sha, .base_sha = base_sha };
+    return .{ .root = root_owned, .repo_root = repo_root_owned, .head_sha = head_sha, .base_sha = base_sha };
 }
 
 pub fn revisionMessage(expected: []const u8, porcelain: []const u8) ?[]const u8 {
@@ -200,15 +182,14 @@ fn failure(allocator: std.mem.Allocator, status: []const u8, message: []const u8
     return jsonResponse(allocator, status, .{ .message = message });
 }
 
-pub fn handle(allocator: std.mem.Allocator, io: std.Io, scanner: *catalog.Scanner, store: ?*nav_store.Store, method: []const u8, target: []const u8, body: []const u8) !Response {
-    return handleWithDiscussion(allocator, io, scanner, store, method, target, body, .{});
+pub fn handle(allocator: std.mem.Allocator, io: std.Io, scanner: *catalog.Scanner, method: []const u8, target: []const u8, body: []const u8) !Response {
+    return handleWithDiscussion(allocator, io, scanner, method, target, body, .{});
 }
 
 pub fn handleWithDiscussion(
     allocator: std.mem.Allocator,
     io: std.Io,
     scanner: *catalog.Scanner,
-    store: ?*nav_store.Store,
     method: []const u8,
     target: []const u8,
     body: []const u8,
@@ -233,118 +214,21 @@ pub fn handleWithDiscussion(
     if (std.mem.eql(u8, method, "POST") and !is_discuss) return failure(allocator, "405 Method Not Allowed", "This review endpoint does not accept POST");
     if (is_discuss and !std.mem.eql(u8, method, "POST")) return failure(allocator, "405 Method Not Allowed", "Use POST for review discussion");
     if (is_discuss or is_catalog) {
-        if (query.path != null or query.line != null or query.col != null or query.side != null or query.warm != null) {
+        if (query.path != null or query.side != null) {
             return failure(allocator, "400 Bad Request", "Invalid discussion query");
         }
         if (is_catalog) return backendCatalogResponse(allocator, io, services);
         return discussFinding(allocator, scratch, io, checkout, body, services);
     }
 
-    if (std.mem.eql(u8, endpoint, "status")) {
-        if (query.line != null or query.col != null) return failure(allocator, "400 Bad Request", "Invalid status query");
-        const warm = if (query.warm) |value| std.mem.eql(u8, value, "1") else false;
-        if (query.warm != null and !warm) return failure(allocator, "400 Bad Request", "Invalid warm value");
-        if (query.path) |path| {
-            nav_store.validateRelativePath(path) catch return failure(allocator, "400 Bad Request", "Invalid source path");
-        }
-        const explicit_side: ?nav_index.Side = if (query.side != null)
-            parseSide(query.side) catch return failure(allocator, "400 Bad Request", "Invalid side value")
-        else
-            null;
-        return statusResponse(allocator, io, store, checkout, explicit_side);
-    }
-
-    const operation = std.meta.stringToEnum(NavOperation, endpoint);
-    const is_file = std.mem.eql(u8, endpoint, "file");
-    if (operation != null or is_file) {
-        if (query.warm != null or (is_file and (query.line != null or query.col != null))) {
-            return failure(allocator, "400 Bad Request", "Invalid source query");
-        }
+    if (std.mem.eql(u8, endpoint, "file")) {
         const side = parseSide(query.side) catch return failure(allocator, "400 Bad Request", "Invalid side value");
         const path = query.path orelse return failure(allocator, "400 Bad Request", "Missing source path");
-        nav_store.validateRelativePath(path) catch return failure(allocator, "400 Bad Request", "Invalid source path");
+        validateSourcePath(path) catch return failure(allocator, "400 Bad Request", "Invalid source path");
         const sha = shaForSide(checkout, side);
-
-        if (is_file) {
-            return fileResponse(allocator, scratch, io, navRoot(checkout), sha, path);
-        }
-
-        const line = parseCoordinate(query.line) orelse return failure(allocator, "400 Bad Request", "Invalid source line");
-        const col = parseCoordinate(query.col) orelse return failure(allocator, "400 Bad Request", "Invalid source column");
-        return navResponse(allocator, scratch, store, navRoot(checkout), sha, operation.?, path, line, col);
+        return fileResponse(allocator, scratch, io, sourceRoot(checkout), sha, path);
     }
     return failure(allocator, "404 Not Found", "Unknown review endpoint");
-}
-
-fn statusResponse(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    store: ?*nav_store.Store,
-    checkout: Checkout,
-    explicit_side: ?nav_index.Side,
-) !Response {
-    const nav_root = navRoot(checkout);
-    const checkout_exists = checkoutRootExists(io, nav_root);
-    if (!checkout_exists) {
-        const msg = "The review checkout is unavailable";
-        return jsonResponse(allocator, "200 OK", .{
-            .available = false,
-            .checkoutExists = false,
-            .headReady = false,
-            .baseReady = false,
-            .nav = .{ .state = "unavailable", .message = msg },
-            .lsp = .{ .state = "unavailable", .language = checkout.language, .message = msg },
-        });
-    }
-
-    var head_ready = false;
-    var base_ready = false;
-    if (store) |nav| {
-        const dual = nav.status(nav_root, checkout.head_sha, checkout.base_sha) catch |err| switch (err) {
-            error.InvalidRepoRoot => nav_store.DualStatus{},
-        };
-        head_ready = dual.head.available;
-        base_ready = dual.base.available;
-    }
-
-    var nav_state: []const u8 = "unavailable";
-    var nav_message: ?[]const u8 = null;
-
-    if (store == null) {
-        nav_message = "Navigation store is unavailable";
-    } else if (explicit_side) |side| {
-        const ready = switch (side) {
-            .head => head_ready,
-            .base => base_ready,
-        };
-        if (ready) {
-            nav_state = "ready";
-        } else {
-            nav_message = switch (side) {
-                .head => "No navigation index found for head commit",
-                .base => "No navigation index found for base commit",
-            };
-        }
-    } else if (head_ready and base_ready) {
-        nav_state = "ready";
-    } else if (head_ready) {
-        nav_state = "ready";
-        if (checkout.base_sha != null) nav_message = "Base commit navigation index is unavailable";
-    } else if (base_ready) {
-        nav_state = "ready";
-        if (checkout.head_sha != null) nav_message = "Head commit navigation index is unavailable";
-    } else {
-        nav_message = "No navigation index found for this review";
-    }
-
-    return jsonResponse(allocator, "200 OK", .{
-        .available = true,
-        .checkoutExists = true,
-        .headReady = head_ready,
-        .baseReady = base_ready,
-        .nav = .{ .state = nav_state, .message = nav_message },
-        .lsp = .{ .state = nav_state, .language = checkout.language, .message = nav_message },
-    });
 }
 
 fn fileResponse(
@@ -359,10 +243,10 @@ fn fileResponse(
         return failure(allocator, "409 Conflict", "The review checkout is unavailable");
     }
     const target_sha = sha orelse return failure(allocator, "409 Conflict", "The review does not record a full commit ID");
-    if (!nav_store.validSha(target_sha)) {
+    if (!review_pr.validSha(target_sha)) {
         return failure(allocator, "409 Conflict", "The review does not record a full commit ID");
     }
-    const source = nav_store.readGitBlob(scratch, io, checkout_root, target_sha, path) catch |err| switch (err) {
+    const source = readGitBlob(scratch, io, checkout_root, target_sha, path) catch |err| switch (err) {
         error.OutOfMemory => return err,
         error.InvalidPath => return failure(allocator, "400 Bad Request", "Invalid source path"),
         error.InvalidSha => return failure(allocator, "409 Conflict", "The review does not record a full commit ID"),
@@ -373,82 +257,115 @@ fn fileResponse(
     return jsonResponse(allocator, "200 OK", source);
 }
 
-fn navResponse(
-    allocator: std.mem.Allocator,
-    scratch: std.mem.Allocator,
-    store: ?*nav_store.Store,
-    checkout_root: []const u8,
-    sha: ?[]const u8,
-    operation: NavOperation,
-    path: []const u8,
-    line: u32,
-    col: u32,
-) !Response {
-    std.debug.assert(line > 0 and col > 0);
-    const nav = store orelse return unavailableNavResponse(allocator, operation, "Navigation store is unavailable");
-    const target_sha = sha orelse return unavailableNavResponse(allocator, operation, "The review does not record a full commit ID");
-    if (!nav_store.validSha(target_sha)) {
-        return unavailableNavResponse(allocator, operation, "The review does not record a full commit ID");
-    }
+const ReadBlobError = error{
+    InvalidRepoRoot,
+    InvalidSha,
+    InvalidPath,
+    BinaryFile,
+    SourceNotFound,
+    GitCommandFailed,
+    OutOfMemory,
+};
 
-    switch (operation) {
-        .definition, .references => {
-            const maybe_result = (if (operation == .definition)
-                nav.definition(scratch, checkout_root, target_sha, path, line, col)
-            else
-                nav.references(scratch, checkout_root, target_sha, path, line, col)) catch |err| switch (err) {
-                error.OutOfMemory => return err,
-                error.InvalidPath => return failure(allocator, "400 Bad Request", "Invalid source path"),
-                error.InvalidSha => return unavailableNavResponse(allocator, operation, "The review does not record a full commit ID"),
-                error.InvalidRepoRoot => return unavailableNavResponse(allocator, operation, "The review checkout is unavailable"),
-                else => return unavailableNavResponse(allocator, operation, "Navigation index is unavailable"),
-            };
-            const result = maybe_result orelse return unavailableNavResponse(allocator, operation, "No navigation index found for this commit");
-            const api_locations = try scratch.alloc(ApiLocation, result.locations.len);
-            for (result.locations, 0..) |loc, i| {
-                api_locations[i] = .{
-                    .path = loc.path,
-                    .external = loc.external,
-                    .startLine = loc.start_line,
-                    .startCol = loc.start_col,
-                    .endLine = loc.end_line,
-                    .endCol = loc.end_col,
-                };
-            }
-            return jsonResponse(allocator, "200 OK", .{ .state = "ready", .locations = api_locations });
-        },
-        .hover => {
-            const maybe_result = nav.hover(scratch, checkout_root, target_sha, path, line, col) catch |err| switch (err) {
-                error.OutOfMemory => return err,
-                error.InvalidPath => return failure(allocator, "400 Bad Request", "Invalid source path"),
-                error.InvalidSha => return unavailableNavResponse(allocator, operation, "The review does not record a full commit ID"),
-                error.InvalidRepoRoot => return unavailableNavResponse(allocator, operation, "The review checkout is unavailable"),
-                else => return unavailableNavResponse(allocator, operation, "Navigation index is unavailable"),
-            };
-            const result = maybe_result orelse return unavailableNavResponse(allocator, operation, "No navigation index found for this commit");
-            return jsonResponse(allocator, "200 OK", .{
-                .state = "ready",
-                .found = result.found,
-                .symbolName = result.symbol_name,
-                .markdown = result.markdown,
-                .external = result.external,
-            });
-        },
+fn validateSourcePath(rel_path: []const u8) error{InvalidPath}!void {
+    if (rel_path.len == 0) return error.InvalidPath;
+    if (rel_path[0] == '/') return error.InvalidPath;
+    if (std.mem.indexOfScalar(u8, rel_path, 0) != null) return error.InvalidPath;
+    if (std.mem.indexOfScalar(u8, rel_path, '\\') != null) return error.InvalidPath;
+    if (!std.unicode.utf8ValidateSlice(rel_path)) return error.InvalidPath;
+    var it = std.mem.splitScalar(u8, rel_path, '/');
+    while (it.next()) |segment| {
+        if (segment.len == 0) return error.InvalidPath;
+        if (std.mem.eql(u8, segment, ".") or std.mem.eql(u8, segment, "..")) return error.InvalidPath;
     }
 }
 
-fn unavailableNavResponse(allocator: std.mem.Allocator, operation: NavOperation, message: []const u8) !Response {
-    return switch (operation) {
-        .definition, .references => jsonResponse(allocator, "200 OK", .{
-            .state = "unavailable",
-            .locations = @as([]const ApiLocation, &.{}),
-            .message = message,
-        }),
-        .hover => jsonResponse(allocator, "200 OK", .{
-            .state = "unavailable",
-            .external = false,
-            .message = message,
-        }),
+fn readGitBlob(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    repo_root: []const u8,
+    sha: []const u8,
+    rel_path: []const u8,
+) ReadBlobError!Source {
+    if (repo_root.len == 0 or !std.fs.path.isAbsolute(repo_root) or std.mem.indexOfScalar(u8, repo_root, 0) != null) {
+        return error.InvalidRepoRoot;
+    }
+    if (!review_pr.validSha(sha)) return error.InvalidSha;
+    try validateSourcePath(rel_path);
+
+    var sha_buf: [64]u8 = undefined;
+    for (sha, 0..) |byte, i| sha_buf[i] = std.ascii.toLower(byte);
+    const lower_sha = sha_buf[0..sha.len];
+
+    const object = try std.fmt.allocPrint(allocator, "{s}:{s}", .{ lower_sha, rel_path });
+    defer allocator.free(object);
+
+    var child = std.process.spawn(io, .{
+        .argv = &.{ "git", "--no-optional-locks", "show", object },
+        .cwd = .{ .path = repo_root },
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .pipe,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.GitCommandFailed,
+    };
+    defer child.kill(io);
+
+    var multi_reader_buffer: std.Io.File.MultiReader.Buffer(2) = undefined;
+    var multi_reader: std.Io.File.MultiReader = undefined;
+    multi_reader.init(allocator, io, multi_reader_buffer.toStreams(), &.{ child.stdout.?, child.stderr.? });
+    defer multi_reader.deinit();
+
+    const stdout_reader = multi_reader.reader(0);
+    const stderr_reader = multi_reader.reader(1);
+    const timeout = (std.Io.Timeout{ .duration = .{ .clock = .awake, .raw = .fromSeconds(10) } }).toDeadline(io);
+
+    var truncated = false;
+    while (multi_reader.fill(64, timeout)) |_| {
+        if (stderr_reader.buffered().len > 64 * 1024) return error.GitCommandFailed;
+        if (stdout_reader.buffered().len > max_source_file_bytes) {
+            truncated = true;
+            break;
+        }
+    } else |err| switch (err) {
+        error.EndOfStream => {},
+        else => return error.GitCommandFailed,
+    }
+
+    multi_reader.checkAnyError() catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.GitCommandFailed,
+    };
+
+    if (!truncated) {
+        const term = child.wait(io) catch return error.GitCommandFailed;
+        if (!term.success()) return error.SourceNotFound;
+    }
+
+    const raw_stdout = try multi_reader.toOwnedSlice(0);
+    defer allocator.free(raw_stdout);
+
+    var text = raw_stdout[0..@min(raw_stdout.len, max_source_file_bytes)];
+    if (truncated) {
+        std.debug.assert(text.len == max_source_file_bytes);
+        var tail = text.len - 1;
+        while (tail > text.len - 4 and (text[tail] & 0xc0) == 0x80) tail -= 1;
+        const seq_len = std.unicode.utf8ByteSequenceLength(text[tail]) catch return error.BinaryFile;
+        if (tail + seq_len > text.len) text = text[0..tail];
+    }
+
+    if (std.mem.indexOfScalar(u8, text, 0) != null or !std.unicode.utf8ValidateSlice(text)) {
+        return error.BinaryFile;
+    }
+
+    const owned_content = try allocator.dupe(u8, text);
+    return .{
+        .path = rel_path,
+        .language = languageForPath(rel_path),
+        .content = owned_content,
+        .lineCount = lineCount(owned_content),
+        .truncated = truncated,
     };
 }
 
@@ -578,14 +495,14 @@ fn excerptLines(allocator: std.mem.Allocator, content: []const u8, anchor: discu
     return try allocator.dupe(u8, content[offset .. offset + bounded]);
 }
 
-fn parseSide(raw: ?[]const u8) error{InvalidSide}!nav_index.Side {
+fn parseSide(raw: ?[]const u8) error{InvalidSide}!Side {
     const value = raw orelse return .head;
     if (std.mem.eql(u8, value, "head")) return .head;
     if (std.mem.eql(u8, value, "base")) return .base;
     return error.InvalidSide;
 }
 
-fn shaForSide(checkout: Checkout, side: nav_index.Side) ?[]const u8 {
+fn shaForSide(checkout: Checkout, side: Side) ?[]const u8 {
     return switch (side) {
         .head => checkout.head_sha,
         .base => checkout.base_sha,
@@ -600,14 +517,6 @@ fn checkoutRootExists(io: std.Io, root: []const u8) bool {
 
 fn lineCount(text: []const u8) usize {
     return if (text.len == 0) 0 else std.mem.count(u8, text, "\n") + @as(usize, @intFromBool(text[text.len - 1] != '\n'));
-}
-
-fn parseCoordinate(input: ?[]const u8) ?u32 {
-    const raw = input orelse return null;
-    if (raw.len == 0) return null;
-    for (raw) |byte| if (!std.ascii.isDigit(byte)) return null;
-    const value = std.fmt.parseUnsigned(u32, raw, 10) catch return null;
-    return if (value > 0) value else null;
 }
 
 pub fn writeResponse(writer: *std.Io.Writer, response: Response, head: bool) !void {

@@ -43,7 +43,6 @@ test "scorer overrides every metric for noise files" {
         .hasMatchingTestChange = false,
         .escapeHatches = &.{.{ .line = 4, .kind = "unwrap" }},
         .weakenedTests = &.{.{ .line = 9, .kind = "skip", .reason = "test skipped" }},
-        .maxFanIn = 40,
         .functions = &.{.{
             .name = "render",
             .startLine = 10,
@@ -68,7 +67,6 @@ test "scorer overrides every metric for noise files" {
     try std.testing.expectEqual(@as(u32, 0), file.riskScore);
     try std.testing.expectEqual(@as(usize, 0), file.riskReasons.len);
     try std.testing.expectEqual(@as(usize, 0), file.functions.len);
-    try std.testing.expectEqual(@as(usize, 0), file.changedSymbols.len);
     try std.testing.expectEqual(schema.NoiseKind.generated, file.noiseKind.?);
     try std.testing.expectEqual(@as(usize, 0), signals.items.len);
     try std.testing.expectEqual(@as(u32, 1), signals.summary.noiseFiles);
@@ -144,23 +142,11 @@ test "scorer maps weighted points onto low medium and high tiers" {
 test "scorer emits transparent reasons and stable ordered signal ids" {
     const allocator = std.testing.allocator;
     const path = "src/auth/LoginService.java";
-    const symbols = [_]schema.FanInSymbol{.{
-        .symbol = .{
-            .symbolName = "LoginService#capture",
-            .file = path,
-            .line = 40,
-            .callerFiles = 12,
-            .totalRefs = 31,
-            .signatureOrDefChanged = true,
-        },
-    }};
     const files = [_]scorer.RawFile{.{
         .path = path,
         .churnTouches = 18,
         .highRiskPathCategory = .auth,
         .hasMatchingTestChange = false,
-        .maxFanIn = 12,
-        .changedSymbols = &symbols,
         .functions = &.{.{
             .name = "capture",
             .startLine = 40,
@@ -189,11 +175,9 @@ test "scorer emits transparent reasons and stable ordered signal ids" {
     try std.testing.expect(reasonPresent(reasons, "Hotspot (18 touches)"));
     try std.testing.expect(reasonPresent(reasons, "High-risk path (auth)"));
     try std.testing.expect(reasonPresent(reasons, "No test change"));
-    try std.testing.expect(reasonPresent(reasons, "12 callers"));
     try std.testing.expectEqual(schema.RiskTier.high, signals.files[0].riskTier);
 
     const expected_ids = [_][]const u8{
-        "sig:blast_radius:src/auth/LoginService.java:40:LoginService#capture",
         "sig:high_risk_path:src/auth/LoginService.java:auth",
         "sig:api_change:src/auth/LoginService.java:40:capture",
         "sig:complexity:src/auth/LoginService.java:40:capture",
@@ -205,12 +189,10 @@ test "scorer emits transparent reasons and stable ordered signal ids" {
     for (expected_ids, signals.items) |expected, item| {
         try std.testing.expectEqualStrings(expected, item.id);
     }
-    try std.testing.expectEqual(review_schema.FindingSeverity.critical, signals.items[0].severity);
-    try std.testing.expectEqual(schema.SignalCategory.blast_radius, signals.items[0].category);
-    try std.testing.expectEqual(@as(u32, 40), signals.items[0].anchor.?.startLine);
-    try std.testing.expect(signals.items[1].anchor == null);
-    try std.testing.expectEqual(@as(usize, 1), signals.files[0].changedSymbols.len);
-    try std.testing.expectEqual(@as(u32, 12), signals.files[0].maxFanIn.?);
+    try std.testing.expectEqual(review_schema.FindingSeverity.warning, signals.items[0].severity);
+    try std.testing.expectEqual(schema.SignalCategory.high_risk_path, signals.items[0].category);
+    try std.testing.expect(signals.items[0].anchor == null);
+    try std.testing.expectEqual(@as(u32, 40), signals.items[1].anchor.?.startLine);
 
     var second_arena = std.heap.ArenaAllocator.init(allocator);
     defer second_arena.deinit();
@@ -497,23 +479,11 @@ test "scorer keeps only qualifying co-changes in the summary and items" {
 test "scorer releases caller-owned signals without an arena" {
     const allocator = std.testing.allocator;
     const path = "src/auth/LoginService.java";
-    const symbols = [_]schema.FanInSymbol{.{
-        .symbol = .{
-            .symbolName = "LoginService#capture",
-            .file = path,
-            .line = 40,
-            .callerFiles = 12,
-            .totalRefs = 31,
-            .signatureOrDefChanged = true,
-        },
-    }};
     const files = [_]scorer.RawFile{.{
         .path = path,
         .churnTouches = 18,
         .highRiskPathCategory = .auth,
         .hasMatchingTestChange = false,
-        .maxFanIn = 12,
-        .changedSymbols = &symbols,
         .escapeHatches = &.{.{ .line = 12, .kind = "unwrap" }},
         .weakenedTests = &.{.{ .line = 44, .kind = "skip", .reason = "test skipped" }},
         .functions = &.{.{
@@ -651,17 +621,6 @@ test "signals validator rejects duplicate ids without an allocator" {
     try schema.validateSignals(&unique);
 }
 
-const probe_symbol: schema.FanInSymbol = .{
-    .symbol = .{
-        .symbolName = "LoginService#capture",
-        .file = "src/auth/LoginService.java",
-        .line = 40,
-        .callerFiles = 12,
-        .totalRefs = 31,
-        .signatureOrDefChanged = true,
-    },
-};
-const probe_symbols = [2]schema.FanInSymbol{ probe_symbol, probe_symbol };
 const probe_co_change: schema.MissingCoChange = .{
     .changedPath = "src/auth/LoginService.java",
     .expectedPath = "src/auth/LoginServiceTest.java",
@@ -674,8 +633,6 @@ const probe_co_changes = [2]schema.MissingCoChange{ probe_co_change, probe_co_ch
 fn dedupeProbeFiles() [1]scorer.RawFile {
     return .{.{
         .path = "src/auth/LoginService.java",
-        .changedSymbols = &probe_symbols,
-        .maxFanIn = 12,
     }};
 }
 
@@ -683,7 +640,7 @@ fn dedupeProbeCoChanges() [2]schema.MissingCoChange {
     return probe_co_changes;
 }
 
-test "scorer deduplicates identical raw symbols and co-changes" {
+test "scorer deduplicates identical co-changes" {
     const allocator = std.testing.allocator;
     const files = dedupeProbeFiles();
     const co_changes = dedupeProbeCoChanges();
@@ -696,10 +653,9 @@ test "scorer deduplicates identical raw symbols and co-changes" {
     defer signals.deinit(allocator);
 
     try schema.validateSignals(&signals);
-    try std.testing.expectEqual(@as(usize, 1), signals.files[0].changedSymbols.len);
     try std.testing.expectEqual(@as(usize, 1), signals.summary.missingCoChanges.len);
-    try std.testing.expectEqual(@as(usize, 2), signals.items.len);
-    try std.testing.expectEqual(@as(u32, 34), signals.files[0].riskScore);
+    try std.testing.expectEqual(@as(usize, 1), signals.items.len);
+    try std.testing.expectEqual(@as(u32, scorer.weight_missing_co_change), signals.files[0].riskScore);
 }
 
 fn scorerAllocationProbe(allocator: std.mem.Allocator) !void {
